@@ -14,6 +14,10 @@ from datetime import datetime
 import json
 import os
 from pathlib import Path
+try:
+    import pwd
+except ImportError:  # pragma: no cover - Windows fallback
+    pwd = None
 import re
 import shutil
 import subprocess
@@ -254,8 +258,116 @@ def get_account_home(private_dir, account_id):
     return home
 
 
+_SANDBOX_SSH_KEY_NAMES = ("id_ed25519", "id_ecdsa")
+
+
+def _resolve_real_user_ssh_dir():
+    """获取当前 OS 用户的真实 ~/.ssh 目录（与 OpenSSH 读取 /etc/passwd pw_dir 的行为保持一致）。"""
+    if pwd is not None:
+        try:
+            pw_dir = pwd.getpwuid(os.getuid()).pw_dir
+            if pw_dir:
+                return Path(pw_dir) / ".ssh"
+        except (KeyError, OSError, AttributeError):
+            pass
+    return None
+
+
+def _sync_file_if_changed(src: Path, dst: Path, mode: int):
+    data = src.read_bytes()
+    needs_write = True
+    if dst.is_file():
+        try:
+            needs_write = dst.read_bytes() != data
+        except OSError:
+            needs_write = True
+    if needs_write:
+        dst.write_bytes(data)
+    try:
+        os.chmod(dst, mode)
+    except OSError:
+        pass
+
+
+def _generate_ed25519_keypair(ssh_dir: Path, comment: str):
+    priv_key = ssh_dir / "id_ed25519"
+    pub_key = ssh_dir / "id_ed25519.pub"
+    if not shutil.which("ssh-keygen"):
+        return False
+    try:
+        ssh_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            os.chmod(ssh_dir, 0o700)
+        except OSError:
+            pass
+        if priv_key.exists():
+            priv_key.unlink(missing_ok=True)
+        if pub_key.exists():
+            pub_key.unlink(missing_ok=True)
+        proc = subprocess.run(
+            ["ssh-keygen", "-t", "ed25519", "-N", "", "-C", comment, "-f", str(priv_key)],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        if proc.returncode == 0 and priv_key.is_file() and pub_key.is_file():
+            try:
+                os.chmod(priv_key, 0o600)
+                os.chmod(pub_key, 0o644)
+            except OSError:
+                pass
+            return True
+    except (OSError, subprocess.SubprocessError, TypeError):
+        pass
+    return False
+
+
 def _ensure_sandbox_ssh_keypair(ssh_dir: Path, account_id: str):
-    """确保隔离沙箱的 .ssh 目录存在 id_ed25519(.pub)，避免非默认账号 colab ssh 部署失败。"""
+    """确保隔离沙箱的 .ssh 密钥对与 OpenSSH 实际使用的真实用户密钥一致。
+
+    google-colab-cli (`colab ssh`) 在未传 `--identity` 时通过 `$HOME/.ssh` 读取公钥并上报给 Colab，
+    但不会向系统 `ssh` 传递 `-i`；而 Linux OpenSSH `ssh` 会忽略 `$HOME`、始终从 `/etc/passwd`
+    (`pw_dir`) 读取真实用户的 `~/.ssh/id_ed25519` 私钥。若沙箱另行生成不同密钥对，非默认账号
+    （acct-2..acct-5）必报 `root@colab-runtime: Permission denied (publickey)`（rc=255）。
+    """
+    real_ssh_dir = _resolve_real_user_ssh_dir()
+    if real_ssh_dir is not None:
+        try:
+            same_dir = real_ssh_dir.resolve() == ssh_dir.resolve()
+        except OSError:
+            same_dir = False
+
+        selected_name = None
+        for name in _SANDBOX_SSH_KEY_NAMES:
+            if (real_ssh_dir / name).is_file() and (real_ssh_dir / f"{name}.pub").is_file():
+                selected_name = name
+                break
+
+        if selected_name is None and _generate_ed25519_keypair(real_ssh_dir, "colab-console"):
+            selected_name = "id_ed25519"
+
+        if selected_name is not None:
+            if same_dir:
+                try:
+                    os.chmod(real_ssh_dir / selected_name, 0o600)
+                    os.chmod(real_ssh_dir / f"{selected_name}.pub", 0o644)
+                except OSError:
+                    pass
+                return True
+            try:
+                for name in _SANDBOX_SSH_KEY_NAMES:
+                    if name == selected_name:
+                        break
+                    for suffix in ("", ".pub"):
+                        stale = ssh_dir / f"{name}{suffix}"
+                        if stale.exists():
+                            stale.unlink(missing_ok=True)
+                _sync_file_if_changed(real_ssh_dir / selected_name, ssh_dir / selected_name, 0o600)
+                _sync_file_if_changed(real_ssh_dir / f"{selected_name}.pub", ssh_dir / f"{selected_name}.pub", 0o644)
+                return True
+            except OSError:
+                pass
+
     priv_key = ssh_dir / "id_ed25519"
     pub_key = ssh_dir / "id_ed25519.pub"
     if priv_key.is_file() and pub_key.is_file():
@@ -265,30 +377,7 @@ def _ensure_sandbox_ssh_keypair(ssh_dir: Path, account_id: str):
         except OSError:
             pass
         return True
-    if not shutil.which("ssh-keygen"):
-        return False
-    try:
-        if priv_key.exists():
-            priv_key.unlink(missing_ok=True)
-        if pub_key.exists():
-            pub_key.unlink(missing_ok=True)
-        proc = subprocess.run(
-            ["ssh-keygen", "-t", "ed25519", "-N", "", "-C", f"colab-console-{account_id}", "-f", str(priv_key)],
-            capture_output=True,
-            text=True,
-            timeout=15,
-        )
-        if proc.returncode == 0 and priv_key.is_file():
-            try:
-                os.chmod(priv_key, 0o600)
-                if pub_key.is_file():
-                    os.chmod(pub_key, 0o644)
-            except OSError:
-                pass
-            return True
-    except (OSError, subprocess.SubprocessError, TypeError):
-        pass
-    return False
+    return _generate_ed25519_keypair(ssh_dir, f"colab-console-{account_id}")
 
 
 def ensure_account_sandbox(private_dir, account_id):

@@ -4,6 +4,7 @@
 import base64
 import json
 import os
+import shutil
 import stat
 import subprocess
 import sys
@@ -253,6 +254,65 @@ class TestAccountPoolIsolation(unittest.TestCase):
              mock.patch.object(account_pool, "has_account_token", return_value=False):
             _cl, err = account_pool.clear_account_oauth_token_detailed(self.priv, a2["id"])
         self.assertIn("删除 token.json 失败", err)
+
+    def test_sandbox_ssh_keypair_syncs_and_heals_from_real_user_ssh_dir(self):
+        """非默认账号隔离沙箱必须同步真实用户 ~/.ssh 密钥对并自动修复旧的不一致密钥，防止 OpenSSH rc=255。"""
+        ok2, _, a2 = account_pool.add_account(self.priv, label="SSH 同步测试号")
+        self.assertTrue(ok2)
+        real_ssh = Path(self.tmp.name) / "real-user-ssh"
+        real_ssh.mkdir(parents=True, exist_ok=True)
+        (real_ssh / "id_ed25519").write_text("REAL-ED25519-PRIV", encoding="utf-8")
+        (real_ssh / "id_ed25519.pub").write_text("ssh-ed25519 AAAA-REAL real@host\n", encoding="utf-8")
+
+        sandbox_ssh = account_pool.get_account_home(self.priv, a2["id"]) / ".ssh"
+        sandbox_ssh.mkdir(parents=True, exist_ok=True)
+        # 模拟旧版本已生成不一致沙箱密钥的场景
+        (sandbox_ssh / "id_ed25519").write_text("STALE-MISMATCHED-PRIV", encoding="utf-8")
+        (sandbox_ssh / "id_ed25519.pub").write_text("ssh-ed25519 AAAA-STALE colab-console-acct-2\n", encoding="utf-8")
+
+        with mock.patch.object(account_pool, "_resolve_real_user_ssh_dir", return_value=real_ssh):
+            account_pool.ensure_account_sandbox(self.priv, a2["id"])
+
+        self.assertEqual((sandbox_ssh / "id_ed25519").read_text(encoding="utf-8"), "REAL-ED25519-PRIV")
+        self.assertEqual(
+            (sandbox_ssh / "id_ed25519.pub").read_text(encoding="utf-8"),
+            "ssh-ed25519 AAAA-REAL real@host\n",
+        )
+
+        # 若真实用户仅存在 id_ecdsa(.pub)，必须清理沙箱内优先级更高的旧 id_ed25519(.pub) 并同步 id_ecdsa(.pub)
+        (real_ssh / "id_ed25519").unlink()
+        (real_ssh / "id_ed25519.pub").unlink()
+        (real_ssh / "id_ecdsa").write_text("REAL-ECDSA-PRIV", encoding="utf-8")
+        (real_ssh / "id_ecdsa.pub").write_text("ecdsa-sha2-nistp256 AAAA-ECDSA real@host\n", encoding="utf-8")
+
+        with mock.patch.object(account_pool, "_resolve_real_user_ssh_dir", return_value=real_ssh):
+            account_pool.ensure_account_sandbox(self.priv, a2["id"])
+
+        self.assertFalse((sandbox_ssh / "id_ed25519").exists())
+        self.assertFalse((sandbox_ssh / "id_ed25519.pub").exists())
+        self.assertEqual((sandbox_ssh / "id_ecdsa").read_text(encoding="utf-8"), "REAL-ECDSA-PRIV")
+        self.assertEqual(
+            (sandbox_ssh / "id_ecdsa.pub").read_text(encoding="utf-8"),
+            "ecdsa-sha2-nistp256 AAAA-ECDSA real@host\n",
+        )
+
+        # 若真实用户 ~/.ssh 为空，先在真实目录生成 id_ed25519(.pub) 再同步至沙箱，确保两端一致
+        empty_real_ssh = Path(self.tmp.name) / "empty-real-ssh"
+        sandbox_ssh_fresh = Path(self.tmp.name) / "fresh-sandbox-ssh"
+        sandbox_ssh_fresh.mkdir(parents=True, exist_ok=True)
+        with mock.patch.object(account_pool, "_resolve_real_user_ssh_dir", return_value=empty_real_ssh):
+            ok_gen = account_pool._ensure_sandbox_ssh_keypair(sandbox_ssh_fresh, "acct-2")
+        if shutil.which("ssh-keygen"):
+            self.assertTrue(ok_gen)
+            self.assertTrue((empty_real_ssh / "id_ed25519").is_file())
+            self.assertEqual(
+                (empty_real_ssh / "id_ed25519.pub").read_bytes(),
+                (sandbox_ssh_fresh / "id_ed25519.pub").read_bytes(),
+            )
+            self.assertEqual(
+                (empty_real_ssh / "id_ed25519").read_bytes(),
+                (sandbox_ssh_fresh / "id_ed25519").read_bytes(),
+            )
 
 
 class TestHardOneAccountOneMachineEnforcement(unittest.TestCase):
