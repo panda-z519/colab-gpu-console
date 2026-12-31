@@ -433,19 +433,22 @@ class UpdaterServerIntegrationTests(unittest.TestCase):
                 exc.close()
 
     def test_update_endpoints_auth_csrf_and_auto_update_config(self):
+        cur_parts = [int(p) for p in str(server.APP_VERSION).lstrip("vV").split(".")[:3]]
+        next_ver = f"{cur_parts[0]}.{cur_parts[1] + 1}.0"
+        next_tag = f"v{next_ver}"
         fake_rel = {
-            "tag_name": "v6.9.0",
-            "name": "v6.9.0",
+            "tag_name": next_tag,
+            "name": next_tag,
             "body": "远程新版本说明",
-            "html_url": "https://github.com/panda-z519/colab-gpu-console/releases/tag/v6.9.0",
-            "tarball_url": "https://api.github.com/repos/panda-z519/colab-gpu-console/tarball/v6.9.0",
+            "html_url": f"https://github.com/panda-z519/colab-gpu-console/releases/tag/{next_tag}",
+            "tarball_url": f"https://api.github.com/repos/panda-z519/colab-gpu-console/tarball/{next_tag}",
         }
         with mock.patch.object(updater, "_http_get_json", return_value=fake_rel):
             st, data = self._req("GET", "/api/update/status?force=1")
             self.assertEqual(st, 200)
             self.assertTrue(data["ok"])
             self.assertTrue(data["update"]["has_update"])
-            self.assertEqual(data["update"]["latest_version"], "6.9.0")
+            self.assertEqual(data["update"]["latest_version"], next_ver)
 
         # 跨站 POST /api/update/apply 必须被 CSRF 拦截（403）
         st_csrf, _ = self._req(
