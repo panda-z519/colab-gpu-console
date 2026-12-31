@@ -1041,9 +1041,13 @@ def _sanitize_allow_patterns(patterns, strict=False):
 
 
 _VISION_MEMORY_BUDGET_RE = re.compile(r"^[1-9][0-9]{0,3}(?:MiB|GiB|MB|GB)$")
+_PENDING_TIMEOUT_RE = re.compile(r"^[1-9][0-9]{0,3}s$")
+_HOST_CACHE_CAPACITY_RE = re.compile(r"^(?:auto|default|0B|[1-9][0-9]{0,3}(?:MiB|GiB|MB|GB))$")
 _SAFE_ALIAS_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
-_LLM_KV_DTYPES = frozenset({"fp8", "bf16", "int8"})
+_LLM_KV_DTYPES = frozenset({"fp8", "bf16", "int8", "nvfp4", "k8v4"})
 _NINFER_ALL_KV_DTYPES = frozenset({"bf16", "int8"})
+_SWA_KV_DTYPES = frozenset({"fp8", "bf16"})
+_PROPOSAL_HEADS = frozenset({"full", "optimized"})
 
 
 def _parse_strict_int_range(val, low, high):
@@ -1108,7 +1112,20 @@ def _sanitize_engine_args(raw_args, strict=False, engine=""):
     clean = {}
     eng = str(engine or "").strip().lower()
     allowed_by_engine = {
-        "ninfer": frozenset({"max_concurrency", "kv_dtype", "vision", "vision_memory_budget"}),
+        "ninfer": frozenset({
+            "max_concurrency",
+            "max_pending_requests",
+            "pending_timeout",
+            "kv_dtype",
+            "swa_kv_dtype",
+            "prefill_chunk",
+            "memory_headroom",
+            "host_cache_capacity",
+            "proposal_head",
+            "draft_tokens",
+            "vision",
+            "vision_memory_budget",
+        }),
         "ninfer-all": frozenset({"max_concurrency", "kv_dtype", "vision"}),
         "llama.cpp": frozenset({"ctx_size", "parallel"}),
         "sd.cpp": frozenset({
@@ -1127,7 +1144,10 @@ def _sanitize_engine_args(raw_args, strict=False, engine=""):
     allowed_media_str_keys = ("quantization", "precision_variant")
     allowed_media_bool_keys = ("cpu_offload", "offload_to_cpu", "vae_tiling", "clip_on_cpu", "vae_on_cpu", "diffusion_fa")
     llm_int_ranges = {
-        "max_concurrency": (1, 16),
+        "max_concurrency": (1, 32),
+        "max_pending_requests": (1, 256),
+        "prefill_chunk": (256, 16384),
+        "draft_tokens": (1, 15),
         "ctx_size": (2048, 262144),
         "parallel": (1, 8),
     }
@@ -1156,6 +1176,10 @@ def _sanitize_engine_args(raw_args, strict=False, engine=""):
                 if strict:
                     raise ValueError(f"非法的 engine_args.{k}（需为 {low}..{high} 整数）：{v!r}")
                 continue
+            if k == "prefill_chunk" and parsed % 128 != 0:
+                if strict:
+                    raise ValueError(f"非法的 engine_args.prefill_chunk（须为 128 的整数倍）：{v!r}")
+                continue
             clean[k] = parsed
         elif k == "kv_dtype":
             if v is None or v == "":
@@ -1172,7 +1196,67 @@ def _sanitize_engine_args(raw_args, strict=False, engine=""):
                 if strict:
                     if eng == "ninfer-all":
                         raise ValueError(f"引擎 ninfer-all 不支持 engine_args.kv_dtype={v!r}（仅允许 bf16/int8，避免 Ampere 架构数值异常）")
-                    raise ValueError(f"非法的 engine_args.kv_dtype（仅允许 fp8/bf16/int8）：{v!r}")
+                    raise ValueError(f"非法的 engine_args.kv_dtype（仅允许 fp8/bf16/int8/nvfp4/k8v4）：{v!r}")
+                continue
+            clean[k] = sv
+        elif k == "swa_kv_dtype":
+            if v is None or v == "":
+                continue
+            if not isinstance(v, str) or any(ord(ch) < 32 or ord(ch) == 127 for ch in v):
+                if strict:
+                    raise ValueError(f"非法的 engine_args.swa_kv_dtype：{v!r}")
+                continue
+            sv = v.strip().lower()
+            if not sv:
+                continue
+            if sv not in _SWA_KV_DTYPES:
+                if strict:
+                    raise ValueError(f"非法的 engine_args.swa_kv_dtype（仅允许 fp8/bf16）：{v!r}")
+                continue
+            clean[k] = sv
+        elif k == "pending_timeout":
+            if v is None or v == "":
+                continue
+            if not isinstance(v, str) or any(ord(ch) < 32 or ord(ch) == 127 for ch in v):
+                if strict:
+                    raise ValueError(f"非法的 engine_args.pending_timeout：{v!r}")
+                continue
+            sv = v.strip()
+            if not sv:
+                continue
+            if not _PENDING_TIMEOUT_RE.fullmatch(sv):
+                if strict:
+                    raise ValueError(f"非法的 engine_args.pending_timeout：{v!r}")
+                continue
+            clean[k] = sv
+        elif k == "proposal_head":
+            if v is None or v == "":
+                continue
+            if not isinstance(v, str) or any(ord(ch) < 32 or ord(ch) == 127 for ch in v):
+                if strict:
+                    raise ValueError(f"非法的 engine_args.proposal_head：{v!r}")
+                continue
+            sv = v.strip().lower()
+            if not sv:
+                continue
+            if sv not in _PROPOSAL_HEADS:
+                if strict:
+                    raise ValueError(f"非法的 engine_args.proposal_head（仅允许 full/optimized）：{v!r}")
+                continue
+            clean[k] = sv
+        elif k == "host_cache_capacity":
+            if v is None or v == "":
+                continue
+            if not isinstance(v, str) or any(ord(ch) < 32 or ord(ch) == 127 for ch in v):
+                if strict:
+                    raise ValueError(f"非法的 engine_args.host_cache_capacity：{v!r}")
+                continue
+            sv = v.strip()
+            if not sv:
+                continue
+            if not _HOST_CACHE_CAPACITY_RE.fullmatch(sv):
+                if strict:
+                    raise ValueError(f"非法的 engine_args.host_cache_capacity：{v!r}")
                 continue
             clean[k] = sv
         elif k == "vision":
@@ -1183,19 +1267,19 @@ def _sanitize_engine_args(raw_args, strict=False, engine=""):
                     raise ValueError(f"非法的 engine_args.vision（需为布尔值）：{v!r}")
                 continue
             clean[k] = v
-        elif k == "vision_memory_budget":
+        elif k in ("vision_memory_budget", "memory_headroom"):
             if v is None or v == "":
                 continue
             if not isinstance(v, str) or any(ord(ch) < 32 or ord(ch) == 127 for ch in v):
                 if strict:
-                    raise ValueError(f"非法的 engine_args.vision_memory_budget：{v!r}")
+                    raise ValueError(f"非法的 engine_args.{k}：{v!r}")
                 continue
             sv = v.strip()
             if not sv:
                 continue
             if not _VISION_MEMORY_BUDGET_RE.fullmatch(sv):
                 if strict:
-                    raise ValueError(f"非法的 engine_args.vision_memory_budget：{v!r}")
+                    raise ValueError(f"非法的 engine_args.{k}：{v!r}")
                 continue
             clean[k] = sv
         elif strict:

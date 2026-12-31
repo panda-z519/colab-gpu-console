@@ -28,14 +28,26 @@ SAFE_PATTERN_RE = re.compile(r"^[A-Za-z0-9._*/?+\[\]-]{1,160}$")
 SAFE_TOKEN_IDENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$")
 SAFE_SESSION_RE = re.compile(r"^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,63}$")
 SAFE_BUDGET_RE = re.compile(r"^[1-9][0-9]{0,3}(?:MiB|GiB|MB|GB)$")
+SAFE_DURATION_SEC_RE = re.compile(r"^[1-9][0-9]{0,3}s$")
+SAFE_HOST_CACHE_RE = re.compile(r"^(?:auto|default|0B|[1-9][0-9]{0,3}(?:MiB|GiB|MB|GB))$")
 SAFE_FRP_GROUP_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 LLM_ENGINES = frozenset({"ninfer", "ninfer-all", "llama.cpp"})
 COMPAT_PROXY_ENGINES = frozenset({"ninfer", "ninfer-all", "llama.cpp", "sd.cpp"})
-VALID_LLM_KV_DTYPES = frozenset({"fp8", "bf16", "int8"})
+VALID_LLM_KV_DTYPES = frozenset({"fp8", "bf16", "int8", "nvfp4", "k8v4"})
+VALID_SWA_KV_DTYPES = frozenset({"fp8", "bf16"})
+VALID_PROPOSAL_HEADS = frozenset({"full", "optimized"})
 VALID_NINFER_ALL_KV_DTYPES = frozenset({"bf16", "int8"})
 NINFER_ALLOWED_ENGINE_ARGS = frozenset({
     "max_concurrency",
+    "max_pending_requests",
+    "pending_timeout",
     "kv_dtype",
+    "swa_kv_dtype",
+    "prefill_chunk",
+    "memory_headroom",
+    "host_cache_capacity",
+    "proposal_head",
+    "draft_tokens",
     "vision",
     "vision_memory_budget",
 })
@@ -252,7 +264,16 @@ def _validate_ninfer_engine_args(raw_args) -> dict:
         if val is None:
             continue
         if k == "max_concurrency":
-            cleaned[k] = _validate_int(val, "engine_args.max_concurrency", 1, 16)
+            cleaned[k] = _validate_int(val, "engine_args.max_concurrency", 1, 32)
+        elif k == "max_pending_requests":
+            cleaned[k] = _validate_int(val, "engine_args.max_pending_requests", 1, 256)
+        elif k == "pending_timeout":
+            if not isinstance(val, str):
+                sys.exit(f"非法的 ninfer engine_args.pending_timeout：{val!r}")
+            sval = no_control_chars(val, "engine_args.pending_timeout").strip()
+            if not SAFE_DURATION_SEC_RE.fullmatch(sval):
+                sys.exit(f"非法的 ninfer engine_args.pending_timeout：{val!r}")
+            cleaned[k] = sval
         elif k == "kv_dtype":
             if not isinstance(val, str):
                 sys.exit(f"非法的 ninfer engine_args.kv_dtype：{val!r}")
@@ -260,6 +281,41 @@ def _validate_ninfer_engine_args(raw_args) -> dict:
             if sval not in VALID_LLM_KV_DTYPES:
                 sys.exit(f"非法的 ninfer engine_args.kv_dtype：{val!r}")
             cleaned[k] = sval
+        elif k == "swa_kv_dtype":
+            if not isinstance(val, str):
+                sys.exit(f"非法的 ninfer engine_args.swa_kv_dtype：{val!r}")
+            sval = no_control_chars(val, "engine_args.swa_kv_dtype").strip().lower()
+            if sval not in VALID_SWA_KV_DTYPES:
+                sys.exit(f"非法的 ninfer engine_args.swa_kv_dtype：{val!r}")
+            cleaned[k] = sval
+        elif k == "prefill_chunk":
+            chunk_val = _validate_int(val, "engine_args.prefill_chunk", 256, 16384)
+            if chunk_val % 128 != 0:
+                sys.exit(f"非法的 ninfer engine_args.prefill_chunk（须为 128 的正整数倍）：{val!r}")
+            cleaned[k] = chunk_val
+        elif k == "memory_headroom":
+            if not isinstance(val, str):
+                sys.exit(f"非法的 ninfer engine_args.memory_headroom：{val!r}")
+            sval = no_control_chars(val, "engine_args.memory_headroom").strip()
+            if not SAFE_BUDGET_RE.fullmatch(sval):
+                sys.exit(f"非法的 ninfer engine_args.memory_headroom：{val!r}")
+            cleaned[k] = sval
+        elif k == "host_cache_capacity":
+            if not isinstance(val, str):
+                sys.exit(f"非法的 ninfer engine_args.host_cache_capacity：{val!r}")
+            sval = no_control_chars(val, "engine_args.host_cache_capacity").strip()
+            if not SAFE_HOST_CACHE_RE.fullmatch(sval):
+                sys.exit(f"非法的 ninfer engine_args.host_cache_capacity：{val!r}")
+            cleaned[k] = sval
+        elif k == "proposal_head":
+            if not isinstance(val, str):
+                sys.exit(f"非法的 ninfer engine_args.proposal_head：{val!r}")
+            sval = no_control_chars(val, "engine_args.proposal_head").strip().lower()
+            if sval not in VALID_PROPOSAL_HEADS:
+                sys.exit(f"非法的 ninfer engine_args.proposal_head：{val!r}")
+            cleaned[k] = sval
+        elif k == "draft_tokens":
+            cleaned[k] = _validate_int(val, "engine_args.draft_tokens", 1, 15)
         elif k == "vision":
             cleaned[k] = _validate_bool(val, "engine_args.vision")
         elif k == "vision_memory_budget":
@@ -285,7 +341,7 @@ def _validate_ninfer_all_engine_args(raw_args) -> dict:
         if val is None:
             continue
         if k == "max_concurrency":
-            cleaned[k] = _validate_int(val, "engine_args.max_concurrency", 1, 16)
+            cleaned[k] = _validate_int(val, "engine_args.max_concurrency", 1, 32)
         elif k == "kv_dtype":
             if not isinstance(val, str):
                 sys.exit(f"非法的 ninfer-all engine_args.kv_dtype：{val!r}")
@@ -317,7 +373,7 @@ def _validate_llama_engine_args(raw_args) -> dict:
     return cleaned
 
 
-def _resolve_env_concurrency(source_env, default: int = 8) -> int:
+def _resolve_env_concurrency(source_env, default: int = 16) -> int:
     raw = source_env.get("CONCURRENCY")
     if raw is None or str(raw).strip() == "":
         return default
@@ -326,7 +382,29 @@ def _resolve_env_concurrency(source_env, default: int = 8) -> int:
         num = int(sval)
     except ValueError:
         sys.exit(f"非法的环境变量 CONCURRENCY：{raw!r}")
-    return _validate_int(num, "CONCURRENCY", 1, 16)
+    return _validate_int(num, "CONCURRENCY", 1, 32)
+
+
+def _resolve_frp_pool_count(source_env, default: int = 16) -> int:
+    raw = source_env.get("FRP_POOL_COUNT")
+    if raw is None or str(raw).strip() == "":
+        return default
+    try:
+        num = int(no_control_chars(str(raw), "FRP_POOL_COUNT").strip())
+    except ValueError:
+        return default
+    return max(1, min(64, num))
+
+
+def _resolve_frp_tcp_mux(source_env) -> bool:
+    """默认保持 tcpMux=true 与标准 frps.toml 默认配置协议一致；仅当 frps 端显式关闭 tcpMux 时设 FRP_TCP_MUX=false。"""
+    raw = source_env.get("FRP_TCP_MUX")
+    if raw is None or str(raw) == "":
+        return True
+    sval = no_control_chars(str(raw), "FRP_TCP_MUX").strip().lower()
+    if sval in ("0", "false", "no", "off"):
+        return False
+    return True
 
 
 def _resolve_llm_port(spec: dict, engine: str) -> int:
@@ -537,13 +615,20 @@ def render_config(spec: dict, out_dir: Path, env=None):
                 frp_remote_port = 28080
         except ValueError:
             frp_remote_port = 28080
+        frp_tcp_mux = _resolve_frp_tcp_mux(source_env)
+        frp_pool_count = _resolve_frp_pool_count(source_env, default=16)
+        transport_lines = [
+            "transport.tls.enable = true",
+            f"transport.tcpMux = {'true' if frp_tcp_mux else 'false'}",
+            f"transport.poolCount = {frp_pool_count}",
+        ]
         frpc = (
             f"serverAddr = {toml_str(vps_host, 'VPS_HOST')}\n"
             f"serverPort = {frp_server_port}\n"
             'auth.method = "token"\n'
             f"auth.token = {toml_str(frp_token, 'FRP_TOKEN')}\n"
-            "transport.tls.enable = true\n"
-            "transport.tcpMux = true\n\n"
+            + "\n".join(transport_lines)
+            + "\n\n"
             "[[proxies]]\n"
             f"name = {toml_str(proxy_name, 'proxy_name')}\n"
             'type = "tcp"\n'
@@ -606,10 +691,21 @@ def render_config(spec: dict, out_dir: Path, env=None):
             if not SAFE_BUDGET_RE.fullmatch(vision_budget):
                 vision_budget = "1GiB"
         max_concurrency = (
-            ea["max_concurrency"] if "max_concurrency" in ea else _resolve_env_concurrency(source_env, 8)
+            ea["max_concurrency"] if "max_concurrency" in ea else _resolve_env_concurrency(source_env, 16)
         )
+        max_pending = ea.get("max_pending_requests", 64)
+        pending_timeout = ea.get("pending_timeout", "90s")
         kv_dtype = ea.get("kv_dtype", "fp8")
+        swa_kv_dtype = ea.get("swa_kv_dtype", "fp8")
+        prefill_chunk = ea.get("prefill_chunk", 2048)
+        memory_headroom = ea.get("memory_headroom", "512MiB")
+        host_cache_cap = ea.get("host_cache_capacity", "auto")
+        proposal_head = ea.get("proposal_head", "full")
+        draft_tokens = ea.get("draft_tokens", 7)
         vision_enabled = ea.get("vision", True)
+        context_cache_block = "[context_cache]\nprefix_reuse = true\n"
+        if host_cache_cap != "auto":
+            context_cache_block += f"host_capacity = {toml_str(host_cache_cap, 'host_cache_capacity')}\n"
         toml = (
             "[model]\n"
             f"path = {toml_str(model_path, 'model_path')}\n"
@@ -618,19 +714,21 @@ def render_config(spec: dict, out_dir: Path, env=None):
             "device = 0\n"
             f"max_context = {max_context}\n"
             f"max_concurrency = {max_concurrency}\n"
+            f"max_pending_requests = {max_pending}\n"
+            f"pending_timeout = {toml_str(pending_timeout, 'pending_timeout')}\n"
             f"kv_dtype = {toml_str(kv_dtype, 'kv_dtype')}\n"
+            f"swa_kv_dtype = {toml_str(swa_kv_dtype, 'swa_kv_dtype')}\n"
             'linear_state_dtype = "fp32"\n'
             'ple_placement = "auto"\n'
             'context_capacity = "auto"\n'
-            'memory_headroom = "1GiB"\n'
-            "prefill_chunk = 4096\n"
+            f"memory_headroom = {toml_str(memory_headroom, 'memory_headroom')}\n"
+            f"prefill_chunk = {prefill_chunk}\n"
             "cuda_graph = true\n\n"
-            "[context_cache]\n"
-            "prefix_reuse = true\n\n"
+            f"{context_cache_block}\n"
             "[speculative]\n"
             'backend = "dflash2"\n'
-            "draft_tokens = 7\n"
-            'proposal_head = "full"\n\n'
+            f"draft_tokens = {draft_tokens}\n"
+            f"proposal_head = {toml_str(proposal_head, 'proposal_head')}\n\n"
             "[vision]\n"
             f"memory_budget = {toml_str(vision_budget, 'VISION_MEMORY_BUDGET')}\n\n"
             "[generation]\n"

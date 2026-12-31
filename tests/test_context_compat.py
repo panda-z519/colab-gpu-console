@@ -2922,5 +2922,761 @@ console.log("VM_ADV_CONTEXT_OK");
                 _stop_server(up_srv)
 
 
+class TestMaxConcurrencyAndLowLatencyOptimizations(unittest.TestCase):
+    """覆盖高并发与低延迟优化：HTTP/1.1 Keep-Alive、上游连接池与陈旧连接透明重试、desync 防护、frpc 连接池与 ninfer 高并发参数。"""
+
+    def test_compat_proxy_keepalive_upstream_pooling_stale_retry_and_desync_guard(self):
+        import time
+
+        upstream_client_ports = []
+        close_after_first = {"enabled": False}
+        close_idle_now = threading.Event()
+        slow_gate = threading.Event()
+        slow_entered = threading.Event()
+
+        class KeepAliveUpstreamHandler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, fmt, *args):
+                return
+
+            def _record_peer(self):
+                upstream_client_ports.append(self.client_address[1])
+
+            def do_GET(self):
+                self._record_peer()
+                body = b'{"status":"ok"}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                if close_after_first["enabled"]:
+                    self.send_header("Connection", "keep-alive")
+                    self.end_headers()
+                    self.wfile.write(body)
+                    self.wfile.flush()
+                    # 等代理确认将该连接放回空闲池后，再由上游主动关闭（100% 确定性触发陈旧池连接驱逐/重试）
+                    close_after_first["enabled"] = False
+                    close_idle_now.wait(timeout=2.0)
+                    self.close_connection = True
+                    return
+                self.send_header("Connection", "keep-alive")
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_POST(self):
+                self._record_peer()
+                cl = int(self.headers.get("Content-Length") or "0")
+                raw = self.rfile.read(cl) if cl > 0 else b"{}"
+                payload = json.loads(raw.decode("utf-8"))
+                if payload.get("slow"):
+                    slow_entered.set()
+                    slow_gate.wait(timeout=3.0)
+                if payload.get("stream"):
+                    chunks = [
+                        b'data: {"id":"cmpl-1","choices":[{"delta":{"content":"hi"}}]}\n\n',
+                        b"data: [DONE]\n\n",
+                    ]
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.send_header("Transfer-Encoding", "chunked")
+                    self.send_header("Connection", "keep-alive")
+                    self.end_headers()
+                    for part in chunks:
+                        self.wfile.write(f"{len(part):x}\r\n".encode("ascii") + part + b"\r\n")
+                    self.wfile.write(b"0\r\n\r\n")
+                    self.wfile.flush()
+                    return
+                body = json.dumps({"ok": True, "echo": payload.get("tag", "")}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Connection", "keep-alive")
+                self.end_headers()
+                self.wfile.write(body)
+
+        up_srv, up_port = _start_mock_upstream(KeepAliveUpstreamHandler)
+        proxy_port = _free_port()
+        proxy_srv = cp_mod.CompatProxyServer(
+            ("127.0.0.1", proxy_port),
+            upstream_host="127.0.0.1",
+            upstream_port=up_port,
+            spec_path="",
+            max_body_bytes=1024,
+        )
+        self.assertEqual(proxy_srv.request_queue_size, 128)
+        self.assertEqual(proxy_srv.max_concurrent_requests, 128)
+
+        t = threading.Thread(target=proxy_srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+        t.start()
+        try:
+            # 1) 客户端复用单条 Keep-Alive TCP 连接连续完成 GET /health + POST JSON + POST SSE
+            conn = http.client.HTTPConnection("127.0.0.1", proxy_port, timeout=5)
+            conn.request("GET", "/health", headers={"Connection": "keep-alive"})
+            r1 = conn.getresponse()
+            self.assertEqual(r1.status, 200)
+            self.assertEqual(r1.getheader("Connection"), "keep-alive")
+            r1.read()
+            local_port_1 = conn.sock.getsockname()[1]
+
+            conn.request(
+                "POST",
+                "/v1/chat/completions",
+                body=json.dumps({"model": "demo", "tag": "ka-json", "messages": [{"role": "user", "content": "hi"}]}).encode("utf-8"),
+                headers={"Content-Type": "application/json", "Connection": "keep-alive"},
+            )
+            r2 = conn.getresponse()
+            self.assertEqual(r2.status, 200)
+            self.assertEqual(r2.getheader("Connection"), "keep-alive")
+            self.assertEqual(json.loads(r2.read().decode("utf-8"))["echo"], "ka-json")
+            self.assertEqual(conn.sock.getsockname()[1], local_port_1)
+
+            conn.request(
+                "POST",
+                "/v1/chat/completions",
+                body=json.dumps({"model": "demo", "stream": True, "messages": [{"role": "user", "content": "hi"}]}).encode("utf-8"),
+                headers={"Content-Type": "application/json", "Connection": "keep-alive"},
+            )
+            r3 = conn.getresponse()
+            self.assertEqual(r3.status, 200)
+            self.assertEqual(r3.getheader("Connection"), "keep-alive")
+            sse_data = r3.read().decode("utf-8")
+            self.assertIn("data: [DONE]", sse_data)
+            self.assertEqual(conn.sock.getsockname()[1], local_port_1)
+            conn.close()
+
+            # 上游连接池复用：3 次请求应全部复用了同一条上游 TCP 连接（端口唯一）
+            self.assertEqual(len(upstream_client_ports), 3)
+            self.assertEqual(len(set(upstream_client_ports)), 1)
+
+            # 2) 陈旧池化连接透明重试：先放回一条即将被上游断开的空闲连接，确认真正入池后再由上游断开并验证透明重建返回 200
+            proxy_srv.upstream_pool.close_all()
+            proxy_srv.upstream_pool._closed = False
+            close_idle_now.clear()
+            close_after_first["enabled"] = True
+            conn2 = http.client.HTTPConnection("127.0.0.1", proxy_port, timeout=5)
+            conn2.request("GET", "/health", headers={"Connection": "keep-alive"})
+            ra = conn2.getresponse()
+            self.assertEqual(ra.status, 200)
+            ra.read()
+            # 等待代理将热连接归还到空闲池（100% 验证入池，绝不空跑）
+            deadline = time.monotonic() + 1.0
+            pooled_seen = False
+            while time.monotonic() < deadline:
+                with proxy_srv.upstream_pool._lock:
+                    if len(proxy_srv.upstream_pool._idle) >= 1:
+                        pooled_seen = True
+                        break
+                time.sleep(0.01)
+            self.assertTrue(pooled_seen, "首次请求后连接应实际归还到连接池中")
+            # 触发上游主动断开空闲连接，使池中连接变为陈旧死连接
+            close_idle_now.set()
+            time.sleep(0.05)
+            conn2.request("GET", "/health", headers={"Connection": "keep-alive"})
+            rb = conn2.getresponse()
+            self.assertEqual(rb.status, 200)
+            rb.read()
+            conn2.close()
+            self.assertGreaterEqual(len(set(upstream_client_ports[-2:])), 2)
+
+            # 3) 反例：超限 413 在客户端声明 keep-alive 时也必须强制 Connection: close 防 HTTP desync
+            with socket.create_connection(("127.0.0.1", proxy_port), timeout=5) as sock:
+                sock.sendall(
+                    b"POST /v1/chat/completions HTTP/1.1\r\n"
+                    b"Host: 127.0.0.1\r\n"
+                    b"Connection: keep-alive\r\n"
+                    b"Content-Type: application/json\r\n"
+                    b"Content-Length: 4096\r\n\r\n"
+                )
+                raw_resp = sock.recv(4096).decode("utf-8", errors="replace")
+            self.assertIn("413", raw_resp.splitlines()[0])
+            self.assertIn("connection: close", raw_resp.lower())
+
+            # 4) 反例：503 过载早拒同样必须强制 Connection: close
+            proxy_port_tiny = _free_port()
+            tiny_srv = cp_mod.CompatProxyServer(
+                ("127.0.0.1", proxy_port_tiny),
+                upstream_host="127.0.0.1",
+                upstream_port=up_port,
+                spec_path="",
+                max_concurrent_requests=1,
+            )
+            tt = threading.Thread(target=tiny_srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+            tt.start()
+            try:
+                def _hold_slot():
+                    c = http.client.HTTPConnection("127.0.0.1", proxy_port_tiny, timeout=5)
+                    c.request(
+                        "POST",
+                        "/v1/chat/completions",
+                        body=json.dumps({"model": "demo", "slow": True, "messages": [{"role": "user", "content": "hold"}]}).encode("utf-8"),
+                        headers={"Content-Type": "application/json", "Connection": "close"},
+                    )
+                    r = c.getresponse()
+                    r.read()
+                    c.close()
+
+                holder = threading.Thread(target=_hold_slot, daemon=True)
+                holder.start()
+                self.assertTrue(slow_entered.wait(timeout=2.0))
+                with socket.create_connection(("127.0.0.1", proxy_port_tiny), timeout=5) as sock:
+                    sock.sendall(
+                        b"POST /v1/chat/completions HTTP/1.1\r\n"
+                        b"Host: 127.0.0.1\r\n"
+                        b"Connection: keep-alive\r\n"
+                        b"Content-Type: application/json\r\n"
+                        b"Content-Length: 2\r\n\r\n{}"
+                    )
+                    raw_503 = sock.recv(4096).decode("utf-8", errors="replace")
+                self.assertIn("503", raw_503.splitlines()[0])
+                self.assertIn("connection: close", raw_503.lower())
+                slow_gate.set()
+                holder.join(timeout=3.0)
+            finally:
+                slow_gate.set()
+                _stop_server(tiny_srv)
+        finally:
+            close_idle_now.set()
+            _stop_server(proxy_srv)
+            _stop_server(up_srv)
+
+    def test_frpc_pool_and_ninfer_high_concurrency_config_and_negative_guards(self):
+        # 1) 默认 ninfer 配置：frpc 保持 tcpMux=true 与标准 frps 协议一致 + 开启 16 预建连接池，ninfer 启用高并发低延迟默认值
+        base_spec = mc_mod.build_deploy_spec("g4", {"selectedModel": {"id": "qwen4-35b-a3b-allowa4"}})
+        with tempfile.TemporaryDirectory() as td:
+            out_dir = Path(td)
+            env = {"API_TOKEN": "tok-1", "VPS_HOST": "vps.example.com", "FRP_TOKEN": "frp-1", "NINFER_SESSION": "g4-ninfer"}
+            ruc_mod.render_config(base_spec, out_dir, env=env)
+            frpc_txt = (out_dir / "frpc.toml").read_text(encoding="utf-8")
+            self.assertIn("transport.tcpMux = true", frpc_txt)
+            self.assertIn("transport.poolCount = 16", frpc_txt)
+
+            toml_txt = (out_dir / "ninfer.local.toml").read_text(encoding="utf-8")
+            self.assertIn("max_concurrency = 16", toml_txt)
+            self.assertIn("max_pending_requests = 64", toml_txt)
+            self.assertIn('pending_timeout = "90s"', toml_txt)
+            self.assertIn('kv_dtype = "fp8"', toml_txt)
+            self.assertIn('swa_kv_dtype = "fp8"', toml_txt)
+            self.assertIn("prefill_chunk = 2048", toml_txt)
+            self.assertIn('memory_headroom = "512MiB"', toml_txt)
+            self.assertIn('proposal_head = "full"', toml_txt)
+            self.assertIn("draft_tokens = 7", toml_txt)
+            self.assertNotIn("host_capacity =", toml_txt)
+
+            # 支持通过环境变量覆写 FRP_POOL_COUNT 与 FRP_TCP_MUX=false（需 frps 同步关闭 tcpMux 时使用）
+            ruc_mod.render_config(base_spec, out_dir, env=dict(env, FRP_POOL_COUNT="24"))
+            frpc_pool = (out_dir / "frpc.toml").read_text(encoding="utf-8")
+            self.assertIn("transport.tcpMux = true", frpc_pool)
+            self.assertIn("transport.poolCount = 24", frpc_pool)
+
+            ruc_mod.render_config(base_spec, out_dir, env=dict(env, FRP_TCP_MUX="false", FRP_POOL_COUNT="12"))
+            frpc_nomux = (out_dir / "frpc.toml").read_text(encoding="utf-8")
+            self.assertIn("transport.tcpMux = false", frpc_nomux)
+            self.assertIn("transport.poolCount = 12", frpc_nomux)
+
+        # 2) 自定义 ninfer 高并发参数完整通过 catalog 校验与 TOML 渲染
+        tuned_raw = {
+            "id": "qwen4-35b-a3b-allowa4",
+            "engine_args": {
+                "max_concurrency": 24,
+                "max_pending_requests": 128,
+                "pending_timeout": "120s",
+                "kv_dtype": "nvfp4",
+                "swa_kv_dtype": "bf16",
+                "prefill_chunk": 4096,
+                "memory_headroom": "768MiB",
+                "host_cache_capacity": "48GiB",
+                "proposal_head": "optimized",
+                "draft_tokens": 5,
+            },
+        }
+        tuned_norm = mc_mod.normalize_selected_model(tuned_raw, strict=True)
+        self.assertEqual(tuned_norm["engine_args"]["max_concurrency"], 24)
+        self.assertEqual(tuned_norm["engine_args"]["kv_dtype"], "nvfp4")
+        self.assertEqual(tuned_norm["engine_args"]["host_cache_capacity"], "48GiB")
+        tuned_spec = mc_mod.build_deploy_spec("g4", {"selectedModel": tuned_norm})
+        with tempfile.TemporaryDirectory() as td:
+            out_dir = Path(td)
+            ruc_mod.render_config(tuned_spec, out_dir, env={"API_TOKEN": "tok-1"})
+            toml_txt = (out_dir / "ninfer.local.toml").read_text(encoding="utf-8")
+            self.assertIn("max_concurrency = 24", toml_txt)
+            self.assertIn("max_pending_requests = 128", toml_txt)
+            self.assertIn('pending_timeout = "120s"', toml_txt)
+            self.assertIn('kv_dtype = "nvfp4"', toml_txt)
+            self.assertIn('swa_kv_dtype = "bf16"', toml_txt)
+            self.assertIn("prefill_chunk = 4096", toml_txt)
+            self.assertIn('memory_headroom = "768MiB"', toml_txt)
+            self.assertIn('host_capacity = "48GiB"', toml_txt)
+            self.assertIn('proposal_head = "optimized"', toml_txt)
+            self.assertIn("draft_tokens = 5", toml_txt)
+
+        # 3) 反例：跨引擎拦截 + 非法参数 Fail-Fast（含 High-1/Medium-4：host_cache_capacity 两端严格对齐 + FRP_TCP_MUX 控制字符拦截）
+        bad_catalog_cases = [
+            {"id": "qwen4-35b-a3b-iq3-xxs-v3", "engine_args": {"kv_dtype": "nvfp4"}},
+            {"id": "qwen4-35b-a3b-iq3-xxs-v3", "engine_args": {"swa_kv_dtype": "fp8"}},
+            {"id": "qwen4-35b-a3b-iq3-xxs-v3", "engine_args": {"prefill_chunk": 2048}},
+            {"id": "qwen4-35b-a3b-allowa4", "engine_args": {"prefill_chunk": 1000}},
+            {"id": "qwen4-35b-a3b-allowa4", "engine_args": {"max_concurrency": 64}},
+            {"id": "qwen4-35b-a3b-allowa4", "engine_args": {"pending_timeout": "90"}},
+            {"id": "qwen4-35b-a3b-allowa4", "engine_args": {"draft_tokens": 20}},
+            {"id": "qwen4-35b-a3b-allowa4", "engine_args": {"host_cache_capacity": "0"}},
+            {"id": "qwen4-35b-a3b-allowa4", "engine_args": {"host_cache_capacity": "0GiB"}},
+            {"id": "qwen4-35b-a3b-allowa4", "engine_args": {"host_cache_capacity": "48GiB\nbad=1"}},
+        ]
+        for bad in bad_catalog_cases:
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    mc_mod.normalize_selected_model(bad, strict=True)
+
+        # High-1: host_cache_capacity="default" 与 "0B" 均写入 [context_cache]（避免 supervise.py 动态覆写 "default"）
+        for cap_val in ("default", "0B"):
+            norm_cap = mc_mod.normalize_selected_model(
+                {"id": "qwen4-35b-a3b-allowa4", "engine_args": {"host_cache_capacity": cap_val}},
+                strict=True,
+            )
+            spec_cap = mc_mod.build_deploy_spec("g4", {"selectedModel": norm_cap})
+            with tempfile.TemporaryDirectory() as td:
+                ruc_mod.render_config(spec_cap, Path(td), env={"API_TOKEN": "tok-1"})
+                toml_txt = (Path(td) / "ninfer.local.toml").read_text(encoding="utf-8")
+                self.assertIn(f'host_capacity = "{cap_val}"', toml_txt)
+
+        # Medium-4: FRP_TCP_MUX 含控制字符必须 Fail-Fast 退出
+        with tempfile.TemporaryDirectory() as td:
+            with self.assertRaises(SystemExit):
+                ruc_mod.render_config(
+                    base_spec,
+                    Path(td),
+                    env={"API_TOKEN": "tok-1", "VPS_HOST": "vps.example.com", "FRP_TOKEN": "frp-1", "FRP_TCP_MUX": "false\n"},
+                )
+
+    def test_review_regressions_timeout_no_retry_truncation_smuggling_and_pool_lifecycle(self):
+        """覆盖审查全部高危回归：非幂等 POST 超时/推理中途崩溃绝不重试、定长提前 EOF 断连且不回池、RFC 9112 防走私、池关闭防泄漏与超时刷新。"""
+        import time
+
+        post_counts = {"timeout": 0, "mid_crash": 0, "fresh_drop": 0}
+
+        class AdversarialUpstreamHandler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, fmt, *args):
+                return
+
+            def do_GET(self):
+                if self.path == "/eof-no-cl":
+                    body = b'{"eof_delimited":true}'
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    self.wfile.write(body)
+                    self.wfile.flush()
+                    self.close_connection = True
+                    return
+                if self.path == "/truncated-cl":
+                    # 声明 Content-Length: 100 但仅写 10 字节后直接断开（模拟上游崩溃）
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", "100")
+                    self.send_header("Connection", "keep-alive")
+                    self.end_headers()
+                    self.wfile.write(b'{"part":1}')
+                    self.wfile.flush()
+                    self.close_connection = True
+                    return
+                body = b'{"status":"ok"}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Connection", "keep-alive")
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_HEAD(self):
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                if self.path != "/head-no-cl":
+                    self.send_header("Content-Length", "15")
+                self.send_header("Connection", "keep-alive")
+                self.end_headers()
+
+            def do_DELETE(self):
+                self.send_response(204)
+                self.send_header("Connection", "keep-alive")
+                self.end_headers()
+
+            def do_POST(self):
+                cl = int(self.headers.get("Content-Length") or "0")
+                raw = self.rfile.read(cl) if cl > 0 else b"{}"
+                payload = json.loads(raw.decode("utf-8"))
+                mode = payload.get("mode", "")
+                if mode == "timeout":
+                    post_counts["timeout"] += 1
+                    time.sleep(0.55)
+                    return
+                if mode == "mid_crash":
+                    post_counts["mid_crash"] += 1
+                    # 模拟已开始推理 0.6s 后上游 OOM 崩溃断连
+                    time.sleep(0.6)
+                    self.close_connection = True
+                    self.connection.close()
+                    return
+                if mode == "fresh_drop":
+                    post_counts["fresh_drop"] += 1
+                    self.close_connection = True
+                    self.connection.close()
+                    return
+                body = b'{"ok":true}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Connection", "keep-alive")
+                self.end_headers()
+                self.wfile.write(body)
+
+        up_srv, up_port = _start_mock_upstream(AdversarialUpstreamHandler)
+        proxy_port = _free_port()
+        proxy_srv = cp_mod.CompatProxyServer(
+            ("127.0.0.1", proxy_port),
+            upstream_host="127.0.0.1",
+            upstream_port=up_port,
+            spec_path="",
+            timeout_sec=0.35,
+            client_read_timeout_sec=0.4,
+        )
+        t = threading.Thread(target=proxy_srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+        t.start()
+        try:
+            # 1) Critical-1a: 预热池连接后，POST 推理超时绝不二次重发
+            st, _, _ = _http_json(proxy_port, "GET", "/health")
+            self.assertEqual(st, 200)
+            st, _, _ = _http_json(
+                proxy_port,
+                "POST",
+                "/v1/chat/completions",
+                body={"model": "demo", "mode": "timeout", "messages": [{"role": "user", "content": "hi"}]},
+            )
+            self.assertEqual(st, 502)
+            self.assertEqual(post_counts["timeout"], 1)
+
+            # 2) Critical-1b: 新连接（reused=False）断连绝不重试非幂等 POST
+            proxy_srv.upstream_pool.close_all()
+            proxy_srv.upstream_pool._closed = False
+            st, _, _ = _http_json(
+                proxy_port,
+                "POST",
+                "/v1/chat/completions",
+                body={"model": "demo", "mode": "fresh_drop", "messages": [{"role": "user", "content": "hi"}]},
+            )
+            self.assertEqual(st, 502)
+            self.assertEqual(post_counts["fresh_drop"], 1)
+
+            # 3) Critical-1c: 复用连接推理中途（>0.5s）OOM 断连绝不二次重发
+            proxy_srv.timeout_sec = 2.0
+            st, _, _ = _http_json(proxy_port, "GET", "/health")
+            self.assertEqual(st, 200)
+            st, _, _ = _http_json(
+                proxy_port,
+                "POST",
+                "/v1/chat/completions",
+                body={"model": "demo", "mode": "mid_crash", "messages": [{"role": "user", "content": "hi"}]},
+            )
+            self.assertEqual(st, 502)
+            self.assertEqual(post_counts["mid_crash"], 1)
+
+            # 4) Critical-2: 上游定长提前 EOF 截断时，代理必须关闭客户端连接（不死锁）且严禁将死连接回池
+            proxy_srv.upstream_pool.close_all()
+            proxy_srv.upstream_pool._closed = False
+            with socket.create_connection(("127.0.0.1", proxy_port), timeout=3) as sock:
+                sock.sendall(b"GET /truncated-cl HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\n\r\n")
+                chunks = []
+                while True:
+                    data = sock.recv(4096)
+                    if not data:
+                        break
+                    chunks.append(data)
+            raw_trunc = b"".join(chunks)
+            self.assertIn(b'{"part":1}', raw_trunc)
+            # 池内严禁残留任何死连接
+            with proxy_srv.upstream_pool._lock:
+                self.assertEqual(len(proxy_srv.upstream_pool._idle), 0)
+
+            # 5) Critical-3a: 未消费请求体的路由（POST /_compat/usage-stats、带 body GET /health）强制 Connection: close 防走私
+            for raw_req, expected_code in (
+                (
+                    b"POST /_compat/usage-stats HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\nContent-Length: 16\r\n\r\nGET /health HTTP",
+                    "405",
+                ),
+                (
+                    b"GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\nContent-Length: 10\r\n\r\n0123456789",
+                    "200",
+                ),
+            ):
+                with socket.create_connection(("127.0.0.1", proxy_port), timeout=3) as sock:
+                    sock.sendall(raw_req)
+                    resp_raw = sock.recv(4096).decode("utf-8", errors="replace")
+                self.assertIn(expected_code, resp_raw.splitlines()[0])
+                self.assertIn("connection: close", resp_raw.lower())
+
+            # 6) Critical-3b: RFC 9112 走私/歧义头（CL+TE、双不等 CL、非 chunked TE）必须 400 + Connection: close
+            smuggle_reqs = [
+                b"POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\nTransfer-Encoding: chunked\r\nContent-Length: 2\r\n\r\n0\r\n\r\n",
+                b"POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\nContent-Length: 2\r\nContent-Length: 10\r\n\r\n{}",
+                b"POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\nTransfer-Encoding: gzip\r\n\r\n{}",
+            ]
+            for sreq in smuggle_reqs:
+                with socket.create_connection(("127.0.0.1", proxy_port), timeout=3) as sock:
+                    sock.sendall(sreq)
+                    resp_raw = sock.recv(4096).decode("utf-8", errors="replace")
+                self.assertIn("400", resp_raw.splitlines()[0])
+                self.assertIn("connection: close", resp_raw.lower())
+
+            # 7) Medium-3 / NEW-1 & Keep-Alive 复用覆盖：EOF 界定上游响应升级 chunked + HEAD(保留原 CL 且不伪造 0) + 204 后同连接续发正常
+            conn = http.client.HTTPConnection("127.0.0.1", proxy_port, timeout=5)
+            conn.request("GET", "/eof-no-cl", headers={"Connection": "keep-alive"})
+            r_eof = conn.getresponse()
+            self.assertEqual(r_eof.status, 200)
+            self.assertEqual(r_eof.getheader("Transfer-Encoding"), "chunked")
+            self.assertEqual(json.loads(r_eof.read().decode("utf-8")), {"eof_delimited": True})
+            port_ka = conn.sock.getsockname()[1]
+
+            conn.request("HEAD", "/v1/models", headers={"Connection": "keep-alive"})
+            r_head = conn.getresponse()
+            self.assertEqual(r_head.status, 200)
+            self.assertIsNone(r_head.getheader("Transfer-Encoding"))
+            self.assertEqual(r_head.getheader("Content-Length"), "15")
+            r_head.read()
+            self.assertEqual(conn.sock.getsockname()[1], port_ka)
+
+            conn.request("HEAD", "/head-no-cl", headers={"Connection": "keep-alive"})
+            r_head_nocl = conn.getresponse()
+            self.assertEqual(r_head_nocl.status, 200)
+            self.assertIsNone(r_head_nocl.getheader("Transfer-Encoding"))
+            self.assertIsNone(r_head_nocl.getheader("Content-Length"))
+            r_head_nocl.read()
+            self.assertEqual(conn.sock.getsockname()[1], port_ka)
+
+            conn.request("DELETE", "/v1/videos/1", headers={"Connection": "keep-alive"})
+            r_204 = conn.getresponse()
+            self.assertEqual(r_204.status, 204)
+            self.assertIsNone(r_204.getheader("Transfer-Encoding"))
+            r_204.read()
+            self.assertEqual(conn.sock.getsockname()[1], port_ka)
+
+            conn.request("GET", "/health", headers={"Connection": "keep-alive"})
+            r_after = conn.getresponse()
+            self.assertEqual(r_after.status, 200)
+            r_after.read()
+            self.assertEqual(conn.sock.getsockname()[1], port_ka)
+            conn.close()
+
+            # 7b) NEW-4: 多行 Connection 头中第二行含 close 时必须关闭连接
+            with socket.create_connection(("127.0.0.1", proxy_port), timeout=3) as sock:
+                sock.sendall(
+                    b"GET /health HTTP/1.1\r\n"
+                    b"Host: 127.0.0.1\r\n"
+                    b"Connection: keep-alive\r\n"
+                    b"Connection: close\r\n\r\n"
+                )
+                raw_mc = sock.recv(4096).decode("utf-8", errors="replace")
+            self.assertIn("200", raw_mc.splitlines()[0])
+            self.assertIn("connection: close", raw_mc.lower())
+
+            # 8) 超时刷新校验：/health（3s）回池后被 timeout_sec=7.0 的 POST 复用时，socket timeout 必须刷新为 7.0
+            def _wait_idle_timeout(expected_timeout):
+                deadline = time.monotonic() + 1.0
+                last_len = 0
+                last_to = None
+                while time.monotonic() < deadline:
+                    with proxy_srv.upstream_pool._lock:
+                        last_len = len(proxy_srv.upstream_pool._idle)
+                        if last_len == 1 and proxy_srv.upstream_pool._idle[-1][0].sock is not None:
+                            last_to = proxy_srv.upstream_pool._idle[-1][0].sock.gettimeout()
+                            if abs(last_to - expected_timeout) < 0.05:
+                                return last_len, last_to
+                    time.sleep(0.01)
+                return last_len, last_to
+
+            proxy_srv.timeout_sec = 7.0
+            proxy_srv.upstream_pool.close_all()
+            proxy_srv.upstream_pool._closed = False
+            st, _, _ = _http_json(proxy_port, "GET", "/health")
+            self.assertEqual(st, 200)
+            n_idle, to_val = _wait_idle_timeout(3.0)
+            self.assertEqual(n_idle, 1)
+            self.assertAlmostEqual(to_val, 3.0, places=2)
+            st, _, _ = _http_json(
+                proxy_port,
+                "POST",
+                "/v1/chat/completions",
+                body={"model": "demo", "messages": [{"role": "user", "content": "hi"}]},
+            )
+            self.assertEqual(st, 200)
+            n_idle2, to_val2 = _wait_idle_timeout(7.0)
+            self.assertEqual(n_idle2, 1)
+            self.assertAlmostEqual(to_val2, 7.0, places=2)
+
+            # 9) Medium-1: 池关闭屏障与左端过期清理（close_all 后 release 必须立即关闭而非重新入池）
+            pool = cp_mod._UpstreamConnectionPool("127.0.0.1", up_port, max_size=4, idle_ttl_sec=1.0)
+            c_old = http.client.HTTPConnection("127.0.0.1", up_port, timeout=3)
+            c_old.connect()
+            c_new = http.client.HTTPConnection("127.0.0.1", up_port, timeout=3)
+            c_new.connect()
+            with pool._lock:
+                pool._idle.append((c_old, time.monotonic() - 10.0))
+            pool.release(c_new, True)
+            self.assertIsNone(c_old.sock)  # 左端过期连接已在 release 时自动清理关闭
+            pool.close_all()
+            self.assertIsNone(c_new.sock)
+            c_late = http.client.HTTPConnection("127.0.0.1", up_port, timeout=3)
+            c_late.connect()
+            pool.release(c_late, True)
+            self.assertIsNone(c_late.sock)  # close_all 后晚到归还的连接被立即关闭，绝不泄漏回池
+            with pool._lock:
+                self.assertEqual(len(pool._idle), 0)
+        finally:
+            _stop_server(proxy_srv)
+            _stop_server(up_srv)
+
+    def test_frontend_apply_adv_context_preserves_nvfp4_custom_concurrency_and_extra_args(self):
+        """High-2 回归：Node vm 真执行 syncAdvContextPanel + applyAdvContextFromControls，确保保存时不清空 nvfp4/自定义并发/扩展 engine_args。"""
+        import subprocess
+
+        html = (ROOT / "web" / "index.html").read_text(encoding="utf-8")
+        start = html.index("const BUILTIN_DEFAULT_MAX_CONTEXT = {")
+        end = html.index("function renderFleetContextWarning(", start)
+        snippet = html[start:end]
+
+        node_driver = r"""
+const vm = require("vm");
+const snippet = process.env.SNIPPET;
+
+function makeOption(val, text = "") {
+  return {
+    value: val, textContent: text, hidden: false, disabled: false, dataset: {},
+    remove() { if (this._parent) this._parent.options = this._parent.options.filter(o => o !== this); },
+  };
+}
+function makeSelect(opts) {
+  const sel = {
+    value: "",
+    disabled: false,
+    options: opts,
+    querySelector(s) {
+      const m = s.match(/option\[value="([^"]*)"\]/);
+      return m ? this.options.find(o => o.value === m[1]) || null : null;
+    },
+    querySelectorAll(s) {
+      if (s.includes('data-adv-custom="1"')) return this.options.filter(o => o.dataset.advCustom === "1");
+      return [];
+    },
+    appendChild(o) { o._parent = this; this.options.push(o); },
+  };
+  opts.forEach(o => { o._parent = sel; });
+  return sel;
+}
+const fields = {};
+const box = {
+  hidden: false,
+  open: false,
+  querySelector(s) {
+    const m = s.match(/data-adv-field="([^"]+)"/);
+    if (!m) return null;
+    if (!fields[m[1]]) fields[m[1]] = { hidden: false };
+    return fields[m[1]];
+  },
+};
+const els = {
+  advContextBox: box,
+  advMaxContext: makeSelect([makeOption(""), makeOption("262144"), makeOption("524288")]),
+  advMaxConcurrency: makeSelect([makeOption(""), makeOption("8"), makeOption("16"), makeOption("24"), makeOption("32")]),
+  advKvDtype: makeSelect([makeOption(""), makeOption("fp8"), makeOption("bf16"), makeOption("int8"), makeOption("nvfp4"), makeOption("k8v4")]),
+  advVisionEnabled: { checked: true },
+  advVisionBudget: makeSelect([makeOption(""), makeOption("2GiB")]),
+  advLlamaParallel: makeSelect([makeOption(""), makeOption("4")]),
+  advLlamaCtxSize: makeSelect([makeOption(""), makeOption("32768")]),
+  advCtxSummaryBadge: { textContent: "" },
+  advClientCtxHint: { textContent: "" },
+};
+
+const ctx = {
+  App: { activeMachineIdx: 0, draftMachines: [{ keepaliveOnly: false }], draftModel: null, draftDirty: false },
+  document: {
+    getElementById: (id) => els[id] || null,
+    createElement: () => makeOption(""),
+  },
+  setTextIfChanged(el, txt) { if (el) el.textContent = txt; },
+  cloneModelDraft(m) { return JSON.parse(JSON.stringify(m)); },
+  syncCurrentDraftToActiveMachine() {},
+  renderMachineFleet() {},
+  updateConfigDrawerSummary() {},
+  scheduleAutoSave() {},
+};
+vm.createContext(ctx);
+vm.runInContext(snippet, ctx);
+
+// 1) ninfer 携带 kv_dtype="nvfp4"、非枚举 max_concurrency=12 及新增非 UI engine_args，切换视觉开关并保存后全部必须完整保留
+ctx.App.draftModel = {
+  id: "qwen4-35b-a3b-allowa4",
+  engine: "ninfer",
+  max_context: 524288,
+  engine_args: {
+    kv_dtype: "nvfp4",
+    max_concurrency: 12,
+    prefill_chunk: 2048,
+    swa_kv_dtype: "fp8",
+    host_cache_capacity: "48GiB",
+  },
+};
+ctx.syncAdvContextPanel();
+if (els.advKvDtype.value !== "nvfp4" || els.advMaxConcurrency.value !== "12") {
+  throw new Error("sync failed to keep nvfp4/12: " + JSON.stringify({ kv: els.advKvDtype.value, conc: els.advMaxConcurrency.value }));
+}
+els.advVisionEnabled.checked = false;
+ctx.applyAdvContextFromControls();
+const savedArgs = ctx.App.draftModel.engine_args || {};
+if (
+  savedArgs.kv_dtype !== "nvfp4" ||
+  savedArgs.max_concurrency !== 12 ||
+  savedArgs.prefill_chunk !== 2048 ||
+  savedArgs.swa_kv_dtype !== "fp8" ||
+  savedArgs.host_cache_capacity !== "48GiB" ||
+  savedArgs.vision !== false
+) {
+  throw new Error("applyAdvContextFromControls lost args: " + JSON.stringify(savedArgs));
+}
+
+// 2) ninfer-all 必须隐藏/禁用 fp8、nvfp4、k8v4，且保存时绝不保留 nvfp4
+ctx.App.draftModel = {
+  id: "qwen4-35b-a3b-iq3-xxs-v3",
+  engine: "ninfer-all",
+  max_context: 262144,
+  engine_args: { kv_dtype: "nvfp4" },
+};
+ctx.syncAdvContextPanel();
+for (const blocked of ["fp8", "nvfp4", "k8v4"]) {
+  const opt = els.advKvDtype.querySelector(`option[value="${blocked}"]`);
+  if (!opt.hidden || !opt.disabled) {
+    throw new Error("ninfer-all must block " + blocked);
+  }
+}
+if (els.advKvDtype.value !== "") {
+  throw new Error("ninfer-all must reset nvfp4 to empty");
+}
+ctx.applyAdvContextFromControls();
+if (ctx.App.draftModel.engine_args && ctx.App.draftModel.engine_args.kv_dtype) {
+  throw new Error("ninfer-all saved illegal kv_dtype: " + JSON.stringify(ctx.App.draftModel.engine_args));
+}
+console.log("VM_ADV_APPLY_OK");
+"""
+        res = subprocess.run(
+            ["node", "-e", node_driver],
+            env={**os.environ, "SNIPPET": snippet},
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        self.assertEqual(res.returncode, 0, f"applyAdvContextFromControls VM failed:\n{res.stderr}\n{res.stdout}")
+        self.assertIn("VM_ADV_APPLY_OK", res.stdout)
+
+
 if __name__ == "__main__":
     unittest.main()

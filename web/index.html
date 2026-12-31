@@ -11849,11 +11849,14 @@ main.container {
               <div class="adv-ctx-field" data-adv-field="max_concurrency" hidden>
                 <label class="adv-ctx-label" for="advMaxConcurrency">最大并发 (max_concurrency)</label>
                 <select class="form-select" id="advMaxConcurrency">
-                  <option value="">模型默认 (8)</option>
+                  <option value="">模型默认 (16)</option>
                   <option value="1">1</option>
                   <option value="2">2</option>
                   <option value="4">4</option>
                   <option value="8">8</option>
+                  <option value="16">16</option>
+                  <option value="24">24</option>
+                  <option value="32">32</option>
                 </select>
               </div>
               <div class="adv-ctx-field" data-adv-field="kv_dtype" hidden>
@@ -11863,6 +11866,8 @@ main.container {
                   <option value="fp8">FP8 (省显存)</option>
                   <option value="bf16">BF16 (高精度)</option>
                   <option value="int8">INT8 (Ampere 省显存)</option>
+                  <option value="nvfp4">NVFP4 (极致省显存)</option>
+                  <option value="k8v4">K8V4 (混合省显存)</option>
                 </select>
               </div>
               <div class="adv-ctx-field" data-adv-field="vision" hidden>
@@ -17459,7 +17464,23 @@ function syncAdvContextPanel() {
 
   const concSel = document.getElementById("advMaxConcurrency");
   if (concSel) {
-    concSel.value = args.max_concurrency != null && args.max_concurrency !== "" ? String(args.max_concurrency) : "";
+    concSel.querySelectorAll('option[data-adv-custom="1"]').forEach(opt => opt.remove());
+    const defConcOpt = concSel.querySelector('option[value=""]');
+    if (defConcOpt) {
+      defConcOpt.textContent = isNinfer ? "模型默认 (16)" : "模型默认 (8)";
+    }
+    const rawConc = args.max_concurrency != null && args.max_concurrency !== "" ? String(args.max_concurrency) : "";
+    if (rawConc) {
+      const exists = Array.from(concSel.options).some(o => o.value === rawConc);
+      if (!exists) {
+        const opt = document.createElement("option");
+        opt.value = rawConc;
+        opt.dataset.advCustom = "1";
+        opt.textContent = rawConc;
+        concSel.appendChild(opt);
+      }
+    }
+    concSel.value = rawConc;
   }
 
   const kvSel = document.getElementById("advKvDtype");
@@ -17468,13 +17489,16 @@ function syncAdvContextPanel() {
     if (defKvOpt) {
       defKvOpt.textContent = isNinfer ? "引擎默认 (FP8)" : "引擎默认 (BF16)";
     }
-    const fp8Opt = kvSel.querySelector('option[value="fp8"]');
-    if (fp8Opt) {
-      fp8Opt.hidden = isNinferAll;
-      fp8Opt.disabled = isNinferAll;
-    }
+    ["fp8", "nvfp4", "k8v4"].forEach(val => {
+      const opt = kvSel.querySelector(`option[value="${val}"]`);
+      if (opt) {
+        opt.hidden = isNinferAll;
+        opt.disabled = isNinferAll;
+      }
+    });
     const curKv = args.kv_dtype ? String(args.kv_dtype).toLowerCase() : "";
-    kvSel.value = (isNinferAll && curKv === "fp8") ? "" : curKv;
+    const allowedKv = isNinferAll ? ["bf16", "int8"] : ["fp8", "bf16", "int8", "nvfp4", "k8v4"];
+    kvSel.value = (curKv && allowedKv.includes(curKv)) ? curKv : "";
   }
 
   const visChk = document.getElementById("advVisionEnabled");
@@ -17508,7 +17532,8 @@ function syncAdvContextPanel() {
   const badgeParts = [effLabel];
   if (isNinferFamily) {
     const rawKv = args.kv_dtype ? String(args.kv_dtype).toLowerCase() : "";
-    const effKv = (isNinferAll && rawKv === "fp8") ? "bf16" : (rawKv || (isNinfer ? "fp8" : "bf16"));
+    const allowedBadgeKv = isNinferAll ? ["bf16", "int8"] : ["fp8", "bf16", "int8", "nvfp4", "k8v4"];
+    const effKv = (rawKv && allowedBadgeKv.includes(rawKv)) ? rawKv : (isNinfer ? "fp8" : "bf16");
     const kvLabel = effKv.toUpperCase();
     badgeParts.push(`${kvLabel} KV`);
     if (!visOn) {
@@ -17518,7 +17543,8 @@ function syncAdvContextPanel() {
     } else {
       badgeParts.push("视觉开");
     }
-    if (args.max_concurrency != null && Number(args.max_concurrency) > 0 && Number(args.max_concurrency) !== 8) {
+    const defaultConc = isNinfer ? 16 : 8;
+    if (args.max_concurrency != null && Number(args.max_concurrency) > 0 && Number(args.max_concurrency) !== defaultConc) {
       badgeParts.push(`并发 ${Number(args.max_concurrency)}`);
     }
   } else if (isLlama) {
@@ -17578,12 +17604,13 @@ function applyAdvContextFromControls() {
     const concVal = String(document.getElementById("advMaxConcurrency")?.value || "").trim();
     if (concVal) {
       const parsedConc = parseInt(concVal, 10);
-      if (Number.isFinite(parsedConc) && parsedConc >= 1 && parsedConc <= 16) {
+      if (Number.isFinite(parsedConc) && parsedConc >= 1 && parsedConc <= 32) {
         nextArgs.max_concurrency = parsedConc;
       }
     }
     const kvVal = String(document.getElementById("advKvDtype")?.value || "").trim().toLowerCase();
-    if (kvVal === "fp8" || kvVal === "bf16" || kvVal === "int8") {
+    const allowedSaveKv = isNinfer ? ["fp8", "bf16", "int8", "nvfp4", "k8v4"] : ["bf16", "int8"];
+    if (allowedSaveKv.includes(kvVal)) {
       nextArgs.kv_dtype = kvVal;
     }
     const visOn = document.getElementById("advVisionEnabled")?.checked !== false;

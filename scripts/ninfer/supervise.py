@@ -212,11 +212,66 @@ def resolve_serve_command(content_dir="/content"):
             str(root / "ninfer-a100.ini"),
         ], os.environ.copy()
 
-    return [
+    toml_path = root / "ninfer.local.toml"
+    cmd = [
         str(root / "ninfer" / "build" / "rtx5090-release" / "apps" / "ninfer-serve"),
         "--config",
-        str(root / "ninfer.local.toml"),
-    ], os.environ.copy()
+        str(toml_path),
+    ]
+    if not _toml_has_explicit_host_capacity(toml_path):
+        dyn_host_cap = resolve_dynamic_host_cache_capacity()
+        if dyn_host_cap:
+            cmd += ["--host-cache-capacity", dyn_host_cap]
+    return cmd, os.environ.copy()
+
+
+def _toml_has_explicit_host_capacity(toml_path: Path) -> bool:
+    """仅当 [context_cache] 节内显式定义了 host_capacity 键时返回 True（排除注释与其他 section 同名键）。"""
+    if not toml_path.is_file():
+        return False
+    try:
+        raw = toml_path.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return False
+    try:
+        import tomllib  # Python 3.11+ 标准库
+        parsed = tomllib.loads(raw)
+        cc = parsed.get("context_cache")
+        return isinstance(cc, dict) and ("host_capacity" in cc)
+    except Exception:
+        pass
+    in_context_cache = False
+    for ln in raw.splitlines():
+        code = ln.split("#", 1)[0].strip()
+        if not code:
+            continue
+        if code.startswith("[") and code.endswith("]"):
+            sec = code[1:-1].strip().strip('"').strip("'")
+            in_context_cache = (sec == "context_cache")
+            continue
+        if in_context_cache and re.match(r"^host_capacity\s*=", code):
+            return True
+    return False
+
+
+def resolve_dynamic_host_cache_capacity(meminfo_path="/proc/meminfo"):
+    """按宿主机可用内存动态计算安全的前缀缓存固定内存上限（避免小内存 VM OOM，同时在 G4 176GiB 上自动解锁 48~64GiB）。"""
+    try:
+        txt = Path(meminfo_path).read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return ""
+    avail_kb = 0
+    for ln in txt.splitlines():
+        if ln.startswith("MemAvailable:"):
+            parts = ln.split()
+            if len(parts) >= 3 and parts[1].isdigit() and parts[2].lower() == "kb":
+                avail_kb = int(parts[1])
+                break
+    avail_gib = avail_kb // (1024 * 1024)
+    if avail_gib < 24:
+        return ""
+    target_gib = max(4, min(64, int(avail_gib * 0.35)))
+    return f"{target_gib}GiB"
 
 
 def resolve_compat_proxy_command(content_dir="/content"):

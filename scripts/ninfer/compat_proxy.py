@@ -22,6 +22,7 @@
 import argparse
 import base64
 import binascii
+import collections
 import copy
 import http.client
 import http.server
@@ -29,6 +30,7 @@ import json
 import os
 import re
 import secrets
+import select
 import socket
 import socketserver
 import sys
@@ -45,7 +47,12 @@ DEFAULT_SPEC_PATH = "/content/deploy-spec.json"
 DEFAULT_USAGE_COUNTERS_PATH = "/content/logs/usage-counters.json"
 DEFAULT_TIMEOUT_SEC = 600.0
 DEFAULT_CLIENT_READ_TIMEOUT_SEC = 30.0
-DEFAULT_MAX_CONCURRENT_REQUESTS = 64
+DEFAULT_KEEPALIVE_TIMEOUT_SEC = 60.0
+DEFAULT_MAX_CONCURRENT_REQUESTS = 128
+DEFAULT_REQUEST_QUEUE_SIZE = 128
+DEFAULT_UPSTREAM_POOL_SIZE = 32
+DEFAULT_UPSTREAM_IDLE_TTL_SEC = 55.0
+DEFAULT_STREAM_READ_SIZE = 16384
 DEFAULT_MAX_BODY_BYTES = 32 * 1024 * 1024
 DEFAULT_MEDIA_MAX_BODY_BYTES = 64 * 1024 * 1024
 MAX_UPSTREAM_JSON_BYTES = 4 * 1024 * 1024
@@ -2740,9 +2747,181 @@ class _UsageStreamSniffer:
         }, self._detected_model
 
 
+def _resolve_max_concurrent_requests(env=None) -> int:
+    source = os.environ if env is None else env
+    raw = str(source.get("COLAB_COMPAT_PROXY_MAX_CONCURRENCY", "")).strip()
+    if raw:
+        try:
+            val = int(raw)
+            return max(4, min(512, val))
+        except ValueError:
+            pass
+    return DEFAULT_MAX_CONCURRENT_REQUESTS
+
+
+def _enable_tcp_nodelay(sock) -> None:
+    if sock is None:
+        return
+    try:
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    except OSError:
+        pass
+
+
+def _is_upstream_socket_idle_healthy(sock) -> bool:
+    """检查空闲 HTTP/1.1 上游连接是否仍健康：空闲时若 socket 可读，说明对端已发 FIN/RST 或残留脏字节。"""
+    if sock is None:
+        return False
+    try:
+        fileno = sock.fileno()
+        if fileno < 0:
+            return False
+        readable, _, _ = select.select([sock], [], [], 0)
+        return not readable
+    except (OSError, ValueError):
+        return False
+
+
+def _is_upstream_response_reusable(conn, resp) -> bool:
+    """严格判定上游 HTTP/1.1 连接是否已完整排空且处于可安全回池状态（兼容 Python 3.9–3.13）。"""
+    if conn is None or resp is None or conn.sock is None:
+        return False
+    if getattr(resp, "will_close", True):
+        return False
+    remaining = getattr(resp, "length", None)
+    if remaining not in (None, 0):
+        return False
+    if not resp.isclosed():
+        # Python 3.9/3.10 下 HTTPResponse.read1() 在 length 归零后不自动 _close_conn()，
+        # 仅当定长剩余明确为 0 时补调 1 字节读取以安全收口；若读出意外字节则严禁复用。
+        if not getattr(resp, "chunked", False) and remaining == 0:
+            try:
+                trailing = resp.read(1)
+                if trailing:
+                    return False
+            except Exception:
+                return False
+        if not resp.isclosed():
+            return False
+    if getattr(resp, "length", None) not in (None, 0):
+        return False
+    return _is_upstream_socket_idle_healthy(conn.sock)
+
+
+class _UpstreamConnectionPool:
+    """线程安全的本地上游 HTTP/1.1 长连接池（LIFO 优先复用热连接，带空闲 TTL、健康探针与关闭屏障）。"""
+
+    def __init__(
+        self,
+        host: str,
+        port: int,
+        max_size: int = DEFAULT_UPSTREAM_POOL_SIZE,
+        idle_ttl_sec: float = DEFAULT_UPSTREAM_IDLE_TTL_SEC,
+    ):
+        self.host = host
+        self.port = int(port)
+        self.max_size = max(1, int(max_size))
+        self.idle_ttl_sec = max(1.0, float(idle_ttl_sec))
+        self._lock = threading.Lock()
+        self._idle = collections.deque()
+        self._closed = False
+
+    def _prune_expired_locked(self, now: float) -> list:
+        expired = []
+        while self._idle:
+            oldest_conn, oldest_ts = self._idle[0]
+            if (now - oldest_ts) > self.idle_ttl_sec or oldest_conn.sock is None:
+                self._idle.popleft()
+                expired.append(oldest_conn)
+            else:
+                break
+        return expired
+
+    def acquire(self, timeout: float):
+        now = time.monotonic()
+        stale = []
+        chosen = None
+        while True:
+            cand = None
+            with self._lock:
+                stale.extend(self._prune_expired_locked(now))
+                if not self._closed and self._idle:
+                    cand, last_used = self._idle.pop()
+                    if (now - last_used) > self.idle_ttl_sec or cand.sock is None:
+                        stale.append(cand)
+                        cand = None
+                        continue
+            if cand is None:
+                break
+            if not _is_upstream_socket_idle_healthy(cand.sock):
+                stale.append(cand)
+                continue
+            try:
+                cand.timeout = timeout
+                cand.sock.settimeout(timeout)
+                _enable_tcp_nodelay(cand.sock)
+                chosen = cand
+                break
+            except OSError:
+                stale.append(cand)
+                continue
+        for sc in stale:
+            try:
+                sc.close()
+            except Exception:
+                pass
+        if chosen is not None:
+            return chosen, True
+        fresh = http.client.HTTPConnection(self.host, self.port, timeout=timeout)
+        return fresh, False
+
+    def release(self, conn, reusable: bool, resp=None) -> None:
+        if conn is None:
+            return
+        can_reuse = bool(reusable and conn.sock is not None)
+        if can_reuse and resp is not None:
+            can_reuse = _is_upstream_response_reusable(conn, resp)
+        elif can_reuse:
+            can_reuse = _is_upstream_socket_idle_healthy(conn.sock)
+        if not can_reuse:
+            try:
+                conn.close()
+            except Exception:
+                pass
+            return
+        now = time.monotonic()
+        to_close = []
+        with self._lock:
+            to_close.extend(self._prune_expired_locked(now))
+            if self._closed:
+                to_close.append(conn)
+            else:
+                if len(self._idle) >= self.max_size:
+                    evicted, _ = self._idle.popleft()
+                    to_close.append(evicted)
+                self._idle.append((conn, now))
+        for dc in to_close:
+            try:
+                dc.close()
+            except Exception:
+                pass
+
+    def close_all(self) -> None:
+        with self._lock:
+            self._closed = True
+            items = list(self._idle)
+            self._idle.clear()
+        for conn, _ in items:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
 class CompatProxyServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
     daemon_threads = True
     allow_reuse_address = True
+    request_queue_size = DEFAULT_REQUEST_QUEUE_SIZE
 
     def __init__(
         self,
@@ -2754,7 +2933,7 @@ class CompatProxyServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
         max_body_bytes=None,
         fallback_retry=None,
         client_read_timeout_sec=None,
-        max_concurrent_requests: int = DEFAULT_MAX_CONCURRENT_REQUESTS,
+        max_concurrent_requests=None,
         usage_counters_path=None,
     ):
         self.upstream_host = upstream_host
@@ -2768,7 +2947,14 @@ class CompatProxyServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
             if client_read_timeout_sec is not None and float(client_read_timeout_sec) > 0
             else DEFAULT_CLIENT_READ_TIMEOUT_SEC
         )
-        self.concurrency_sem = threading.BoundedSemaphore(max(4, int(max_concurrent_requests or DEFAULT_MAX_CONCURRENT_REQUESTS)))
+        eff_max_conc = (
+            max(1, int(max_concurrent_requests))
+            if max_concurrent_requests is not None
+            else _resolve_max_concurrent_requests()
+        )
+        self.max_concurrent_requests = eff_max_conc
+        self.concurrency_sem = threading.BoundedSemaphore(eff_max_conc)
+        self.upstream_pool = _UpstreamConnectionPool(self.upstream_host, self.upstream_port)
         resolved_counters_path = (
             usage_counters_path
             if usage_counters_path is not None
@@ -2787,6 +2973,11 @@ class CompatProxyServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
         self.usage_tracker.counters_path = str(value) if value is not None else ""
 
     def server_close(self):
+        try:
+            if hasattr(self, "upstream_pool") and self.upstream_pool is not None:
+                self.upstream_pool.close_all()
+        except Exception:
+            pass
         try:
             if hasattr(self, "usage_tracker") and self.usage_tracker is not None:
                 self.usage_tracker.flush(force=True)
@@ -2813,11 +3004,64 @@ class CompatProxyHandler(http.server.BaseHTTPRequestHandler):
 
     def setup(self):
         super().setup()
+        _enable_tcp_nodelay(self.connection)
         try:
             read_timeout = getattr(self.server, "client_read_timeout_sec", DEFAULT_CLIENT_READ_TIMEOUT_SEC)
             self.connection.settimeout(read_timeout)
         except OSError:
             pass
+
+    def handle_one_request(self):
+        # 每次读取新请求前清空 raw_requestline，配合 log_error 静默回收 Keep-Alive 空闲连接超时噪音
+        self.raw_requestline = b""
+        super().handle_one_request()
+
+    def log_error(self, format, *args):
+        if not getattr(self, "raw_requestline", b"") and "Request timed out" in str(format):
+            return
+        super().log_error(format, *args)
+
+    def _request_may_have_body(self) -> bool:
+        """只要请求声明了 Transfer-Encoding 或非零/异常 Content-Length，即视为存在待消费请求体。"""
+        hdrs = getattr(self, "headers", None)
+        if hdrs is None:
+            return False
+        te_list = hdrs.get_all("Transfer-Encoding") or []
+        if any(str(v or "").strip() for v in te_list):
+            return True
+        cl_list = hdrs.get_all("Content-Length") or []
+        for raw in cl_list:
+            for part in str(raw or "").split(","):
+                s = part.strip()
+                if not s:
+                    continue
+                if not re.fullmatch(r"[0-9]+", s) or int(s) != 0:
+                    return True
+        return False
+
+    def _client_wants_keepalive(self) -> bool:
+        if getattr(self, "request_version", "HTTP/1.0") < "HTTP/1.1":
+            return False
+        raw_conns = self.headers.get_all("Connection") or []
+        tokens = set()
+        for raw_conn in raw_conns:
+            for tok in str(raw_conn or "").lower().split(","):
+                t = tok.strip()
+                if t:
+                    tokens.add(t)
+        return "close" not in tokens
+
+    def _apply_client_connection_headers(self, allow_keepalive: bool) -> None:
+        # 安全不变量：若当前请求携带未完整消费的请求体，无论路由为何一律强制 Connection: close 防 HTTP Desync / Smuggling
+        if allow_keepalive and (not getattr(self, "_request_body_consumed", False)) and self._request_may_have_body():
+            allow_keepalive = False
+        if allow_keepalive and self._client_wants_keepalive():
+            self.send_header("Connection", "keep-alive")
+            self.send_header("Keep-Alive", f"timeout={int(DEFAULT_KEEPALIVE_TIMEOUT_SEC)}, max=1000")
+            self.close_connection = False
+        else:
+            self.send_header("Connection", "close")
+            self.close_connection = True
 
     def log_message(self, format, *args):
         # 仅输出脱敏后的精简访问日志，严禁回显密钥或敏感体
@@ -2828,7 +3072,7 @@ class CompatProxyHandler(http.server.BaseHTTPRequestHandler):
         sys.stderr.write(f"[compat_proxy] {self.address_string()} {redact_sensitive(msg, 200)}\n")
         sys.stderr.flush()
 
-    def _send_json(self, status: int, obj: dict, extra_headers=None):
+    def _send_json(self, status: int, obj: dict, extra_headers=None, force_close: bool = False):
         body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
@@ -2836,14 +3080,13 @@ class CompatProxyHandler(http.server.BaseHTTPRequestHandler):
             for k, v in extra_headers:
                 self.send_header(k, v)
         self.send_header("Content-Length", str(len(body)))
-        self.send_header("Connection", "close")
+        self._apply_client_connection_headers(not force_close)
         self.end_headers()
         if self.command != "HEAD":
             self.wfile.write(body)
             self.wfile.flush()
-        self.close_connection = True
 
-    def _send_raw(self, status: int, content_type: str, body: bytes, extra_headers=None):
+    def _send_raw(self, status: int, content_type: str, body: bytes, extra_headers=None, force_close: bool = False):
         self.send_response(status)
         if content_type:
             self.send_header("Content-Type", content_type)
@@ -2851,12 +3094,11 @@ class CompatProxyHandler(http.server.BaseHTTPRequestHandler):
             for k, v in extra_headers:
                 self.send_header(k, v)
         self.send_header("Content-Length", str(len(body)))
-        self.send_header("Connection", "close")
+        self._apply_client_connection_headers(not force_close)
         self.end_headers()
         if self.command != "HEAD" and body:
             self.wfile.write(body)
             self.wfile.flush()
-        self.close_connection = True
 
     def _collect_upstream_headers(self, force_identity: bool = False) -> dict:
         out = {}
@@ -2874,25 +3116,47 @@ class CompatProxyHandler(http.server.BaseHTTPRequestHandler):
 
     def _read_request_body(self) -> bytes:
         max_bytes = self.server.effective_max_body_bytes()
-        te = (self.headers.get("Transfer-Encoding") or "").lower()
-        if "chunked" in te:
+        te_list = [str(v or "").strip() for v in (self.headers.get_all("Transfer-Encoding") or []) if str(v or "").strip()]
+        cl_list = [str(v or "").strip() for v in (self.headers.get_all("Content-Length") or []) if str(v or "").strip()]
+
+        # RFC 9112 §6.3：同时出现 Transfer-Encoding 与 Content-Length 属于走私高危帧头，立即拒收并断连
+        if te_list and cl_list:
+            raise BadRequestBodyError("conflicting Transfer-Encoding and Content-Length headers")
+
+        if te_list:
+            te_tokens = []
+            for raw_te in te_list:
+                for tok in raw_te.split(","):
+                    t = tok.strip().lower()
+                    if t:
+                        te_tokens.append(t)
+            if te_tokens != ["chunked"]:
+                raise BadRequestBodyError(f"unsupported Transfer-Encoding: {','.join(te_tokens) or 'empty'}")
             try:
-                return read_chunked_body(self.rfile, max_bytes=max_bytes)
+                data = read_chunked_body(self.rfile, max_bytes=max_bytes)
+                self._request_body_consumed = True
+                return data
             except (socket.timeout, TimeoutError) as exc:
                 raise RequestReadTimeoutError("timed out reading chunked request body") from exc
 
-        cl_raw = self.headers.get("Content-Length")
-        if cl_raw is None or str(cl_raw).strip() == "":
+        if not cl_list:
+            self._request_body_consumed = True
             return b""
-        try:
-            content_length = int(str(cl_raw).strip())
-        except ValueError as exc:
-            raise BadRequestBodyError("invalid Content-Length header") from exc
-        if content_length < 0:
-            raise BadRequestBodyError("negative Content-Length header")
+
+        parsed_lengths = []
+        for raw_cl in cl_list:
+            for part in raw_cl.split(","):
+                s = part.strip()
+                if not s or not re.fullmatch(r"[0-9]+", s):
+                    raise BadRequestBodyError("invalid Content-Length header")
+                parsed_lengths.append(int(s))
+        if not parsed_lengths or len(set(parsed_lengths)) > 1:
+            raise BadRequestBodyError("conflicting Content-Length headers")
+        content_length = parsed_lengths[0]
         if content_length > max_bytes:
             raise PayloadTooLargeError(f"request body {content_length} exceeds limit of {max_bytes} bytes")
         if content_length == 0:
+            self._request_body_consumed = True
             return b""
 
         buf = bytearray()
@@ -2906,27 +3170,76 @@ class CompatProxyHandler(http.server.BaseHTTPRequestHandler):
                 remaining -= len(chunk)
         except (socket.timeout, TimeoutError) as exc:
             raise RequestReadTimeoutError("timed out reading request body") from exc
+        self._request_body_consumed = True
         return bytes(buf)
 
     def _open_upstream(self, method: str, path: str, headers: dict, body: bytes, timeout: float):
-        conn = http.client.HTTPConnection(
-            self.server.upstream_host,
-            self.server.upstream_port,
-            timeout=timeout,
-        )
-        try:
-            req_headers = dict(headers)
-            if body or method in ("POST", "PUT", "PATCH"):
-                req_headers["Content-Length"] = str(len(body))
-            conn.request(method, path, body=body if body else None, headers=req_headers)
-            resp = conn.getresponse()
-            return conn, resp
-        except Exception:
+        pool = getattr(self.server, "upstream_pool", None)
+        req_headers = dict(headers)
+        req_headers["Connection"] = "keep-alive"
+        if body or method in ("POST", "PUT", "PATCH"):
+            req_headers["Content-Length"] = str(len(body))
+        is_idempotent = method.upper() in ("GET", "HEAD", "OPTIONS")
+
+        for attempt in (0, 1):
+            if attempt == 0 and pool is not None:
+                conn, reused = pool.acquire(timeout)
+            else:
+                conn = http.client.HTTPConnection(
+                    self.server.upstream_host,
+                    self.server.upstream_port,
+                    timeout=timeout,
+                )
+                reused = False
+            send_done_ts = None
+            try:
+                if conn.sock is None:
+                    conn.connect()
+                _enable_tcp_nodelay(conn.sock)
+                conn.request(method, path, body=body if body else None, headers=req_headers)
+                send_done_ts = time.monotonic()
+                resp = conn.getresponse()
+                return conn, resp
+            except (socket.timeout, TimeoutError):
+                # 推理/读取超时绝不静默重发（避免非幂等 POST 双倍阻塞或重复推理）
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                raise
+            except (
+                http.client.RemoteDisconnected,
+                http.client.BadStatusLine,
+                BrokenPipeError,
+                ConnectionResetError,
+                ConnectionAbortedError,
+            ):
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                if reused and attempt == 0:
+                    # 幂等方法或写阶段即失败的陈旧连接可安全重试 1 次；
+                    # 非幂等方法若在发完后极短窗口（<0.5s）内立即断连（对端空闲关闭竞态）才重试，避免推理中途 OOM 触发二次重发
+                    if is_idempotent or send_done_ts is None or (time.monotonic() - send_done_ts) < 0.5:
+                        continue
+                raise
+            except Exception:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                raise
+
+    def _release_upstream(self, conn, reusable: bool, resp=None) -> None:
+        pool = getattr(self.server, "upstream_pool", None)
+        if pool is not None:
+            pool.release(conn, reusable, resp=resp)
+        elif conn is not None:
             try:
                 conn.close()
             except Exception:
                 pass
-            raise
 
     def _stream_upstream_response(
         self,
@@ -2938,20 +3251,22 @@ class CompatProxyHandler(http.server.BaseHTTPRequestHandler):
         usage_protocol: str = "chat",
         usage_model: str = "",
     ):
-        """零缓冲流式透传上游响应（兼容 SSE、分块与定长响应；204/304/1xx 严格无体）。"""
+        """零缓冲流式透传上游响应（兼容 SSE、分块与定长响应，支持 HTTP/1.1 Keep-Alive 与上游连接池复用）。"""
         sniffer = None
         aborted = False
+        upstream_drained = False
         try:
             content_type = resp.getheader("Content-Type") or ""
             is_sse = "text/event-stream" in content_type.lower()
-            raw_cl = resp.getheader("Content-Length")
             no_body_status = resp.status in (204, 304) or (100 <= resp.status < 200)
+            has_valid_cl = (not resp.chunked) and (resp.length is not None)
             use_chunked_out = (
                 (not no_body_status)
                 and self.request_version >= "HTTP/1.1"
                 and self.command != "HEAD"
-                and (is_sse or resp.chunked or raw_cl is None)
+                and (is_sse or resp.chunked or not has_valid_cl)
             )
+            strictly_framed = bool(use_chunked_out or has_valid_cl or no_body_status or self.command == "HEAD")
 
             self.send_response(resp.status)
             retry_header_low = FALLBACK_RETRY_HEADER.lower()
@@ -2967,23 +3282,56 @@ class CompatProxyHandler(http.server.BaseHTTPRequestHandler):
 
             if use_chunked_out:
                 self.send_header("Transfer-Encoding", "chunked")
-            elif raw_cl is not None and not no_body_status:
-                self.send_header("Content-Length", raw_cl)
-            self.send_header("Connection", "close")
+            elif self.command == "HEAD":
+                # Python http.client 对 HEAD 响应固定将 resp.length 置 0；仅在非分块且上游返回唯一合法非负 Content-Length 时原样透传表示长度
+                if (not resp.chunked) and (not no_body_status):
+                    raw_cls = [str(v or "").strip() for v in (resp.headers.get_all("Content-Length") or []) if str(v or "").strip()]
+                    parsed_head_cls = []
+                    valid_head_cl = bool(raw_cls)
+                    for item in raw_cls:
+                        for part in item.split(","):
+                            s = part.strip()
+                            if not s or not re.fullmatch(r"[0-9]+", s):
+                                valid_head_cl = False
+                                break
+                            parsed_head_cls.append(int(s))
+                        if not valid_head_cl:
+                            break
+                    if valid_head_cl and len(set(parsed_head_cls)) == 1:
+                        self.send_header("Content-Length", str(parsed_head_cls[0]))
+            elif has_valid_cl and not no_body_status:
+                self.send_header("Content-Length", str(resp.length))
+            self._apply_client_connection_headers(strictly_framed)
             self.end_headers()
-            self.close_connection = True
 
             if self.command == "HEAD" or no_body_status:
+                try:
+                    resp.read()
+                    upstream_drained = bool(resp.isclosed() and getattr(resp, "length", None) in (None, 0))
+                except Exception:
+                    upstream_drained = False
                 return
 
             if track_usage:
                 sniffer = _UsageStreamSniffer(protocol=usage_protocol, is_sse=is_sse)
 
-            read_size = 4096 if (is_sse or resp.chunked) else 65536
+            expected_cl = resp.length if (has_valid_cl and not no_body_status) else None
+            use_read1 = bool((is_sse or resp.chunked or not has_valid_cl) and hasattr(resp, "read1"))
+            read_size = DEFAULT_STREAM_READ_SIZE if (is_sse or resp.chunked) else 65536
+            bytes_sent = 0
             while True:
-                chunk = resp.read1(read_size) if hasattr(resp, "read1") else resp.read(read_size)
+                chunk = resp.read1(read_size) if use_read1 else resp.read(read_size)
                 if not chunk:
+                    # 校验定长响应是否提前 EOF 截断：若缺失字节必须强制断连防下游 Keep-Alive 死锁，且严禁将死连接回池
+                    rem = getattr(resp, "length", None)
+                    if (expected_cl is not None and bytes_sent != expected_cl) or (rem not in (None, 0)):
+                        aborted = True
+                        self.close_connection = True
+                        upstream_drained = False
+                    else:
+                        upstream_drained = True
                     break
+                bytes_sent += len(chunk)
                 if use_chunked_out:
                     self.wfile.write(f"{len(chunk):x}\r\n".encode("ascii"))
                     self.wfile.write(chunk)
@@ -2997,7 +3345,7 @@ class CompatProxyHandler(http.server.BaseHTTPRequestHandler):
                     except Exception:
                         pass
 
-            if use_chunked_out:
+            if use_chunked_out and not aborted:
                 self.wfile.write(b"0\r\n\r\n")
                 self.wfile.flush()
         except (BrokenPipeError, ConnectionResetError, http.client.IncompleteRead, OSError):
@@ -3005,10 +3353,8 @@ class CompatProxyHandler(http.server.BaseHTTPRequestHandler):
             aborted = True
             self.close_connection = True
         finally:
-            try:
-                conn.close()
-            except Exception:
-                pass
+            reusable = bool(upstream_drained and not aborted and _is_upstream_response_reusable(conn, resp))
+            self._release_upstream(conn, reusable, resp=resp)
             if track_usage and hasattr(self.server, "usage_tracker") and self.server.usage_tracker is not None:
                 try:
                     usage_dict, detected_model = sniffer.finalize() if sniffer is not None else (None, "")
@@ -3077,9 +3423,12 @@ class CompatProxyHandler(http.server.BaseHTTPRequestHandler):
                 if sd_key:
                     headers["Authorization"] = f"Bearer {sd_key}"
         conn = None
+        resp = None
+        reusable = False
         try:
             conn, resp = self._open_upstream("GET", probe_path, headers, b"", timeout=3.0)
             body = _read_bounded(resp, 65536)
+            reusable = bool(len(body) < 65536 and _is_upstream_response_reusable(conn, resp))
             status = resp.status
             ctype = resp.getheader("Content-Type") or "application/json; charset=utf-8"
             if 200 <= status < 300:
@@ -3120,15 +3469,13 @@ class CompatProxyHandler(http.server.BaseHTTPRequestHandler):
                 },
             )
         finally:
-            if conn is not None:
-                try:
-                    conn.close()
-                except Exception:
-                    pass
+            self._release_upstream(conn, reusable, resp=resp)
 
     def _handle_models(self):
         headers = self._collect_upstream_headers(force_identity=True)
         conn = None
+        resp = None
+        reusable = False
         try:
             conn, resp = self._open_upstream(
                 "GET", self.path, headers, b"", timeout=min(30.0, self.server.effective_timeout())
@@ -3136,6 +3483,7 @@ class CompatProxyHandler(http.server.BaseHTTPRequestHandler):
             status = resp.status
             ctype = resp.getheader("Content-Type") or "application/json; charset=utf-8"
             body = _read_bounded(resp, MAX_UPSTREAM_JSON_BYTES)
+            reusable = bool(len(body) < MAX_UPSTREAM_JSON_BYTES and _is_upstream_response_reusable(conn, resp))
             if 200 <= status < 300:
                 try:
                     parsed = json.loads(body.decode("utf-8"))
@@ -3153,24 +3501,20 @@ class CompatProxyHandler(http.server.BaseHTTPRequestHandler):
         except Exception as exc:
             self._send_json(502, _build_bad_gateway_payload(self.path, str(exc)))
         finally:
-            if conn is not None:
-                try:
-                    conn.close()
-                except Exception:
-                    pass
+            self._release_upstream(conn, reusable, resp=resp)
 
     def _handle_llm_post(self):
         gateway_tracked = (self.headers.get("X-Colab-Gateway-Tracked") or "").strip() == "1"
         try:
             raw_body = self._read_request_body()
         except PayloadTooLargeError as exc:
-            self._send_json(413, _build_client_error_payload(self.path, "payload_too_large", str(exc)))
+            self._send_json(413, _build_client_error_payload(self.path, "payload_too_large", str(exc)), force_close=True)
             return
         except RequestReadTimeoutError as exc:
-            self._send_json(408, _build_client_error_payload(self.path, "request_timeout", str(exc)))
+            self._send_json(408, _build_client_error_payload(self.path, "request_timeout", str(exc)), force_close=True)
             return
         except BadRequestBodyError as exc:
-            self._send_json(400, _build_client_error_payload(self.path, "invalid_request_error", str(exc)))
+            self._send_json(400, _build_client_error_payload(self.path, "invalid_request_error", str(exc)), force_close=True)
             return
 
         try:
@@ -3344,13 +3688,13 @@ class CompatProxyHandler(http.server.BaseHTTPRequestHandler):
         try:
             body = self._read_request_body()
         except PayloadTooLargeError as exc:
-            self._send_json(413, _build_client_error_payload(self.path, "payload_too_large", str(exc)))
+            self._send_json(413, _build_client_error_payload(self.path, "payload_too_large", str(exc)), force_close=True)
             return
         except RequestReadTimeoutError as exc:
-            self._send_json(408, _build_client_error_payload(self.path, "request_timeout", str(exc)))
+            self._send_json(408, _build_client_error_payload(self.path, "request_timeout", str(exc)), force_close=True)
             return
         except BadRequestBodyError as exc:
-            self._send_json(400, _build_client_error_payload(self.path, "invalid_request_error", str(exc)))
+            self._send_json(400, _build_client_error_payload(self.path, "invalid_request_error", str(exc)), force_close=True)
             return
 
         try:
@@ -3388,9 +3732,19 @@ class CompatProxyHandler(http.server.BaseHTTPRequestHandler):
         self._stream_upstream_response(conn, resp)
 
     def _dispatch(self):
+        self._request_body_consumed = False
+        try:
+            read_timeout = getattr(self.server, "client_read_timeout_sec", DEFAULT_CLIENT_READ_TIMEOUT_SEC)
+            self.connection.settimeout(read_timeout)
+        except OSError:
+            pass
         sem = getattr(self.server, "concurrency_sem", None)
         if sem is not None and not sem.acquire(blocking=False):
-            self._send_json(503, _build_client_error_payload(self.path, "overloaded", "compat proxy concurrency limit reached"))
+            self._send_json(
+                503,
+                _build_client_error_payload(self.path, "overloaded", "compat proxy concurrency limit reached"),
+                force_close=True,
+            )
             return
         try:
             clean_path = urllib.parse.urlsplit(self.path or "").path
@@ -3410,6 +3764,11 @@ class CompatProxyHandler(http.server.BaseHTTPRequestHandler):
         finally:
             if sem is not None:
                 sem.release()
+            if not getattr(self, "close_connection", True):
+                try:
+                    self.connection.settimeout(DEFAULT_KEEPALIVE_TIMEOUT_SEC)
+                except OSError:
+                    pass
 
     def do_GET(self):
         self._dispatch()

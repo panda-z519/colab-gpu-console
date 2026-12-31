@@ -1551,6 +1551,54 @@ class SuperviseAndDeployScriptTest(unittest.TestCase):
             srv.shutdown()
             srv.server_close()
 
+    def test_supervise_dynamic_host_cache_capacity_and_ninfer_cli(self):
+        """验证 supervise.py 根据 MemAvailable 动态启用大内存宿主机上下文缓存且尊重 TOML 显式配置。"""
+        # 1) 160 GiB 可用内存 -> 35% = 56GiB
+        mi_160 = self.root / "meminfo_160"
+        mi_160.write_text(f"MemTotal:       184549376 kB\nMemAvailable:   {160 * 1024 * 1024} kB\n", encoding="utf-8")
+        self.assertEqual(supervise.resolve_dynamic_host_cache_capacity(str(mi_160)), "56GiB")
+
+        # 2) 256 GiB 可用内存 -> 上限封顶 64GiB
+        mi_256 = self.root / "meminfo_256"
+        mi_256.write_text(f"MemAvailable:   {256 * 1024 * 1024} kB\n", encoding="utf-8")
+        self.assertEqual(supervise.resolve_dynamic_host_cache_capacity(str(mi_256)), "64GiB")
+
+        # 3) 反例：16 GiB 低内存机器（<24 GiB 安全阈值）及非 kB 单位行均返回空字符串防 OOM/误算
+        mi_16 = self.root / "meminfo_16"
+        mi_16.write_text(f"MemAvailable:   {16 * 1024 * 1024} kB\n", encoding="utf-8")
+        self.assertEqual(supervise.resolve_dynamic_host_cache_capacity(str(mi_16)), "")
+
+        mi_bad_unit = self.root / "meminfo_bad_unit"
+        mi_bad_unit.write_text(f"MemAvailable:   {160 * 1024 * 1024} MB\n", encoding="utf-8")
+        self.assertEqual(supervise.resolve_dynamic_host_cache_capacity(str(mi_bad_unit)), "")
+
+        # 4) resolve_serve_command：仅 [context_cache] 节内显式定义 host_capacity 时才跳过动态参数
+        cfg_dir = self.root / "ninfer_cfg"
+        cfg_dir.mkdir()
+        (cfg_dir / "deploy-spec.json").write_text(json.dumps({"engine": "ninfer"}), encoding="utf-8")
+        with patch.object(supervise, "resolve_dynamic_host_cache_capacity", return_value="56GiB"):
+            # 注释、其他 section 同名键、前缀相近键均不得误判为已显式设置
+            for toml_body in (
+                "[context_cache]\nprefix_reuse = true\n",
+                '[context_cache]\nprefix_reuse = true\n# host_capacity = "8GiB"\n',
+                '[engine]\nhost_capacity = "8GiB"\n[context_cache]\nprefix_reuse = true\n',
+                '[context_cache]\nprefix_reuse = true\nhost_capacity_limit = "8GiB"\n',
+            ):
+                (cfg_dir / "ninfer.local.toml").write_text(toml_body, encoding="utf-8")
+                cmd, _ = supervise.resolve_serve_command(str(cfg_dir))
+                self.assertTrue(cmd[0].endswith("ninfer-serve"))
+                self.assertIn("--host-cache-capacity", cmd)
+                self.assertEqual(cmd[cmd.index("--host-cache-capacity") + 1], "56GiB")
+
+            # [context_cache] 显式设置数值或 "default" 时必须尊重用户设置
+            for explicit_cap in ("32GiB", "default", "0B"):
+                (cfg_dir / "ninfer.local.toml").write_text(
+                    f'[context_cache]\nprefix_reuse = true\nhost_capacity = "{explicit_cap}"\n',
+                    encoding="utf-8",
+                )
+                cmd_explicit, _ = supervise.resolve_serve_command(str(cfg_dir))
+                self.assertNotIn("--host-cache-capacity", cmd_explicit)
+
 
 if __name__ == "__main__":
     unittest.main()
