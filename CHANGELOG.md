@@ -1,5 +1,23 @@
 # 更新日志（Changelog）
 
+## [6.9.3] - 2026-12-31
+
+### 新功能与发布体验升级
+
+- **更新生命周期全链路可视化与独立维护页（`app/updater.py`、`app/server.py`、`web/index.html`、`web/maintenance.html`）**：
+  - 新增 `private/.deploying.json`（`0600` 原子落盘，可选同步 `0644` 宿主机反代镜像文件，写/读前统一凭据脱敏）并在 `/healthz` 与 `/api/status` 脱敏暴露 `updating` 与 `maintenance` 状态；瞬时 `OSError` 不误删维护标记，内容损坏或超 TTL 自动清理防永久假更新。
+  - 前端指挥条、顶栏与悬浮灵动岛全面支持 `building`（镜像构建中）、`restarting`（服务切换重连中）、`resuming_keepalive`（恢复保活中）及 45s 重启保活宽限态；显式挂载 `window.watchServerRestartAfterUpdate` / `window.probeStaticMaintenanceState` / `window.stopUpdatePolling`，修复同版本 `docker_deploy` 极速切换自动刷新，同时确保无更新标记的真离线准确红灯告警。
+  - 新增零外链静态维护页 `web/maintenance.html` 供 Nginx 反代 502/503/504 兜底，就绪跳回完整保留原路径、查询参数与 `#hash`。
+- **宿主机 Docker 无损固化发布与重启保活串行自愈（`scripts/deploy-update.sh`、`app/server.py`）**：
+  - 新增 `scripts/deploy-update.sh`：构建全程通过后台心跳续期 `.deploying.json` 防冷构建超 TTL；解绑运行中 `slot_worker.py` 前核验容器内活跃 `slot-*.pid` 并将在线槽位以 `0600`（自动对齐容器 `colab` UID 1000 属主，不锁死目录）交接为 `keepalive-<ka_key>.meta.json`，解绑后将对应 `slot-*.status.json` 收敛为 `handed_off` 杜绝跨发布误复活。
+  - 后端启动合并为带模块锁的单一守护线程 `_run_startup_keepalive_recovery()`，严格先重载旧保活再补拉独立保活与续接调度，杜绝并发双起 `keepalive.sh`；保活详情与人读日志剥离内部 `usage_b64=` 长串。
+- **契约守卫与回归测试加固（`scripts/check.sh`、`tests/test_dev_contracts.py`、`tests/test_updater.py`、`tests/test_token_usage.py`）**：
+  - `scripts/check.sh` 纳入 `scripts/deploy-update.sh` 与 `web/maintenance.html` 语法校验；`tests/test_dev_contracts.py` 新增 `symtable` 全作用域未定义名称守卫与反例自检；`tests/test_updater.py` 补齐 10 组全链路与边界回归用例。
+
+### 升级说明
+
+- **零依赖变更，支持一键在线热更新或宿主机固化发布**：运行中实例可通过控制台一键热更新至 `v6.9.3`，或在宿主机执行 `bash scripts/deploy-update.sh` 完成镜像无损固化升级（全程保留运行中云端 GPU 与防回收保活）。
+
 ## [6.9.2] - 2026-12-31
 
 ### 问题修复与静态防回归守卫
