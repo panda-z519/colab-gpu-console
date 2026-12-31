@@ -1,5 +1,22 @@
 # 更新日志（Changelog）
 
+## [6.10.1] - 2027-01-01
+
+### VPS + FRP 公网路径首字延迟、解码吞吐与双峰值全链路补齐
+
+- **远端兼容代理单请求耗时与吞吐精准采样（`scripts/ninfer/compat_proxy.py`）**：
+  - `_UsageStreamSniffer` 按与本地统一网关一致的流式首字标记精准记录每笔流式请求的 `ttft_ms`（首字延迟）、`duration_ms`（总耗时）与 `decode_tps`（解码吞吐，优先使用 `timings.predicted_per_second`，否则按有效解码窗口计算）。
+  - `RemoteUsageTracker` 新增 64 条有界紧凑环形队列 `recent_events`（带单调序号 `seq` 与纯数值指标，仅通过本机 `127.0.0.1` 回环 `/_compat/usage-stats` 暴露，零 prompt/content 留存、零第三方外发）及按模型/全局的 TTFT 命中/未命中与解码吞吐峰值累计桶。
+- **自有心跳通道扩容与预算截断（`scripts/ninfer/keepalive.sh`、`app/server.py`）**：
+  - 保活内核心跳与 SSH 降级心跳读取上限同步扩至 `64 KiB`，携带紧凑 `recent_events`（按 `9600 B` JSON 预算从最新事件反向截断，保证 base64 编码永不破坏 JSON），并同步扩展 `server.py` `usage_b64` 正则与解码上限。
+- **SQLite 逐条明细入库与突发零双算（`app/token_usage.py`、`tests/test_token_usage.py`）**：
+  - `apply_remote_usage_snapshot()` 先算权威累计差值作为一致性上界，再按单调 `seq` 逐条写入 `source="remote_sync"` 的真实单请求明细，完整点亮 VPS + FRP 路径下的首字延迟（均值 / P50 / P95）、缓存命中加速与省时、平均解码吞吐、单请求峰值 tok/s、扫描线集群并发峰值 tok/s 与请求日志耗时瀑布；
+  - 超高突发超过队列容量时严格扣除已入账明细的计数与时序累加值后仅写 1 条残余 `remote_delta`（不伪造并发重叠窗口、不跨天串染峰值）；补齐端到端并发 SSE 与突发溢出回归单测。
+
+### 升级说明
+
+- **零依赖变更，支持一键页面在线热更新**：在控制台点击顶栏版本号或「设置 → 检查更新 → 一键在线热更新」即可无感升级至 `v6.10.1`（全程保留在线 GPU 与独立保活；若远端实例已同步最新 `compat_proxy.py`，热更新后重连保活即可自动带回首字延迟与双峰值指标）。
+
 ## [6.10.0] - 2027-01-01
 
 ### 新功能与安全加固

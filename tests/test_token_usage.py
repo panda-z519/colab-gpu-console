@@ -1449,7 +1449,7 @@ console.log(JSON.stringify(out));
         compile(decoded_src, "<keepalive-ssh-fallback>", "exec")
         self.assertNotIn("getattr(ur, status", decoded_src)
         self.assertIn('getattr(ur, "status", 0)', decoded_src)
-        self.assertIn("ur.read(32768)", decoded_src)
+        self.assertIn("ur.read(65536)", decoded_src)
         self.assertIn("usage_st=empty", decoded_src)
         self.assertIn("usage_st=wait", decoded_src)
 
@@ -1458,7 +1458,7 @@ console.log(JSON.stringify(out));
         self.assertIsNotNone(m_kern, "未找到 run_kernel_heartbeat 的内联 Python 块")
         kern_py = m_kern.group(1).replace("${do_torch}", "False").replace("${min_free}", "1536").replace('\\"', '"')
         compile(kern_py, "<keepalive-kernel-hb>", "exec")
-        self.assertIn("ur.read(32768)", kern_py)
+        self.assertIn("ur.read(65536)", kern_py)
         self.assertIn("usage_st=empty", kern_py)
         self.assertIn("usage_st=wait", kern_py)
 
@@ -1670,6 +1670,257 @@ console.log(JSON.stringify(out));
             finally:
                 httpd.shutdown()
                 httpd.server_close()
+
+    def test_route_a_remote_compat_proxy_sse_timing_peaks_and_burst_residual(self):
+        """路线 A 端到端回归：compat_proxy 采集 SSE 首字延迟/解码吞吐并经私有同步写入 SQLite，驱动双峰值与缓存加速，且突发溢出零双算。"""
+        import concurrent.futures
+        import http.client
+        import sqlite3
+
+        class TimingSseUpstream(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, fmt, *args):
+                return
+
+            def do_POST(self):
+                cl = int(self.headers.get("Content-Length") or "0")
+                payload = json.loads((self.rfile.read(cl) if cl > 0 else b"{}").decode("utf-8"))
+                hit = bool(payload.get("cache_hit"))
+                ttft_sleep = 0.035 if hit else 0.14
+                decode_sleep = 0.22
+                in_tok = 2000 if hit else 1000
+                cr_tok = 1800 if hit else 0
+                out_tok = 80 if hit else 40
+
+                time.sleep(ttft_sleep)
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Transfer-Encoding", "chunked")
+                self.send_header("Connection", "keep-alive")
+                self.end_headers()
+
+                def _send_chunk(data_bytes: bytes):
+                    self.wfile.write(f"{len(data_bytes):x}\r\n".encode("ascii") + data_bytes + b"\r\n")
+                    self.wfile.flush()
+
+                _send_chunk(
+                    b'data: {"id":"c1","model":"qwen4-35b-a3b-uncensored","choices":[{"delta":{"content":"hello"}}]}\n\n'
+                )
+                time.sleep(decode_sleep)
+                usage_ev = {
+                    "id": "c1",
+                    "model": "qwen4-35b-a3b-uncensored",
+                    "choices": [],
+                    "usage": {
+                        "prompt_tokens": in_tok,
+                        "completion_tokens": out_tok,
+                        "prompt_tokens_details": {"cached_tokens": cr_tok},
+                    },
+                }
+                _send_chunk(f"data: {json.dumps(usage_ev)}\n\n".encode("utf-8"))
+                _send_chunk(b"data: [DONE]\n\n")
+                self.wfile.write(b"0\r\n\r\n")
+                self.wfile.flush()
+
+        up_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), TimingSseUpstream)
+        up_port = up_srv.server_address[1]
+        up_th = threading.Thread(target=up_srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+        up_th.start()
+
+        proxy_srv = compat_proxy.CompatProxyServer(
+            ("127.0.0.1", 0),
+            upstream_host="127.0.0.1",
+            upstream_port=up_port,
+            spec_path="",
+            usage_counters_path=str(self.private_dir / "proxy-counters.json"),
+        )
+        proxy_port = proxy_srv.server_address[1]
+        proxy_th = threading.Thread(target=proxy_srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+        proxy_th.start()
+
+        try:
+            def _call_sse(cache_hit: bool):
+                c = http.client.HTTPConnection("127.0.0.1", proxy_port, timeout=10)
+                c.request(
+                    "POST",
+                    "/v1/chat/completions",
+                    body=json.dumps({
+                        "model": "qwen4-35b-a3b-uncensored",
+                        "stream": True,
+                        "cache_hit": cache_hit,
+                        "messages": [{"role": "user", "content": "hi"}],
+                    }).encode("utf-8"),
+                    headers={"Content-Type": "application/json", "Connection": "close"},
+                )
+                r = c.getresponse()
+                raw = r.read().decode("utf-8")
+                c.close()
+                return r.status, raw
+
+            # 1) 先跑 1 笔冷启未命中 SSE，再并发跑 2 笔命中缓存 SSE（构造真实重叠解码窗口）
+            st_miss, _ = _call_sse(False)
+            self.assertEqual(st_miss, 200)
+            with concurrent.futures.ThreadPoolExecutor(max_workers=2) as ex:
+                f1 = ex.submit(_call_sse, True)
+                f2 = ex.submit(_call_sse, True)
+                self.assertEqual(f1.result()[0], 200)
+                self.assertEqual(f2.result()[0], 200)
+
+            # 2) 从 /_compat/usage-stats 读取快照并验证 recent_events 含真实 ttft/dur/tps
+            cs = http.client.HTTPConnection("127.0.0.1", proxy_port, timeout=5)
+            cs.request("GET", "/_compat/usage-stats")
+            snap1 = json.loads(cs.getresponse().read().decode("utf-8"))
+            cs.close()
+            self.assertEqual(snap1["requests"], 3)
+            self.assertEqual(len(snap1["recent_events"]), 3)
+            for ev in snap1["recent_events"]:
+                self.assertGreater(ev["ttft"], 0)
+                self.assertGreater(ev["dur"], ev["ttft"])
+                self.assertGreater(ev["tps"], 0.0)
+            self.assertGreater(snap1["peak_decode_tps"], 0.0)
+
+            # 3) 入账到 SQLite（重复同步第二次必须幂等零双算）
+            r_sync1 = token_usage.apply_remote_usage_snapshot(
+                sync_key="g4-route-a",
+                boot_id=snap1["boot_id"],
+                snapshot=snap1,
+                meta={"slot_id": 1, "run_id": "run-route-a", "session_name": "g4-ninfer", "engine": "ninfer"},
+                db_path=self.db_path,
+            )
+            self.assertTrue(r_sync1["ok"] and r_sync1["applied"])
+            r_sync_dup = token_usage.apply_remote_usage_snapshot(
+                sync_key="g4-route-a",
+                boot_id=snap1["boot_id"],
+                snapshot=snap1,
+                meta={"slot_id": 1, "run_id": "run-route-a", "session_name": "g4-ninfer", "engine": "ninfer"},
+                db_path=self.db_path,
+            )
+            self.assertTrue(r_sync_dup["ok"])
+            self.assertFalse(r_sync_dup["applied"])
+
+            # 4) 验证观测台聚合：TTFT 命中/未命中、P50、缓存省时、平均吞吐、单请求峰值与集群并发峰值全部有真实数据
+            summ = token_usage.query_usage_summary(range_key="all", db_path=self.db_path)
+            tot = summ["totals"]
+            self.assertEqual(tot["requests"], 3)
+            self.assertEqual(tot["input_tokens"], 5000)
+            self.assertEqual(tot["cache_read_tokens"], 3600)
+            self.assertEqual(tot["output_tokens"], 200)
+            self.assertIsNotNone(tot["ttft_hit_ms"])
+            self.assertIsNotNone(tot["ttft_miss_ms"])
+            self.assertGreater(tot["ttft_miss_ms"], tot["ttft_hit_ms"])
+            self.assertIsNotNone(tot["ttft_p50_ms"])
+            self.assertGreater(tot["saved_wait_ms"] or 0, 0)
+            self.assertGreater(tot["avg_decode_tps"] or 0.0, 0.0)
+            self.assertGreater(tot["peak_decode_tps"] or 0.0, 0.0)
+            self.assertGreater(tot["peak_cluster_tps"] or 0.0, tot["peak_decode_tps"] or 0.0)
+            self.assertGreaterEqual(tot["peak_cluster_concurrency"], 2)
+
+            ev_list = token_usage.query_usage_events(range_key="all", db_path=self.db_path)
+            self.assertEqual(ev_list["total"], 3)
+            self.assertTrue(all(item["source"] == "remote_sync" for item in ev_list["events"]))
+
+            # 5) 突发溢出边界：同 boot_id 下累计增加 7 笔，但 recent_events 仅保留最后 2 笔（seq=9,10）-> 零丢量零双算
+            now_ts = int(time.time())
+            bm = dict(snap1["by_model"]["qwen4-35b-a3b-uncensored"])
+            bm["requests"] += 7
+            bm["input_tokens"] += 7000
+            bm["cache_read_tokens"] += 5000
+            bm["output_tokens"] += 700
+            bm["cache_hit_requests"] += 5
+            bm["ttft_hit_ms_sum"] += 5 * 60
+            bm["ttft_hit_count"] += 5
+            bm["ttft_miss_ms_sum"] += 2 * 220
+            bm["ttft_miss_count"] += 2
+            bm["tps_weighted_sum"] = round(bm["tps_weighted_sum"] + 700 * 310.0, 2)
+            bm["tps_weight_count"] += 700
+            bm["peak_decode_tps"] = max(bm["peak_decode_tps"], 420.5)
+
+            snap_burst = dict(snap1)
+            snap_burst.update({
+                "requests": bm["requests"],
+                "input_tokens": bm["input_tokens"],
+                "cache_read_tokens": bm["cache_read_tokens"],
+                "output_tokens": bm["output_tokens"],
+                "cache_hit_requests": bm["cache_hit_requests"],
+                "ttft_hit_ms_sum": bm["ttft_hit_ms_sum"],
+                "ttft_hit_count": bm["ttft_hit_count"],
+                "ttft_miss_ms_sum": bm["ttft_miss_ms_sum"],
+                "ttft_miss_count": bm["ttft_miss_count"],
+                "tps_weighted_sum": bm["tps_weighted_sum"],
+                "tps_weight_count": bm["tps_weight_count"],
+                "peak_decode_tps": bm["peak_decode_tps"],
+                "last_event_seq": 10,
+                "by_model": {"qwen4-35b-a3b-uncensored": bm},
+                "recent_events": [
+                    {"s": 9, "ts": now_ts, "m": "qwen4-35b-a3b-uncensored", "p": "chat", "st": 200, "in": 1000, "cr": 1000, "cc": 0, "out": 100, "rsn": 0, "ttft": 55, "dur": 380, "tps": 307.7, "fb": 0},
+                    {"s": 10, "ts": now_ts + 1, "m": "qwen4-35b-a3b-uncensored", "p": "chat", "st": 200, "in": 1000, "cr": 0, "cc": 0, "out": 100, "rsn": 0, "ttft": 210, "dur": 530, "tps": 312.5, "fb": 0},
+                ],
+            })
+            r_burst = token_usage.apply_remote_usage_snapshot(
+                sync_key="g4-route-a",
+                boot_id=snap1["boot_id"],
+                snapshot=snap_burst,
+                meta={"slot_id": 1, "run_id": "run-route-a", "session_name": "g4-ninfer", "engine": "ninfer"},
+                db_path=self.db_path,
+            )
+            self.assertTrue(r_burst["ok"] and r_burst["applied"])
+            self.assertEqual(r_burst["delta"]["requests"], 7)
+            self.assertEqual(r_burst["delta"]["input_tokens"], 7000)
+            self.assertEqual(r_burst["delta"]["output_tokens"], 700)
+
+            summ_after = token_usage.query_usage_summary(range_key="all", db_path=self.db_path)
+            self.assertEqual(summ_after["totals"]["requests"], 10)
+            self.assertEqual(summ_after["totals"]["input_tokens"], 12000)
+            self.assertEqual(summ_after["totals"]["output_tokens"], 900)
+            self.assertGreaterEqual(summ_after["totals"]["peak_decode_tps"] or 0.0, 420.5)
+
+            # 6) 审查回归：无 by_model 时 raw_top_delta 同样扣除已入账 recent_events 的时序累加值（杜绝 ttft_count/tps_weight_count 双算）
+            db_top = self.private_dir / "top-delta.db"
+            snap_no_bm = {
+                "boot_id": "boot-no-bm-1",
+                "requests": 3,
+                "errors": 0,
+                "input_tokens": 3000,
+                "cache_read_tokens": 2000,
+                "cache_creation_tokens": 0,
+                "output_tokens": 300,
+                "reasoning_tokens": 0,
+                "cache_hit_requests": 2,
+                "fallback_retries": 0,
+                "ttft_hit_ms_sum": 160,
+                "ttft_hit_count": 2,
+                "ttft_miss_ms_sum": 240,
+                "ttft_miss_count": 1,
+                "tps_weighted_sum": 300 * 250.0,
+                "tps_weight_count": 300,
+                "peak_decode_tps": 310.0,
+                "last_event_seq": 3,
+                "recent_events": [
+                    {"s": 3, "ts": now_ts, "m": "demo-top", "p": "chat", "st": 200, "in": 1000, "cr": 1000, "cc": 0, "out": 100, "rsn": 0, "ttft": 60, "dur": 460, "tps": 250.0, "fb": 0},
+                ],
+            }
+            r_nbm = token_usage.apply_remote_usage_snapshot(
+                sync_key="g4-no-bm",
+                boot_id="boot-no-bm-1",
+                snapshot=snap_no_bm,
+                meta={"model_id": "demo-top"},
+                db_path=db_top,
+            )
+            self.assertTrue(r_nbm["ok"] and r_nbm["applied"])
+            con_top = sqlite3.connect(str(db_top))
+            try:
+                roll = con_top.execute(
+                    "SELECT requests_count, ttft_hit_count, ttft_miss_count, tps_weight_count FROM usage_rollups WHERE model_id='demo-top'"
+                ).fetchone()
+            finally:
+                con_top.close()
+            self.assertEqual(roll, (3, 2, 1, 300))
+        finally:
+            proxy_srv.shutdown()
+            proxy_srv.server_close()
+            up_srv.shutdown()
+            up_srv.server_close()
 
 
 if __name__ == "__main__":

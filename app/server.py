@@ -56,7 +56,7 @@ import updater  # noqa: E402
 
 MAX_MACHINES = account_pool.MAX_MACHINES
 
-APP_VERSION = "6.10.0"
+APP_VERSION = "6.10.1"
 HOST = os.environ.get("COLAB_CONSOLE_HOST", "127.0.0.1")
 PORT = int(os.environ.get("COLAB_CONSOLE_PORT", "18888"))
 CONSOLE_AUTH_TOKEN = os.environ.get("COLAB_CONSOLE_AUTH_TOKEN", "").strip()
@@ -245,7 +245,7 @@ CACHE_RESULT_ZH = {
 }
 
 
-_KEEPALIVE_USAGE_B64_STRIP_RE = re.compile(r"\s*\busage_b64=[A-Za-z0-9_-]{4,16384}={0,2}")
+_KEEPALIVE_USAGE_B64_STRIP_RE = re.compile(r"\s*\busage_b64=[A-Za-z0-9_-]{4,32768}={0,2}")
 _POST_RESTART_KA_GRACE_SEC = 45.0
 _POST_RESTART_KA_GRACE_UNTIL = 0.0
 _POST_RESTART_KA_LOCK = threading.Lock()
@@ -2837,7 +2837,7 @@ def _sync_or_upgrade_remote_compat_proxy(session_name, account_id="default", for
             "    raise SystemExit(0)\n"
             "try:\n"
             "    with urllib.request.urlopen('http://127.0.0.1:18080/_compat/usage-stats', timeout=3) as r:\n"
-            "        raw = r.read(32768).decode('utf-8', 'replace')\n"
+            "        raw = r.read(65536).decode('utf-8', 'replace')\n"
             "        parsed = json.loads(raw)\n"
             "        print('USAGE_SYNC_STATUS=200')\n"
             "        print('USAGE_SYNC_JSON=' + json.dumps(parsed, ensure_ascii=False, separators=(',', ':')))\n"
@@ -2956,7 +2956,7 @@ def _sync_or_upgrade_remote_compat_proxy(session_name, account_id="default", for
             "    try:\n"
             "        with urllib.request.urlopen('http://127.0.0.1:18080/_compat/usage-stats', timeout=2) as r:\n"
             "            if getattr(r, 'status', 200) == 200:\n"
-            "                raw = r.read(32768).decode('utf-8', 'replace')\n"
+            "                raw = r.read(65536).decode('utf-8', 'replace')\n"
             "                parsed = json.loads(raw)\n"
             "                if isinstance(parsed, dict) and str(parsed.get('boot_id') or '').strip():\n"
             "                    if has_bak:\n"
@@ -3040,7 +3040,7 @@ def _sync_remote_usage_from_keepalive_detail(detail, session_name, account_id="d
         return None
     sync_key = account_pool.account_scoped_key(aid, session_name)
 
-    m_u = re.search(r"\busage_b64=([A-Za-z0-9_-]{8,16384}={0,2})(?![A-Za-z0-9_=-])", detail_str)
+    m_u = re.search(r"\busage_b64=([A-Za-z0-9_-]{8,32768}={0,2})(?![A-Za-z0-9_=-])", detail_str)
     if not m_u:
         m_st = re.search(r"\busage_st=([a-zA-Z0-9_.-]{1,32})\b", detail_str)
         if not m_st:
@@ -3100,7 +3100,7 @@ def _sync_remote_usage_from_keepalive_detail(detail, session_name, account_id="d
         raw_tok = b64_tok.rstrip("=")
         padded = raw_tok + ("=" * ((4 - len(raw_tok) % 4) % 4))
         raw_bytes = base64.urlsafe_b64decode(padded.encode("ascii"))
-        if len(raw_bytes) > 32768:
+        if len(raw_bytes) > 65536:
             return None
         snap = json.loads(raw_bytes.decode("utf-8"))
         if not isinstance(snap, dict):

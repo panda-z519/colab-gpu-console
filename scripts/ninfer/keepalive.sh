@@ -152,7 +152,7 @@ usage_part = ''
 try:
     with urllib.request.urlopen('http://127.0.0.1:18080/_compat/usage-stats', timeout=2) as ur:
         if getattr(ur, 'status', 200) == 200:
-            raw_u = ur.read(32768)
+            raw_u = ur.read(65536)
             ud = json.loads(raw_u.decode('utf-8'))
             if isinstance(ud, dict) and (int(ud.get('requests') or 0) > 0 or str(ud.get('boot_id') or '').strip()):
                 slim = {
@@ -166,6 +166,14 @@ try:
                     'reasoning_tokens': int(ud.get('reasoning_tokens') or 0),
                     'cache_hit_requests': int(ud.get('cache_hit_requests') or 0),
                     'fallback_retries': int(ud.get('fallback_retries') or 0),
+                    'ttft_hit_ms_sum': int(ud.get('ttft_hit_ms_sum') or 0),
+                    'ttft_hit_count': int(ud.get('ttft_hit_count') or 0),
+                    'ttft_miss_ms_sum': int(ud.get('ttft_miss_ms_sum') or 0),
+                    'ttft_miss_count': int(ud.get('ttft_miss_count') or 0),
+                    'tps_weighted_sum': float(ud.get('tps_weighted_sum') or 0.0),
+                    'tps_weight_count': int(ud.get('tps_weight_count') or 0),
+                    'peak_decode_tps': float(ud.get('peak_decode_tps') or 0.0),
+                    'last_event_seq': int(ud.get('last_event_seq') or 0),
                 }
                 bm = ud.get('by_model')
                 if isinstance(bm, dict) and bm:
@@ -175,6 +183,21 @@ try:
                         reverse=True,
                     )[:8]
                     slim['by_model'] = {str(k): v for k, v in top_bm if isinstance(v, dict)}
+                revs = ud.get('recent_events')
+                if isinstance(revs, list) and revs:
+                    kept_rev = []
+                    base_sz = len(json.dumps(slim, ensure_ascii=False, separators=(',', ':')).encode('utf-8')) + 20
+                    for ev in reversed(revs[-64:]):
+                        if not isinstance(ev, dict):
+                            continue
+                        ev_sz = len(json.dumps(ev, ensure_ascii=False, separators=(',', ':')).encode('utf-8')) + 1
+                        if base_sz + ev_sz > 9600:
+                            break
+                        kept_rev.append(ev)
+                        base_sz += ev_sz
+                    if kept_rev:
+                        kept_rev.reverse()
+                        slim['recent_events'] = kept_rev
                 tok = base64.urlsafe_b64encode(
                     json.dumps(slim, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
                 ).decode('ascii')
@@ -258,7 +281,7 @@ usage_part = ""
 try:
     with urllib.request.urlopen("http://127.0.0.1:18080/_compat/usage-stats", timeout=2) as ur:
         if getattr(ur, "status", 200) == 200:
-            raw_u = ur.read(32768)
+            raw_u = ur.read(65536)
             ud = json.loads(raw_u.decode("utf-8"))
             if isinstance(ud, dict) and (int(ud.get("requests") or 0) > 0 or str(ud.get("boot_id") or "").strip()):
                 slim = {
@@ -272,6 +295,14 @@ try:
                     "reasoning_tokens": int(ud.get("reasoning_tokens") or 0),
                     "cache_hit_requests": int(ud.get("cache_hit_requests") or 0),
                     "fallback_retries": int(ud.get("fallback_retries") or 0),
+                    "ttft_hit_ms_sum": int(ud.get("ttft_hit_ms_sum") or 0),
+                    "ttft_hit_count": int(ud.get("ttft_hit_count") or 0),
+                    "ttft_miss_ms_sum": int(ud.get("ttft_miss_ms_sum") or 0),
+                    "ttft_miss_count": int(ud.get("ttft_miss_count") or 0),
+                    "tps_weighted_sum": float(ud.get("tps_weighted_sum") or 0.0),
+                    "tps_weight_count": int(ud.get("tps_weight_count") or 0),
+                    "peak_decode_tps": float(ud.get("peak_decode_tps") or 0.0),
+                    "last_event_seq": int(ud.get("last_event_seq") or 0),
                 }
                 bm = ud.get("by_model")
                 if isinstance(bm, dict) and bm:
@@ -281,6 +312,21 @@ try:
                         reverse=True,
                     )[:8]
                     slim["by_model"] = {str(k): v for k, v in top_bm if isinstance(v, dict)}
+                revs = ud.get("recent_events")
+                if isinstance(revs, list) and revs:
+                    kept_rev = []
+                    base_sz = len(json.dumps(slim, ensure_ascii=False, separators=(",", ":")).encode("utf-8")) + 20
+                    for ev in reversed(revs[-64:]):
+                        if not isinstance(ev, dict):
+                            continue
+                        ev_sz = len(json.dumps(ev, ensure_ascii=False, separators=(",", ":")).encode("utf-8")) + 1
+                        if base_sz + ev_sz > 9600:
+                            break
+                        kept_rev.append(ev)
+                        base_sz += ev_sz
+                    if kept_rev:
+                        kept_rev.reverse()
+                        slim["recent_events"] = kept_rev
                 tok = base64.urlsafe_b64encode(
                     json.dumps(slim, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
                 ).decode("ascii")

@@ -1186,7 +1186,7 @@ def _insert_event_and_rollup_in_tx(conn: sqlite3.Connection, norm: dict) -> None
             norm["ttft_miss_cnt"],
             norm["tps_w_sum"],
             norm["tps_w_cnt"],
-            norm["decode_tps"],
+            norm.get("max_decode_tps", norm["decode_tps"]),
             norm["aff_hit_inc"],
             norm["aff_miss_inc"],
             norm["fallback_inc"],
@@ -1258,19 +1258,60 @@ def _extract_counter_fields(obj: dict) -> dict:
         "reasoning_tokens": _nonneg_int(obj.get("reasoning_tokens")),
         "cache_hit_requests": _nonneg_int(obj.get("cache_hit_requests")),
         "fallback_retries": _nonneg_int(obj.get("fallback_retries")),
+        "ttft_hit_ms_sum": _nonneg_int(obj.get("ttft_hit_ms_sum")),
+        "ttft_hit_count": _nonneg_int(obj.get("ttft_hit_count")),
+        "ttft_miss_ms_sum": _nonneg_int(obj.get("ttft_miss_ms_sum")),
+        "ttft_miss_count": _nonneg_int(obj.get("ttft_miss_count")),
+        "tps_weighted_sum": round(_nonneg_float(obj.get("tps_weighted_sum")), 2),
+        "tps_weight_count": _nonneg_int(obj.get("tps_weight_count")),
+        "peak_decode_tps": round(_nonneg_float(obj.get("peak_decode_tps")), 2),
     }
+
+
+_COUNTER_INT_KEYS = (
+    "requests",
+    "errors",
+    "input_tokens",
+    "cache_read_tokens",
+    "cache_creation_tokens",
+    "output_tokens",
+    "reasoning_tokens",
+    "cache_hit_requests",
+    "fallback_retries",
+)
 
 
 def _diff_counters(cur: dict, prev: dict) -> dict:
     delta = {}
-    for k, cur_v in cur.items():
+    for k in (
+        "requests",
+        "errors",
+        "input_tokens",
+        "cache_read_tokens",
+        "cache_creation_tokens",
+        "output_tokens",
+        "reasoning_tokens",
+        "cache_hit_requests",
+        "fallback_retries",
+        "ttft_hit_ms_sum",
+        "ttft_hit_count",
+        "ttft_miss_ms_sum",
+        "ttft_miss_count",
+        "tps_weight_count",
+    ):
+        cur_v = _nonneg_int(cur.get(k))
         prev_v = _nonneg_int(prev.get(k))
         delta[k] = max(0, cur_v - prev_v)
+    cur_tps_sum = _nonneg_float(cur.get("tps_weighted_sum"))
+    prev_tps_sum = _nonneg_float(prev.get("tps_weighted_sum"))
+    delta["tps_weighted_sum"] = round(max(0.0, cur_tps_sum - prev_tps_sum), 2)
+    cur_peak = _nonneg_float(cur.get("peak_decode_tps"))
+    delta["peak_decode_tps"] = round(cur_peak, 2) if delta["tps_weight_count"] > 0 else 0.0
     return delta
 
 
 def _has_positive_delta(delta: dict) -> bool:
-    return any(int(v or 0) > 0 for v in delta.values())
+    return any(int(delta.get(k) or 0) > 0 for k in _COUNTER_INT_KEYS)
 
 
 def record_remote_sync_error(
@@ -1334,9 +1375,10 @@ def apply_remote_usage_snapshot(
                 if clean_m:
                     cur_by_model[clean_m] = _extract_counter_fields(mv)
 
-    stored_payload = {"totals": cur_top, "by_model": cur_by_model}
+    raw_recent = snapshot.get("recent_events")
+    snap_last_seq = _nonneg_int(snapshot.get("last_event_seq"))
     boot_reset = False
-    total_delta = {k: 0 for k in cur_top}
+    total_delta = {k: 0 for k in _COUNTER_INT_KEYS}
     applied = False
 
     try:
@@ -1351,6 +1393,7 @@ def apply_remote_usage_snapshot(
 
                 prev_totals: dict = {}
                 prev_by_model: dict = {}
+                prev_last_seq = 0
                 if row is None or str(row["boot_id"] or "") != bid:
                     boot_reset = True
                 else:
@@ -1359,6 +1402,7 @@ def apply_remote_usage_snapshot(
                     except Exception:
                         prev_obj = {}
                     if isinstance(prev_obj, dict):
+                        prev_last_seq = _nonneg_int(prev_obj.get("last_event_seq"))
                         if isinstance(prev_obj.get("totals"), dict):
                             prev_totals = prev_obj["totals"]
                             if isinstance(prev_obj.get("by_model"), dict):
@@ -1366,28 +1410,229 @@ def apply_remote_usage_snapshot(
                         else:
                             prev_totals = prev_obj
 
-                per_model_deltas: list[tuple[str, dict]] = []
+                # 1) 先计算权威累计计数器差值，作为 recent_events 逐条入账的一致性上界（杜绝错配/陈旧明细超计）
+                raw_model_deltas: dict[str, dict] = {}
+                raw_top_delta: dict | None = None
                 if cur_by_model:
                     for mid, mcounters in cur_by_model.items():
                         d = _diff_counters(mcounters, prev_by_model.get(mid) or {})
                         if _has_positive_delta(d):
-                            per_model_deltas.append((mid, d))
+                            raw_model_deltas[mid] = d
                 else:
-                    d = _diff_counters(cur_top, prev_totals)
+                    d_top = _diff_counters(cur_top, prev_totals)
+                    if _has_positive_delta(d_top):
+                        raw_top_delta = d_top
+
+                parsed_new_events: list[tuple[int, dict]] = []
+                max_seen_seq = prev_last_seq
+                if isinstance(raw_recent, list) and raw_recent:
+                    seen_seqs: set[int] = set()
+                    for item in raw_recent[:256]:
+                        if not isinstance(item, dict):
+                            continue
+                        seq = _nonneg_int(item.get("s", item.get("seq")))
+                        if seq <= prev_last_seq or seq in seen_seqs:
+                            continue
+                        seen_seqs.add(seq)
+                        parsed_new_events.append((seq, item))
+                    parsed_new_events.sort(key=lambda pair: pair[0])
+
+                # 校验候选 recent_events 汇总不超过权威累计差值；若不一致则回退权威计数器防失真
+                if parsed_new_events:
+                    cand_by_model: dict[str, dict] = {}
+                    cand_tot = {"requests": 0, "input_tokens": 0, "output_tokens": 0}
+                    for _, item in parsed_new_events:
+                        ev_mid = _th.redact_text(item.get("m", item.get("model_id")) or m.get("model_id") or "", 180)
+                        ev_in = _nonneg_int(item.get("in", item.get("input_tokens")))
+                        ev_cr = _nonneg_int(item.get("cr", item.get("cache_read_tokens")))
+                        if ev_in < ev_cr:
+                            ev_in = ev_cr
+                        ev_out = _nonneg_int(item.get("out", item.get("output_tokens")))
+                        cm = cand_by_model.setdefault(ev_mid, {"requests": 0, "input_tokens": 0, "output_tokens": 0})
+                        cm["requests"] += 1
+                        cm["input_tokens"] += ev_in
+                        cm["output_tokens"] += ev_out
+                        cand_tot["requests"] += 1
+                        cand_tot["input_tokens"] += ev_in
+                        cand_tot["output_tokens"] += ev_out
+                    consistent = True
+                    if cur_by_model:
+                        for cm_id, cm_v in cand_by_model.items():
+                            auth = raw_model_deltas.get(cm_id)
+                            if (
+                                auth is None
+                                or cm_v["requests"] > auth["requests"]
+                                or cm_v["input_tokens"] > auth["input_tokens"]
+                                or cm_v["output_tokens"] > auth["output_tokens"]
+                            ):
+                                consistent = False
+                                break
+                    else:
+                        if (
+                            raw_top_delta is None
+                            or cand_tot["requests"] > raw_top_delta["requests"]
+                            or cand_tot["input_tokens"] > raw_top_delta["input_tokens"]
+                            or cand_tot["output_tokens"] > raw_top_delta["output_tokens"]
+                        ):
+                            consistent = False
+                    if not consistent:
+                        parsed_new_events = []
+
+                ingested_by_model: dict[str, dict] = {}
+                ingested_total = {k: 0 for k in _COUNTER_INT_KEYS}
+                ingested_timing_by_model: dict[str, dict] = {}
+                ingested_timing_total = {
+                    "ttft_hit_ms_sum": 0,
+                    "ttft_hit_count": 0,
+                    "ttft_miss_ms_sum": 0,
+                    "ttft_miss_count": 0,
+                    "tps_weighted_sum": 0.0,
+                    "tps_weight_count": 0,
+                }
+
+                for seq, item in parsed_new_events:
+                    if seq <= max_seen_seq:
+                        continue
+                    max_seen_seq = seq
+                    ev_mid = _th.redact_text(item.get("m", item.get("model_id")) or m.get("model_id") or "", 180)
+                    ev_proto = str(item.get("p", item.get("protocol")) or m.get("protocol") or "chat").strip().lower()
+                    if ev_proto not in VALID_PROTOCOLS:
+                        ev_proto = "chat"
+                    ev_st = _th.clamp_int(item.get("st", item.get("status_code", 200)), 0, 599, 200)
+                    ev_in = _nonneg_int(item.get("in", item.get("input_tokens")))
+                    ev_cr = _nonneg_int(item.get("cr", item.get("cache_read_tokens")))
+                    ev_cc = _nonneg_int(item.get("cc", item.get("cache_creation_tokens")))
+                    if ev_in < ev_cr:
+                        ev_in = ev_cr
+                    ev_out = _nonneg_int(item.get("out", item.get("output_tokens")))
+                    ev_rsn = _nonneg_int(item.get("rsn", item.get("reasoning_tokens")))
+                    ev_ttft = _nonneg_int(item.get("ttft", item.get("ttft_ms")))
+                    ev_dur = _nonneg_int(item.get("dur", item.get("duration_ms")))
+                    ev_tps = round(_nonneg_float(item.get("tps", item.get("decode_tps"))), 2)
+                    ev_fb = 1 if _nonneg_int(item.get("fb", item.get("fallback_retries"))) > 0 else 0
+                    ev_ts = _nonneg_int(item.get("ts"), now)
+                    if ev_ts <= 0 or ev_ts > now + 300:
+                        ev_ts = now
+                    flags = ["remote_sync"]
+                    if ev_fb > 0:
+                        flags.append("fallback_retry")
+                    ev = _normalize_event_for_db({
+                        "ts": ev_ts,
+                        "run_id": m.get("run_id") or "",
+                        "slot_id": m.get("slot_id", 0),
+                        "account_id": m.get("account_id") or "default",
+                        "session_name": m.get("session_name") or "",
+                        "model_id": ev_mid,
+                        "engine": m.get("engine") or "",
+                        "protocol": ev_proto,
+                        "source": "remote_sync",
+                        "status_code": ev_st,
+                        "input_tokens": ev_in,
+                        "cache_read_tokens": ev_cr,
+                        "cache_creation_tokens": ev_cc,
+                        "output_tokens": ev_out,
+                        "reasoning_tokens": ev_rsn,
+                        "ttft_ms": ev_ttft,
+                        "duration_ms": ev_dur,
+                        "decode_tps": ev_tps,
+                        "affinity_state": "none",
+                        "flags": flags,
+                    })
+                    _insert_event_and_rollup_in_tx(conn, ev)
+                    applied = True
+
+                    is_err = 1 if (ev_st < 200 or ev_st >= 400) else 0
+                    is_hit = 1 if ev_cr > 0 else 0
+                    bucket_key = ev_mid
+                    im = ingested_by_model.setdefault(bucket_key, {k: 0 for k in _COUNTER_INT_KEYS})
+                    ev_counts = {
+                        "requests": 1,
+                        "errors": is_err,
+                        "input_tokens": ev_in,
+                        "cache_read_tokens": ev_cr,
+                        "cache_creation_tokens": ev_cc,
+                        "output_tokens": ev_out,
+                        "reasoning_tokens": ev_rsn,
+                        "cache_hit_requests": is_hit,
+                        "fallback_retries": ev_fb,
+                    }
+                    for k, v in ev_counts.items():
+                        im[k] += v
+                        ingested_total[k] += v
+                        total_delta[k] += v
+
+                    tm = ingested_timing_by_model.setdefault(bucket_key, {
+                        "ttft_hit_ms_sum": 0,
+                        "ttft_hit_count": 0,
+                        "ttft_miss_ms_sum": 0,
+                        "ttft_miss_count": 0,
+                        "tps_weighted_sum": 0.0,
+                        "tps_weight_count": 0,
+                    })
+                    if ev_ttft > 0:
+                        if ev_cr > 0:
+                            tm["ttft_hit_ms_sum"] += ev_ttft
+                            tm["ttft_hit_count"] += 1
+                            ingested_timing_total["ttft_hit_ms_sum"] += ev_ttft
+                            ingested_timing_total["ttft_hit_count"] += 1
+                        else:
+                            tm["ttft_miss_ms_sum"] += ev_ttft
+                            tm["ttft_miss_count"] += 1
+                            ingested_timing_total["ttft_miss_ms_sum"] += ev_ttft
+                            ingested_timing_total["ttft_miss_count"] += 1
+                    if ev_tps > 0.0:
+                        w = ev_out if ev_out > 0 else 1
+                        tm["tps_weighted_sum"] += ev_tps * w
+                        tm["tps_weight_count"] += w
+                        ingested_timing_total["tps_weighted_sum"] += ev_tps * w
+                        ingested_timing_total["tps_weight_count"] += w
+
+                # 2) 从权威差值中扣除已逐条入账的 recent_events，仅将超高突发溢出的残余部分写为 1 条 remote_delta（零重复记账、零丢量）
+                per_model_deltas: list[tuple[str, dict]] = []
+                if cur_by_model:
+                    for mid, d_orig in raw_model_deltas.items():
+                        d = dict(d_orig)
+                        ing = ingested_by_model.get(mid)
+                        if ing:
+                            for k in _COUNTER_INT_KEYS:
+                                d[k] = max(0, d[k] - ing[k])
+                        tm = ingested_timing_by_model.get(mid)
+                        if tm:
+                            d["ttft_hit_ms_sum"] = max(0, d["ttft_hit_ms_sum"] - tm["ttft_hit_ms_sum"])
+                            d["ttft_hit_count"] = max(0, d["ttft_hit_count"] - tm["ttft_hit_count"])
+                            d["ttft_miss_ms_sum"] = max(0, d["ttft_miss_ms_sum"] - tm["ttft_miss_ms_sum"])
+                            d["ttft_miss_count"] = max(0, d["ttft_miss_count"] - tm["ttft_miss_count"])
+                            d["tps_weight_count"] = max(0, d["tps_weight_count"] - tm["tps_weight_count"])
+                            d["tps_weighted_sum"] = round(max(0.0, d["tps_weighted_sum"] - tm["tps_weighted_sum"]), 2)
+                        if _has_positive_delta(d):
+                            per_model_deltas.append((mid, d))
+                elif raw_top_delta is not None:
+                    d = dict(raw_top_delta)
+                    for k in _COUNTER_INT_KEYS:
+                        d[k] = max(0, d[k] - ingested_total[k])
+                    d["ttft_hit_ms_sum"] = max(0, d["ttft_hit_ms_sum"] - ingested_timing_total["ttft_hit_ms_sum"])
+                    d["ttft_hit_count"] = max(0, d["ttft_hit_count"] - ingested_timing_total["ttft_hit_count"])
+                    d["ttft_miss_ms_sum"] = max(0, d["ttft_miss_ms_sum"] - ingested_timing_total["ttft_miss_ms_sum"])
+                    d["ttft_miss_count"] = max(0, d["ttft_miss_count"] - ingested_timing_total["ttft_miss_count"])
+                    d["tps_weight_count"] = max(0, d["tps_weight_count"] - ingested_timing_total["tps_weight_count"])
+                    d["tps_weighted_sum"] = round(max(0.0, d["tps_weighted_sum"] - ingested_timing_total["tps_weighted_sum"]), 2)
                     if _has_positive_delta(d):
                         fallback_mid = _th.redact_text(m.get("model_id") or "", 180)
                         per_model_deltas.append((fallback_mid, d))
 
                 for mid, d in per_model_deltas:
                     applied = True
-                    for k, v in d.items():
-                        total_delta[k] += v
+                    for k in _COUNTER_INT_KEYS:
+                        total_delta[k] += d[k]
                     reqs = d["requests"]
                     errs = min(reqs, d["errors"]) if reqs > 0 else d["errors"]
                     succ = max(0, reqs - errs)
                     flags = ["remote_sync"]
                     if d["fallback_retries"] > 0:
                         flags.append("fallback_retry")
+                    res_ttft_cnt = d["ttft_hit_count"] + d["ttft_miss_count"]
+                    res_ttft_avg = int(round((d["ttft_hit_ms_sum"] + d["ttft_miss_ms_sum"]) / res_ttft_cnt)) if res_ttft_cnt > 0 else 0
+                    res_tps_avg = round(d["tps_weighted_sum"] / d["tps_weight_count"], 2) if d["tps_weight_count"] > 0 else 0.0
                     ev = _normalize_event_for_db({
                         "ts": now,
                         "run_id": m.get("run_id") or "",
@@ -1404,9 +1649,9 @@ def apply_remote_usage_snapshot(
                         "cache_creation_tokens": d["cache_creation_tokens"],
                         "output_tokens": d["output_tokens"],
                         "reasoning_tokens": d["reasoning_tokens"],
-                        "ttft_ms": 0,
+                        "ttft_ms": res_ttft_avg,
                         "duration_ms": 0,
-                        "decode_tps": 0.0,
+                        "decode_tps": res_tps_avg,
                         "affinity_state": "none",
                         "flags": flags,
                         "requests_count": reqs if reqs > 0 else 1,
@@ -1415,7 +1660,23 @@ def apply_remote_usage_snapshot(
                         "cache_hit_requests": d["cache_hit_requests"],
                         "fallback_retries": d["fallback_retries"],
                     })
+                    # 残余聚合行保留精确的残余 TTFT 命中/未命中分桶累加与残余峰值，避免被单条平均值抹平
+                    if d["ttft_hit_count"] > 0 or d["ttft_miss_count"] > 0:
+                        ev["ttft_hit_sum"] = d["ttft_hit_ms_sum"]
+                        ev["ttft_hit_cnt"] = d["ttft_hit_count"]
+                        ev["ttft_miss_sum"] = d["ttft_miss_ms_sum"]
+                        ev["ttft_miss_cnt"] = d["ttft_miss_count"]
+                    if d["tps_weight_count"] > 0:
+                        ev["tps_w_sum"] = d["tps_weighted_sum"]
+                        ev["tps_w_cnt"] = d["tps_weight_count"]
+                    ev["max_decode_tps"] = max(ev["decode_tps"], d["peak_decode_tps"] if d["tps_weight_count"] > 0 else 0.0)
                     _insert_event_and_rollup_in_tx(conn, ev)
+
+                stored_payload = {
+                    "totals": cur_top,
+                    "by_model": cur_by_model,
+                    "last_event_seq": max(max_seen_seq, snap_last_seq),
+                }
 
                 conn.execute(
                     """
@@ -1690,7 +1951,7 @@ def _compute_cluster_peak_tps(
     """基于 usage_events 解码区间扫描线（Sweep-Line）计算单请求峰值与集群并发窗口峰值 tok/s。"""
     where_sql = (" WHERE " + " AND ".join(clauses)) if clauses else ""
     rows = conn.execute(
-        f"SELECT ts, ttft_ms, duration_ms, output_tokens, decode_tps FROM usage_events{where_sql} ORDER BY ts DESC LIMIT 5000",
+        f"SELECT ts, source, ttft_ms, duration_ms, output_tokens, decode_tps FROM usage_events{where_sql} ORDER BY ts DESC LIMIT 5000",
         params,
     ).fetchall()
 
@@ -1700,6 +1961,7 @@ def _compute_cluster_peak_tps(
         ts_val = int(r["ts"] or 0)
         if ts_val <= 0:
             continue
+        src = str(r["source"] or "")
         ttft_s = max(0.0, int(r["ttft_ms"] or 0) / 1000.0)
         dur_s = max(0.0, int(r["duration_ms"] or 0) / 1000.0)
         out_tok = int(r["output_tokens"] or 0)
@@ -1722,6 +1984,10 @@ def _compute_cluster_peak_tps(
         if tps > max_single:
             max_single = tps
 
+        # remote_delta 为突发溢出后的多请求汇总行（非单请求区间），仅参与单请求/均值兜底，绝不伪造并发重叠窗口
+        if src == "remote_delta":
+            continue
+
         eff_gen = max(0.05, min(3600.0, gen_s if gen_s > 0.0 else 0.05))
         end_s = float(ts_val)
         start_s = end_s - eff_gen
@@ -1730,6 +1996,13 @@ def _compute_cluster_peak_tps(
         events_sweep.append((end_s, 0, -tps, -1))
 
     if not events_sweep:
+        if max_single > 0.0:
+            return {
+                "event_peak_decode_tps": round(max_single, 1),
+                "peak_cluster_tps": round(max_single, 1),
+                "peak_cluster_concurrency": 1,
+                "peak_cluster_ts": None,
+            }
         return {
             "event_peak_decode_tps": None,
             "peak_cluster_tps": None,

@@ -27,6 +27,7 @@ import copy
 import http.client
 import http.server
 import json
+import math
 import os
 import re
 import secrets
@@ -63,6 +64,7 @@ USAGE_SNIFFER_MAX_BODY_BYTES = 2 * 1024 * 1024
 USAGE_FLUSH_INTERVAL_SEC = 5.0
 USAGE_FLUSH_BATCH_SIZE = 5
 USAGE_MAX_TRACKED_MODELS = 64
+USAGE_RECENT_EVENTS_MAX = 64
 GATEWAY_TRACKED_HEADER = "x-colab-gateway-tracked"
 FALLBACK_RETRY_HEADER = "X-Colab-Fallback-Retry"
 _LOOPBACK_CLIENT_IPS = frozenset({"127.0.0.1", "::1", "::ffff:127.0.0.1"})
@@ -72,6 +74,18 @@ _USAGE_TRIGGER_MARKERS = (
     b'"message_start"',
     b'"message_delta"',
     b'"response.completed"',
+    b'"response.incomplete"',
+    b'"response.done"',
+)
+_TTFT_SSE_MARKERS = (
+    b'"delta"',
+    b'"content_block_delta"',
+    b'"text_delta"',
+    b'"thinking_delta"',
+    b'"input_json_delta"',
+    b'"response.output_text.delta"',
+    b'"response.reasoning_summary_text.delta"',
+    b'"response.function_call_arguments.delta"',
 )
 _HEX_CHUNK_SIZE_RE = re.compile(rb"^[0-9a-fA-F]{1,16}$")
 
@@ -2342,6 +2356,18 @@ def _safe_nonneg_int(val) -> int:
         return 0
 
 
+def _safe_nonneg_float(val, cap: float = 50000.0) -> float:
+    if isinstance(val, bool) or val is None:
+        return 0.0
+    try:
+        f = float(val)
+    except (TypeError, ValueError):
+        return 0.0
+    if not math.isfinite(f) or f <= 0.0:
+        return 0.0
+    return min(f, cap)
+
+
 def _sanitize_usage_model_id(model_id) -> str:
     raw = str(model_id or "").strip()
     if not raw:
@@ -2361,11 +2387,18 @@ def _empty_usage_bucket() -> dict:
         "reasoning_tokens": 0,
         "cache_hit_requests": 0,
         "fallback_retries": 0,
+        "ttft_hit_ms_sum": 0,
+        "ttft_hit_count": 0,
+        "ttft_miss_ms_sum": 0,
+        "ttft_miss_count": 0,
+        "tps_weighted_sum": 0.0,
+        "tps_weight_count": 0,
+        "peak_decode_tps": 0.0,
     }
 
 
 class RemoteUsageTracker:
-    """远端用量累计器：线程安全、带随机 boot_id，0600 原子节流落盘，异常静默降级绝不阻塞转发。"""
+    """远端用量累计器：线程安全、带随机 boot_id 与单请求紧凑环形队列，0600 原子节流落盘，异常静默降级绝不阻塞转发。"""
 
     def __init__(
         self,
@@ -2380,12 +2413,14 @@ class RemoteUsageTracker:
         self._lock = threading.Lock()
         self._totals = _empty_usage_bucket()
         self._by_model = {}
+        self._next_event_seq = 0
+        self._recent_events = collections.deque(maxlen=USAGE_RECENT_EVENTS_MAX)
         self._updated_at = int(time.time())
         self._dirty_count = 0
         self._last_flush_monotonic = time.monotonic()
 
-    def _snapshot_locked(self) -> dict:
-        return {
+    def _snapshot_locked(self, include_recent: bool = True) -> dict:
+        snap = {
             "boot_id": self.boot_id,
             "requests": self._totals["requests"],
             "errors": self._totals["errors"],
@@ -2396,9 +2431,20 @@ class RemoteUsageTracker:
             "reasoning_tokens": self._totals["reasoning_tokens"],
             "cache_hit_requests": self._totals["cache_hit_requests"],
             "fallback_retries": self._totals["fallback_retries"],
+            "ttft_hit_ms_sum": self._totals["ttft_hit_ms_sum"],
+            "ttft_hit_count": self._totals["ttft_hit_count"],
+            "ttft_miss_ms_sum": self._totals["ttft_miss_ms_sum"],
+            "ttft_miss_count": self._totals["ttft_miss_count"],
+            "tps_weighted_sum": round(self._totals["tps_weighted_sum"], 2),
+            "tps_weight_count": self._totals["tps_weight_count"],
+            "peak_decode_tps": round(self._totals["peak_decode_tps"], 2),
+            "last_event_seq": self._next_event_seq,
             "updated_at": self._updated_at,
             "by_model": {k: dict(v) for k, v in self._by_model.items()},
         }
+        if include_recent:
+            snap["recent_events"] = list(self._recent_events)
+        return snap
 
     def _flush_locked(self, now_mono: float) -> bool:
         path_str = str(self.counters_path or "").strip()
@@ -2410,7 +2456,7 @@ class RemoteUsageTracker:
         tmp_path = None
         try:
             target.parent.mkdir(parents=True, exist_ok=True)
-            payload = json.dumps(self._snapshot_locked(), ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+            payload = json.dumps(self._snapshot_locked(include_recent=False), ensure_ascii=False, separators=(",", ":")).encode("utf-8")
             tmp_path = target.parent / f".{target.name}.tmp.{os.getpid()}.{threading.get_ident()}"
             fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
             try:
@@ -2432,46 +2478,92 @@ class RemoteUsageTracker:
             self._last_flush_monotonic = now_mono
             return False
 
-    def record(self, model_id: str = "", status_code: int = 200, usage=None, fallback_retry: bool = False):
+    def record(
+        self,
+        model_id: str = "",
+        status_code: int = 200,
+        usage=None,
+        fallback_retry: bool = False,
+        *,
+        protocol: str = "chat",
+        ttft_ms: int = 0,
+        duration_ms: int = 0,
+        decode_tps: float = 0.0,
+    ):
         mkey = _sanitize_usage_model_id(model_id)
-        is_error = (status_code >= 400) or (status_code <= 0)
+        proto = str(protocol or "chat").strip().lower()
+        if proto not in ("messages", "responses", "chat", "media", "other"):
+            proto = "chat"
+        st_code = int(status_code) if isinstance(status_code, int) and not isinstance(status_code, bool) else 200
+        is_error = (st_code >= 400) or (st_code <= 0)
         inp = _safe_nonneg_int(usage.get("input_tokens")) if isinstance(usage, dict) else 0
         cr = _safe_nonneg_int(usage.get("cache_read_tokens")) if isinstance(usage, dict) else 0
         cc = _safe_nonneg_int(usage.get("cache_creation_tokens")) if isinstance(usage, dict) else 0
+        if inp < cr:
+            inp = cr
         out = _safe_nonneg_int(usage.get("output_tokens")) if isinstance(usage, dict) else 0
         rsn = _safe_nonneg_int(usage.get("reasoning_tokens")) if isinstance(usage, dict) else 0
+        ttft_i = _safe_nonneg_int(ttft_ms)
+        dur_i = _safe_nonneg_int(duration_ms)
+        tps_f = round(_safe_nonneg_float(decode_tps), 2)
         cache_hit = 1 if cr > 0 else 0
         retry_inc = 1 if fallback_retry else 0
         err_inc = 1 if is_error else 0
 
+        def _acc_bucket(b: dict):
+            b["requests"] += 1
+            b["errors"] += err_inc
+            b["input_tokens"] += inp
+            b["cache_read_tokens"] += cr
+            b["cache_creation_tokens"] += cc
+            b["output_tokens"] += out
+            b["reasoning_tokens"] += rsn
+            b["cache_hit_requests"] += cache_hit
+            b["fallback_retries"] += retry_inc
+            if ttft_i > 0:
+                if cr > 0:
+                    b["ttft_hit_ms_sum"] += ttft_i
+                    b["ttft_hit_count"] += 1
+                else:
+                    b["ttft_miss_ms_sum"] += ttft_i
+                    b["ttft_miss_count"] += 1
+            if tps_f > 0.0:
+                w = out if out > 0 else 1
+                b["tps_weighted_sum"] = round(b["tps_weighted_sum"] + (tps_f * w), 2)
+                b["tps_weight_count"] += w
+                if tps_f > b["peak_decode_tps"]:
+                    b["peak_decode_tps"] = tps_f
+
+        now_ts = int(time.time())
         with self._lock:
-            self._totals["requests"] += 1
-            self._totals["errors"] += err_inc
-            self._totals["input_tokens"] += inp
-            self._totals["cache_read_tokens"] += cr
-            self._totals["cache_creation_tokens"] += cc
-            self._totals["output_tokens"] += out
-            self._totals["reasoning_tokens"] += rsn
-            self._totals["cache_hit_requests"] += cache_hit
-            self._totals["fallback_retries"] += retry_inc
+            _acc_bucket(self._totals)
 
             if mkey not in self._by_model:
                 if len(self._by_model) >= USAGE_MAX_TRACKED_MODELS:
                     mkey = "_other"
                 if mkey not in self._by_model:
                     self._by_model[mkey] = _empty_usage_bucket()
-            mb = self._by_model[mkey]
-            mb["requests"] += 1
-            mb["errors"] += err_inc
-            mb["input_tokens"] += inp
-            mb["cache_read_tokens"] += cr
-            mb["cache_creation_tokens"] += cc
-            mb["output_tokens"] += out
-            mb["reasoning_tokens"] += rsn
-            mb["cache_hit_requests"] += cache_hit
-            mb["fallback_retries"] += retry_inc
+            _acc_bucket(self._by_model[mkey])
 
-            self._updated_at = int(time.time())
+            self._next_event_seq += 1
+            self._recent_events.append({
+                "s": self._next_event_seq,
+                "ts": now_ts,
+                "m": mkey,
+                "p": proto,
+                "st": st_code,
+                "in": inp,
+                "cr": cr,
+                "cc": cc,
+                "out": out,
+                "rsn": rsn,
+                "ttft": ttft_i,
+                "dur": dur_i,
+                "tps": tps_f,
+                "fb": retry_inc,
+            })
+
+            self._updated_at = now_ts
             self._dirty_count += 1
             now_mono = time.monotonic()
             if (
@@ -2498,9 +2590,11 @@ class RemoteUsageTracker:
 class _UsageStreamSniffer:
     """轻量旁路用量嗅探器：单行 1 MiB 上限、关键字预检，绝不阻塞透传、绝不留存 prompt/content 原文。"""
 
-    def __init__(self, protocol: str = "chat", is_sse: bool = False):
+    def __init__(self, protocol: str = "chat", is_sse: bool = False, start_mono=None):
         self.protocol = protocol
         self.is_sse = bool(is_sse)
+        self._start_mono = float(start_mono) if start_mono is not None else time.monotonic()
+        self._first_token_mono = None
         self._line_buf = bytearray()
         self._line_overflow = False
         self._body_buf = bytearray()
@@ -2524,6 +2618,7 @@ class _UsageStreamSniffer:
         self._timings_prompt_n = 0
         self._timings_cache_n = 0
         self._timings_predicted_n = 0
+        self._timings_predicted_per_sec = 0.0
         self._detected_model = ""
 
     def feed_chunk(self, chunk: bytes):
@@ -2579,6 +2674,8 @@ class _UsageStreamSniffer:
         payload_bytes = stripped[5:].strip()
         if not payload_bytes or payload_bytes == b"[DONE]":
             return
+        if self._first_token_mono is None and any(marker in payload_bytes for marker in _TTFT_SSE_MARKERS):
+            self._first_token_mono = time.monotonic()
         if not any(marker in payload_bytes for marker in _USAGE_TRIGGER_MARKERS):
             return
         try:
@@ -2663,6 +2760,9 @@ class _UsageStreamSniffer:
             self._timings_prompt_n = max(self._timings_prompt_n, _safe_nonneg_int(timings.get("prompt_n")))
             self._timings_cache_n = max(self._timings_cache_n, _safe_nonneg_int(timings.get("cache_n")))
             self._timings_predicted_n = max(self._timings_predicted_n, _safe_nonneg_int(timings.get("predicted_n")))
+            pps = _safe_nonneg_float(timings.get("predicted_per_second"))
+            if pps > 0.0:
+                self._timings_predicted_per_sec = pps
             self._has_timings = True
 
         ev_type = str(obj.get("type") or "")
@@ -2736,15 +2836,39 @@ class _UsageStreamSniffer:
                 out = self._timings_predicted_n
             self._has_usage = True
 
+        end_mono = time.monotonic()
+        elapsed_sec = max(0.0, end_mono - self._start_mono)
+        duration_ms = max(0, int(round(elapsed_sec * 1000.0)))
+        ttft_ms = 0
+        if self._first_token_mono is not None:
+            ttft_ms = max(0, int(round((self._first_token_mono - self._start_mono) * 1000.0)))
+
+        decode_tps = self._timings_predicted_per_sec
+        if decode_tps <= 0.0 and out > 0:
+            if self.is_sse and self._first_token_mono is not None:
+                gen_sec = end_mono - self._first_token_mono
+                if gen_sec >= 0.005:
+                    decode_tps = out / gen_sec
+                elif elapsed_sec >= 0.005:
+                    decode_tps = out / elapsed_sec
+            elif elapsed_sec >= 0.005:
+                decode_tps = out / elapsed_sec
+        decode_tps = round(_safe_nonneg_float(decode_tps), 2)
+
+        timings_out = {
+            "ttft_ms": ttft_ms,
+            "duration_ms": duration_ms,
+            "decode_tps": decode_tps,
+        }
         if not self._has_usage:
-            return None, self._detected_model
+            return None, self._detected_model, timings_out
         return {
             "input_tokens": inp,
             "cache_read_tokens": cr,
             "cache_creation_tokens": cc,
             "output_tokens": out,
             "reasoning_tokens": rsn,
-        }, self._detected_model
+        }, self._detected_model, timings_out
 
 
 def _resolve_max_concurrent_requests(env=None) -> int:
@@ -3250,6 +3374,7 @@ class CompatProxyHandler(http.server.BaseHTTPRequestHandler):
         track_usage: bool = False,
         usage_protocol: str = "chat",
         usage_model: str = "",
+        req_start_mono=None,
     ):
         """零缓冲流式透传上游响应（兼容 SSE、分块与定长响应，支持 HTTP/1.1 Keep-Alive 与上游连接池复用）。"""
         sniffer = None
@@ -3313,7 +3438,11 @@ class CompatProxyHandler(http.server.BaseHTTPRequestHandler):
                 return
 
             if track_usage:
-                sniffer = _UsageStreamSniffer(protocol=usage_protocol, is_sse=is_sse)
+                sniffer = _UsageStreamSniffer(
+                    protocol=usage_protocol,
+                    is_sse=is_sse,
+                    start_mono=req_start_mono,
+                )
 
             expected_cl = resp.length if (has_valid_cl and not no_body_status) else None
             use_read1 = bool((is_sse or resp.chunked or not has_valid_cl) and hasattr(resp, "read1"))
@@ -3357,7 +3486,11 @@ class CompatProxyHandler(http.server.BaseHTTPRequestHandler):
             self._release_upstream(conn, reusable, resp=resp)
             if track_usage and hasattr(self.server, "usage_tracker") and self.server.usage_tracker is not None:
                 try:
-                    usage_dict, detected_model = sniffer.finalize() if sniffer is not None else (None, "")
+                    if sniffer is not None:
+                        usage_dict, detected_model, timing_dict = sniffer.finalize()
+                    else:
+                        dur_fallback = max(0, int(round((time.monotonic() - req_start_mono) * 1000.0))) if req_start_mono is not None else 0
+                        usage_dict, detected_model, timing_dict = None, "", {"ttft_ms": 0, "duration_ms": dur_fallback, "decode_tps": 0.0}
                     final_model = usage_model or detected_model
                     final_status = 499 if aborted else int(resp.status)
                     self.server.usage_tracker.record(
@@ -3365,6 +3498,10 @@ class CompatProxyHandler(http.server.BaseHTTPRequestHandler):
                         status_code=final_status,
                         usage=usage_dict,
                         fallback_retry=fallback_retry_used,
+                        protocol=usage_protocol,
+                        ttft_ms=timing_dict.get("ttft_ms", 0),
+                        duration_ms=timing_dict.get("duration_ms", 0),
+                        decode_tps=timing_dict.get("decode_tps", 0.0),
                     )
                 except Exception:
                     pass
@@ -3565,14 +3702,21 @@ class CompatProxyHandler(http.server.BaseHTTPRequestHandler):
             or ""
         ).strip()
 
+        req_start_mono = time.monotonic()
+
         def _record_nonstream_error(err_status: int, retry_used: bool):
             if should_track_remote and hasattr(self.server, "usage_tracker") and self.server.usage_tracker is not None:
                 try:
+                    dur_ms = max(0, int(round((time.monotonic() - req_start_mono) * 1000.0)))
                     self.server.usage_tracker.record(
                         model_id=req_model,
                         status_code=err_status,
                         usage=None,
                         fallback_retry=retry_used,
+                        protocol=usage_protocol,
+                        ttft_ms=0,
+                        duration_ms=dur_ms,
+                        decode_tps=0.0,
                     )
                 except Exception:
                     pass
@@ -3681,6 +3825,7 @@ class CompatProxyHandler(http.server.BaseHTTPRequestHandler):
                 track_usage=should_track_remote,
                 usage_protocol=usage_protocol,
                 usage_model=req_model,
+                req_start_mono=req_start_mono,
             )
             return
 
