@@ -1,5 +1,31 @@
 # 更新日志（Changelog）
 
+## [6.9.0] - 2026-12-31
+
+### 新功能与体验升级
+
+- **全链路 Token 用量、前缀缓存命中与双峰值吞吐观测（`app/token_usage.py`、`app/gateway.py`、`scripts/ninfer/compat_proxy.py`、`scripts/ninfer/keepalive.sh`）**：
+  - 新增纯标准库持久化与分析模块 `app/token_usage.py`：归一化解析 Anthropic `/v1/messages`、OpenAI `/v1/chat/completions`、OpenAI `/v1/responses` 与 `llama.cpp` `timings` 指标；复用 `${COLAB_PRIVATE_DIR}/acquire-history.db`（SQLite WAL、`0600`）扩展 `usage_events`、`usage_rollups`（含 `max_decode_tps` 旧库幂等迁移）与 `usage_remote_sync`，严格仅存数值与路由元数据，**零提示词正文与密钥落盘**。
+  - 补齐小时/日双粒度趋势、P50/P95 首字延迟分位、缓存累计省时/免重算估算、近 26 周活跃日历热力图、低命中模型提醒，以及**双峰值 `token/s` 统计**（单请求峰值 `peak_decode_tps` + 半开区间扫描线集群并发峰值 `peak_cluster_tps` 与并发路数）。
+  - 打通本地统一网关零缓冲旁路嗅探、OpenAI 流式 `stream_options.include_usage` 透明注入与尾块剥离（支持配置开关）、`X-Colab-Gateway-Tracked: 1` 去重头，以及远端公网直连计数与保活心跳 `usage_b64=` 差值增量补录（`/_compat/usage-stats` 仅限回环访问）。
+  - 新增受控制台鉴权、同源 CSRF 与防 CSV 注入脱敏保护的 `GET /api/usage/summary`、`GET /api/usage/events`、`GET /api/usage/export` 与 `POST /api/usage/prune` 接口。
+- **New API + Helicone 风格独立全屏 3-Tab AI 用量观测台（`web/index.html`）**：
+  - 顶栏与手机更多菜单新增「用量」入口唤起全视口 `#tokenUsageWorkbenchModal`（纯原生零外链 SVG 图表，浅/暗双主题与移动端全适配）：**总览看板**（一体式 5 栏 KPI 含双峰值、单调三次样条双轴趋势主图、150px 细环交互 Donut 与 26 周 1:1 热力图）、**模型与机器**（模型对比含单次峰值、槽位卡片、协议分布）、**请求日志**（搜索/筛选/排序、不透明冻结表头、点击行滑出 TTFT vs Decode 瀑布详情抽屉）。
+- **主控台顶栏、更多菜单与指挥条精简收口（`web/index.html`）**：
+  - 清理重复的「展开灵动岛」孤立按钮，将灵动岛开关与状态胶囊（已展开/活跃/待命）统一收纳进「⋯」更多菜单；提炼 `closeTopMoreMenu()` 统一收口所有弹窗、`Esc` 键与 `aria-expanded` 状态。
+  - 补齐 `769px~1080px` 桌面分屏 Star/仓库迁移入菜单防双杀、`769px~880px` 极限分屏图标化收敛与 `<=1040px` 指挥条纵向换行去竖线，并修复待命卸载灵动岛的焦点回退边界缺陷。
+
+### 问题修复（含 PR #2）
+
+- **槽位 Fail-Fast 阻断精确归因与全路径过期自愈（`app/server.py`、`scripts/ninfer/slot_worker.py`）**：
+  - 命中 `GPU_TIER_INELIGIBLE` 阻断时持久化精确卡型 `blocker_gpu`，修正旧版 `slot-*.status.json` 解析优先级（优先 `blocker_gpu` → `last_error` 正则 → 非多卡池才回退 `preferred_gpu`）。
+  - 在账号重检通过、配置保存更新、清登/删号/重绑 OAuth 与停槽等路径自动原子清理已过期非运行态阻断文件（严格跳过存活工作进程并遵守 `SLOT_OP_LOCK -> _CONFIG_LOCK` 锁序）。
+
+### 升级说明与质量保障
+
+- **零依赖变更，支持一键在线热更新**：运行中实例可直接通过控制台「检查更新 → 一键在线热更新」平滑升至 `v6.9.0`（不释放运行中 GPU）；若使用 VPS+FRP 公网直连不经本地网关，对旧机重部署一次即可同步容器内 `compat_proxy.py` 与 `keepalive.sh` 用量增量回传。
+- 新增 `tests/test_token_usage.py` 与 `tests/test_save_readiness_and_multi_account_ui.py` 全量隔离单测与前端反回归守卫，并修复 `tests/test_local_isolation.py` 漏 patch `LOG_DIR` 的单测日志污染。
+
 ## [6.8.3] - 2026-12-31
 
 ### 协议兼容修复与网关加固
