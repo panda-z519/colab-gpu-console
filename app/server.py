@@ -55,7 +55,7 @@ import updater  # noqa: E402
 
 MAX_MACHINES = account_pool.MAX_MACHINES
 
-APP_VERSION = "6.9.1"
+APP_VERSION = "6.9.2"
 HOST = os.environ.get("COLAB_CONSOLE_HOST", "127.0.0.1")
 PORT = int(os.environ.get("COLAB_CONSOLE_PORT", "18888"))
 CONSOLE_AUTH_TOKEN = os.environ.get("COLAB_CONSOLE_AUTH_TOKEN", "").strip()
@@ -9489,7 +9489,7 @@ def read_cluster_slots(pid, cfg, runtime_meta, machine_items, public_health, kee
         if (first_m and isinstance(first_m.get("keepalive"), dict) and first_m["keepalive"].get("status") != "UNMANAGED")
         else keepalive_info
     )
-    acq_started = int((runtime_meta or {}).get("acquire_started_at") or (runtime_meta or {}).get("run_started_at") or 0)
+    acq_started = int((runtime_meta or {}).get("acquire_started_at") or (runtime_meta or {}).get("run_started_at") or 0) if pid else 0
     rm_online_since = int((runtime_meta or {}).get("online_since") or 0) if pid else 0
     ka_boot_at = int((first_ka or {}).get("vm_boot_at") or 0)
     ka_started_at = int((first_ka or {}).get("started_at") or 0)
@@ -9507,6 +9507,51 @@ def read_cluster_slots(pid, cfg, runtime_meta, machine_items, public_health, kee
         st = "acquiring"
     else:
         st = "stopped"
+    # 独立接管态优先按同账号+同非空会话+同开机轮次安全恢复 slot-*.status.json 的真实阶段耗时，绝不套用陈旧 daily-window.meta
+    hist_slot = {}
+    if first_m and not pid:
+        fm_sess = str(first_m.get("name") or "").strip()
+        fm_aid = account_pool.normalize_account_id(first_m.get("account_id"))
+        if fm_sess:
+            now_ep = int(time.time())
+            best_score = None
+            for cand_sid in range(1, MAX_MACHINES + 1):
+                st_path = PRIVATE_DIR / f"slot-{cand_sid}.status.json"
+                if not st_path.is_file():
+                    continue
+                try:
+                    cand = json.loads(st_path.read_text(encoding="utf-8"))
+                    if not isinstance(cand, dict):
+                        continue
+                    if str(cand.get("session") or "").strip() != fm_sess:
+                        continue
+                    cand_aid = account_pool.normalize_account_id(cand.get("account_id"))
+                    if cand_aid != fm_aid:
+                        continue
+                    ref_ts = clamp_int(cand.get("acquired_at"), 0, 2**31 - 1, 0) or clamp_int(cand.get("online_since"), 0, 2**31 - 1, 0)
+                    if ref_ts <= 0:
+                        continue
+                    if ka_boot_at > 0:
+                        diff = abs(ref_ts - ka_boot_at)
+                        if diff > 3600:
+                            continue
+                        score = (diff, -ref_ts)
+                    else:
+                        age = now_ep - ref_ts
+                        if age < 0 or age > 86400:
+                            continue
+                        score = (age, -ref_ts)
+                    if best_score is None or score < best_score:
+                        best_score = score
+                        hist_slot = cand
+                except Exception:
+                    continue
+    hist_acq_start = clamp_int(hist_slot.get("acquire_started_at"), 0, 2**31 - 1, 0) if hist_slot else 0
+    hist_acq_at = clamp_int(hist_slot.get("acquired_at"), 0, 2**31 - 1, 0) if hist_slot else 0
+    hist_dep_start = clamp_int(hist_slot.get("deploy_started_at"), 0, 2**31 - 1, hist_acq_at) if hist_slot else 0
+    hist_on_since = clamp_int(hist_slot.get("online_since"), 0, 2**31 - 1, 0) if hist_slot else 0
+    if hist_slot and hist_on_since > 0 and (hist_dep_start <= 0 or hist_on_since >= hist_dep_start):
+        slot_online_since = hist_on_since
     slot_one = {
         "slot_id": 1,
         "state": st,
@@ -9515,8 +9560,16 @@ def read_cluster_slots(pid, cfg, runtime_meta, machine_items, public_health, kee
         "endpoint": (first_m.get("endpoint") or "") if first_m else "",
         "gpu": (first_m.get("gpu_slug") or _infer_gpu_slug_from_item(first_m)) if first_m else ((cfg.get("gpuPool") or ["g4"])[0]),
         "gpu_short": (first_m.get("gpu_short") or "") if first_m else "",
-        "round": int((runtime_meta or {}).get("round") or 1),
-        "acquire_started_at": acq_started,
+        "round": clamp_int(hist_slot.get("round") if hist_slot else (runtime_meta or {}).get("round"), 1, 100000, 1),
+        "run_id": str(hist_slot.get("run_id") or ""),
+        "model_id": str(hist_slot.get("model_id") or ""),
+        "keepalive_only": bool(hist_slot.get("keepalive_only", False)) if hist_slot else False,
+        "acquire_started_at": hist_acq_start if hist_slot else acq_started,
+        "acquired_at": hist_acq_at if hist_slot else 0,
+        "deploy_started_at": hist_dep_start if hist_slot else 0,
+        "attempts_round": clamp_int(hist_slot.get("attempts_round"), 0, 1000000, 0) if hist_slot else 0,
+        "paused_seconds": clamp_int(hist_slot.get("paused_seconds"), 0, 86400 * 30, 0) if hist_slot else 0,
+        "deploy_retries": clamp_int(hist_slot.get("deploy_retries"), 0, 1000, 0) if hist_slot else 0,
         "online_since": slot_online_since,
         "vm_boot_at": ka_boot_at if first_m else 0,
         "deploy_substage": deploy_substage if st == "deploying" else "",
@@ -13704,8 +13757,37 @@ class ConsoleHandler(http.server.BaseHTTPRequestHandler):
         round_cu = None
         if range_key == "round":
             try:
-                rm = parse_meta()
-                ru = compute_round_usage(rm, get_colab_usage(force=False), running=bool(get_running_process()[0] or list_active_slot_workers()))
+                pid_val = get_running_process()[0]
+                active_workers = list_active_slot_workers()
+                usage = get_colab_usage(force=False)
+                if active_workers and not pid_val:
+                    # 独立槽位模式与 /api/status 口径对齐：按默认账号活跃槽位实际占用时长估算，绝不借用旧 daily-window.meta
+                    now_ep = int(time.time())
+                    indep_billable_sec = 0
+                    for sid in sorted(active_workers.keys()):
+                        st_path = PRIVATE_DIR / f"slot-{sid}.status.json"
+                        if not st_path.is_file():
+                            continue
+                        try:
+                            sdata = json.loads(st_path.read_text(encoding="utf-8"))
+                        except Exception:
+                            continue
+                        if not isinstance(sdata, dict):
+                            continue
+                        if str(sdata.get("state") or "") not in ("online", "deploying"):
+                            continue
+                        if account_pool.normalize_account_id(sdata.get("account_id")) != account_pool.DEFAULT_ACCOUNT_ID:
+                            continue
+                        sl_since = (
+                            clamp_int(sdata.get("acquired_at"), 0, 2**31 - 1, 0)
+                            or clamp_int(sdata.get("online_since"), 0, 2**31 - 1, 0)
+                        )
+                        if sl_since > 0:
+                            indep_billable_sec += max(0, now_ep - sl_since)
+                    ru = compute_round_usage({"used_seconds": indep_billable_sec} if indep_billable_sec > 0 else None, usage, running=True)
+                else:
+                    rm = read_runtime_meta(running=bool(pid_val))
+                    ru = compute_round_usage(rm, usage, running=bool(pid_val))
                 round_cu = _resolve_current_round_cu(ru)
             except Exception:
                 round_cu = None

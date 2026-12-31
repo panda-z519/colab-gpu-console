@@ -1,5 +1,21 @@
 # 更新日志（Changelog）
 
+## [6.9.2] - 2026-12-31
+
+### 问题修复与静态防回归守卫
+
+- **修复独立接管态「排队抢卡」耗时误显示数十小时的双向异常（`app/server.py`、`web/index.html`）**：
+  - 后端 `read_cluster_slots` 在无活跃 `daily-window` 调度进程（`pid == 0`）的独立接管态下，不再借用历史已收盘 `daily-window.meta` 中陈旧的 `ACQUIRE_STARTED_AT`；同时支持按同会话名 + 同开机轮次窗口（`±3600s`）安全恢复 `slot-1.status.json` 的真实排队抢卡、载入部署、模型 ID 与上线时间戳。
+  - 前端 `resolveSlotStageTimings` 修复 `duration_s === 0` 且无 `acquired_at` 时直接回退 `nowSec - acqStart` 持续递增的缺陷：仅当槽位处于真实抢卡态（`acquiring` / `paused` / `starting`）或部署态（`deploying`）时才按 `nowSec` 实时走表，彻底杜绝已在线机器出现数十小时假排队耗时。
+- **修复「本轮」AI 用量观测台 `round_cu` 静默失效缺陷（`app/server.py`）**：
+  - 修复 `_resolve_usage_round_context` 误调用不存在函数 `parse_meta()`（应为 `read_runtime_meta(running=running_flag)`）导致 `NameError` 被外层 `except` 静默吞掉、本轮算力消耗恒为 `None` 的问题。
+- **新增全仓 Python AST 未定义变量契约守卫（`tests/test_dev_contracts.py`）**：
+  - 静态扫描 `app/*.py` 与 `scripts/ninfer/*.py` 全量函数作用域中的未定义标识符引用，并附带反例自检与 `tests/test_timing_history.py` 前后端真执行回归用例，从源头拦截 `NameError` 带病上线。
+
+### 升级说明
+
+- **零依赖变更，支持一键在线热更新**：运行中实例可直接通过控制台「检查更新 → 一键在线热更新」无感升级至 `v6.9.2`（保留运行中 GPU 与独立保活）。
+
 ## [6.9.1] - 2026-12-31
 
 ### 问题修复与热更新加固

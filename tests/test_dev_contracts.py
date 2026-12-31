@@ -5,6 +5,7 @@
 """
 
 import ast
+import builtins
 import pathlib
 import re
 import sys
@@ -236,6 +237,235 @@ def find_broken_doc_links(doc_path, text=None):
     return broken
 
 
+_PYTHON_MODULE_MAGIC_NAMES = frozenset({
+    "__file__",
+    "__name__",
+    "__doc__",
+    "__package__",
+    "__spec__",
+    "__annotations__",
+    "__loader__",
+    "__cached__",
+    "__builtins__",
+    "__dict__",
+})
+
+
+def find_undefined_names_in_python(src, filename="<memory>"):
+    """静态扫描 Python 源码中函数/方法体内的未定义标识符引用，提前拦截 NameError。"""
+    tree = ast.parse(src, filename=filename)
+    mod_names = set(dir(builtins)) | set(_PYTHON_MODULE_MAGIC_NAMES)
+
+    def _collect_target_names(target, bucket):
+        for n in ast.walk(target):
+            if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store):
+                bucket.add(n.id)
+
+    def _collect_named_exprs(node, bucket):
+        if node is None:
+            return
+        for n in ast.walk(node):
+            if isinstance(n, ast.NamedExpr) and isinstance(n.target, ast.Name):
+                bucket.add(n.target.id)
+
+    def _collect_pattern_names(pattern, bucket):
+        for n in ast.walk(pattern):
+            if isinstance(n, (ast.MatchAs, ast.MatchStar)) and n.name:
+                bucket.add(n.name)
+            elif isinstance(n, ast.MatchMapping) and n.rest:
+                bucket.add(n.rest)
+
+    def _collect_block_defs(nodes, bucket):
+        for node in nodes:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                bucket.add(node.name)
+            elif isinstance(node, ast.Import):
+                for alias in node.names:
+                    bucket.add(alias.asname or alias.name.split(".")[0])
+            elif isinstance(node, ast.ImportFrom):
+                for alias in node.names:
+                    if alias.name != "*":
+                        bucket.add(alias.asname or alias.name)
+            elif isinstance(node, ast.Assign):
+                for t in node.targets:
+                    _collect_target_names(t, bucket)
+                _collect_named_exprs(node.value, bucket)
+            elif isinstance(node, ast.AnnAssign):
+                _collect_target_names(node.target, bucket)
+                _collect_named_exprs(node.value, bucket)
+            elif isinstance(node, ast.AugAssign):
+                _collect_target_names(node.target, bucket)
+                _collect_named_exprs(node.value, bucket)
+            elif isinstance(node, (ast.For, ast.AsyncFor)):
+                _collect_target_names(node.target, bucket)
+                _collect_named_exprs(node.iter, bucket)
+                _collect_block_defs(node.body, bucket)
+                _collect_block_defs(node.orelse, bucket)
+            elif isinstance(node, (ast.With, ast.AsyncWith)):
+                for item in node.items:
+                    _collect_named_exprs(item.context_expr, bucket)
+                    if item.optional_vars is not None:
+                        _collect_target_names(item.optional_vars, bucket)
+                _collect_block_defs(node.body, bucket)
+            elif isinstance(node, (ast.If, ast.While)):
+                _collect_named_exprs(node.test, bucket)
+                _collect_block_defs(node.body, bucket)
+                _collect_block_defs(node.orelse, bucket)
+            elif isinstance(node, ast.Try):
+                _collect_block_defs(node.body, bucket)
+                for h in node.handlers:
+                    if h.name:
+                        bucket.add(h.name)
+                    _collect_block_defs(h.body, bucket)
+                _collect_block_defs(node.orelse, bucket)
+                _collect_block_defs(node.finalbody, bucket)
+            elif isinstance(node, ast.Match):
+                _collect_named_exprs(node.subject, bucket)
+                for case in node.cases:
+                    _collect_pattern_names(case.pattern, bucket)
+                    _collect_named_exprs(case.guard, bucket)
+                    _collect_block_defs(case.body, bucket)
+            elif isinstance(node, ast.Global):
+                bucket.update(node.names)
+            elif isinstance(node, ast.Expr):
+                _collect_named_exprs(node.value, bucket)
+
+    _collect_block_defs(tree.body, mod_names)
+    offenders = []
+
+    def _collect_fn_locals(fn):
+        local_defs = {
+            a.arg for a in (fn.args.posonlyargs + fn.args.args + fn.args.kwonlyargs)
+        }
+        if fn.args.vararg:
+            local_defs.add(fn.args.vararg.arg)
+        if fn.args.kwarg:
+            local_defs.add(fn.args.kwarg.arg)
+
+        def _walk_locals(node):
+            for child in ast.iter_child_nodes(node):
+                if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                    local_defs.add(child.name)
+                    continue
+                if isinstance(child, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp, ast.Lambda)):
+                    # 海象运算符 := 在推导式中绑定到外层函数作用域
+                    for sub in ast.walk(child):
+                        if isinstance(sub, ast.NamedExpr) and isinstance(sub.target, ast.Name):
+                            local_defs.add(sub.target.id)
+                    continue
+                if isinstance(child, ast.Name) and isinstance(child.ctx, ast.Store):
+                    local_defs.add(child.id)
+                elif isinstance(child, (ast.MatchAs, ast.MatchStar)) and child.name:
+                    local_defs.add(child.name)
+                elif isinstance(child, ast.MatchMapping) and child.rest:
+                    local_defs.add(child.rest)
+                elif isinstance(child, ast.ExceptHandler) and child.name:
+                    local_defs.add(child.name)
+                elif isinstance(child, ast.Import):
+                    for alias in child.names:
+                        local_defs.add(alias.asname or alias.name.split(".")[0])
+                elif isinstance(child, ast.ImportFrom):
+                    for alias in child.names:
+                        if alias.name != "*":
+                            local_defs.add(alias.asname or alias.name)
+                _walk_locals(child)
+
+        for stmt in fn.body:
+            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                local_defs.add(stmt.name)
+            elif isinstance(stmt, ast.Import):
+                for alias in stmt.names:
+                    local_defs.add(alias.asname or alias.name.split(".")[0])
+            elif isinstance(stmt, ast.ImportFrom):
+                for alias in stmt.names:
+                    if alias.name != "*":
+                        local_defs.add(alias.asname or alias.name)
+            else:
+                _walk_locals(stmt)
+                if isinstance(stmt, ast.Name) and isinstance(stmt.ctx, ast.Store):
+                    local_defs.add(stmt.id)
+        return local_defs
+
+    def _visit_node(node, scope_avail, fn_name):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            for dec in node.decorator_list:
+                _visit_node(dec, scope_avail, fn_name)
+            for d in (node.args.defaults + [x for x in node.args.kw_defaults if x is not None]):
+                _visit_node(d, scope_avail, fn_name)
+            _check_fn(node, scope_avail)
+            return
+        if isinstance(node, ast.ClassDef):
+            _check_class(node, scope_avail)
+            return
+        if isinstance(node, ast.Lambda):
+            lam_args = {
+                a.arg for a in (node.args.posonlyargs + node.args.args + node.args.kwonlyargs)
+            }
+            if node.args.vararg:
+                lam_args.add(node.args.vararg.arg)
+            if node.args.kwarg:
+                lam_args.add(node.args.kwarg.arg)
+            for d in (node.args.defaults + [x for x in node.args.kw_defaults if x is not None]):
+                _visit_node(d, scope_avail, fn_name)
+            _visit_node(node.body, scope_avail | lam_args, fn_name)
+            return
+        if isinstance(node, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+            comp_scope = set(scope_avail)
+            for gen in node.generators:
+                _visit_node(gen.iter, comp_scope, fn_name)
+                _collect_target_names(gen.target, comp_scope)
+                for if_expr in gen.ifs:
+                    _visit_node(if_expr, comp_scope, fn_name)
+            if isinstance(node, ast.DictComp):
+                _visit_node(node.key, comp_scope, fn_name)
+                _visit_node(node.value, comp_scope, fn_name)
+            else:
+                _visit_node(node.elt, comp_scope, fn_name)
+            return
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
+            if node.id not in scope_avail:
+                offenders.append((node.lineno, fn_name, node.id))
+            return
+        for child in ast.iter_child_nodes(node):
+            _visit_node(child, scope_avail, fn_name)
+
+    def _check_fn(fn, outer_names):
+        avail = outer_names | _collect_fn_locals(fn)
+        for stmt in fn.body:
+            _visit_node(stmt, avail, fn.name)
+
+    def _check_class(cls, outer_names):
+        for dec in cls.decorator_list:
+            _visit_node(dec, outer_names, cls.name)
+        for base in cls.bases:
+            _visit_node(base, outer_names, cls.name)
+        for kw in cls.keywords:
+            _visit_node(kw.value, outer_names, cls.name)
+        cls_names = set()
+        _collect_block_defs(cls.body, cls_names)
+        for item in cls.body:
+            if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                # 类体装饰器（如 @prop.setter）可见类内属性，但方法体仍按外层作用域解析
+                for dec in item.decorator_list:
+                    _visit_node(dec, outer_names | cls_names, cls.name)
+                for d in (item.args.defaults + [x for x in item.args.kw_defaults if x is not None]):
+                    _visit_node(d, outer_names | cls_names, cls.name)
+                _check_fn(item, outer_names)
+            elif isinstance(item, ast.ClassDef):
+                _check_class(item, outer_names)
+
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            for dec in node.decorator_list:
+                _visit_node(dec, mod_names, node.name)
+            for d in (node.args.defaults + [x for x in node.args.kw_defaults if x is not None]):
+                _visit_node(d, mod_names, node.name)
+            _check_fn(node, mod_names)
+        elif isinstance(node, ast.ClassDef):
+            _check_class(node, mod_names)
+    return offenders
+
+
 class DevContractsGuardTest(unittest.TestCase):
     def test_zero_framework_and_stdlib_import_boundary(self):
         """契约 2.1：app/ 与 scripts/ninfer/ 仅允许标准库、仓内模块与批准列表内依赖。"""
@@ -391,6 +621,20 @@ class DevContractsGuardTest(unittest.TestCase):
                 "修复建议：发版或升版时必须同步修改 app/server.py、web/index.html 与 CHANGELOG.md，详见 docs/dev-contracts.md 第 9.2 节。"
             ),
         )
+        # 同步校验 web/index.html 三处版本号（App.version、顶栏胶囊、移动端入口），防止热更新后误报缓存旧版
+        html = (ROOT / "web" / "index.html").read_text(encoding="utf-8")
+        m_js_ver = re.search(r'\bversion:\s*"(\d+\.\d+\.\d+)"', html)
+        self.assertIsNotNone(m_js_ver, "未在 web/index.html 中找到 App.version 定义。")
+        self.assertEqual(
+            m_js_ver.group(1),
+            app_ver,
+            msg=(
+                f"版本号不一致：web/index.html App.version={m_js_ver.group(1)!r}，app/server.py APP_VERSION={app_ver!r}。\n"
+                "修复建议：同步修改 web/index.html 的 App.version，避免所有用户升级后触发缓存旧版告警。"
+            ),
+        )
+        self.assertIn(f'id="btnVersionUpdate" title="查看当前版本、检查更新或一键在线热更新">v{app_ver}</button>', html)
+        self.assertIn(f'id="iosMobVersionVal">v{app_ver} ›</span>', html)
 
     def test_no_secrets_or_personal_paths_in_production_files(self):
         """契约 7.2：生产代码、前端、脚本、容器配置与文档严禁硬编码个人绝对路径或真实密钥。"""
@@ -452,6 +696,24 @@ class DevContractsGuardTest(unittest.TestCase):
                 ),
             )
 
+    def test_no_undefined_names_in_python_sources(self):
+        """契约守卫：app/*.py 与 scripts/ninfer/*.py 全部函数与方法体不得存在未定义变量引用（杜绝运行时 NameError）。"""
+        offenders = []
+        for pattern in ("app/*.py", "scripts/ninfer/*.py"):
+            for path in sorted(ROOT.glob(pattern)):
+                rel = path.relative_to(ROOT).as_posix()
+                hits = find_undefined_names_in_python(path.read_text(encoding="utf-8"), filename=rel)
+                for lineno, fn_name, sym in hits:
+                    offenders.append(f"{rel}:{lineno} ({fn_name}) -> {sym}")
+        self.assertEqual(
+            offenders,
+            [],
+            msg=(
+                f"检测到未定义变量/函数引用（将触发运行时 NameError）：{offenders}。\n"
+                "修复建议：核对形参名或目标函数名并补齐对应单测。"
+            ),
+        )
+
 
 class ContractGuardSelfTest(unittest.TestCase):
     """反例自检：验证各项契约守卫在面对真实违规样本时确实能够报错拦截，杜绝空壳守卫。"""
@@ -494,6 +756,27 @@ class ContractGuardSelfTest(unittest.TestCase):
                 ),
             ),
             ["docs/no-such-file.md", "docs/dev-contracts.md#does-not-exist"],
+        )
+
+        # 6. 反例：未定义变量/函数（复现 v6.9.0 session_name 与 parse_meta 故障）必被拦截，合法属性 setter/闭包不误报
+        bad_py = (
+            "def parse_keepalive_info(active_sess):\n"
+            "    return sync_fn(session_name)\n"
+            "def _resolve_round():\n"
+            "    return parse_meta()\n"
+            "def sync_fn(x):\n"
+            "    return [i for i in range(3) if x]\n"
+            "class Demo:\n"
+            "    @property\n"
+            "    def val(self):\n"
+            "        return 1\n"
+            "    @val.setter\n"
+            "    def val(self, v):\n"
+            "        self._v = v\n"
+        )
+        self.assertEqual(
+            find_undefined_names_in_python(bad_py, "bad_sample.py"),
+            [(2, "parse_keepalive_info", "session_name"), (4, "_resolve_round", "parse_meta")],
         )
 
 

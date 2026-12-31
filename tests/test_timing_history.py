@@ -1,5 +1,6 @@
 """抢占阶段耗时与历史持久化模块（app/timing_history.py）离线隔离单元测试。"""
 
+import json
 import multiprocessing
 import os
 import pathlib
@@ -425,6 +426,182 @@ class TimingHistoryServerApiTest(unittest.TestCase):
         self.assertEqual(st["cache_source"], "drive_api")
         self.assertEqual(len(st["deploy"]["substages"]), 5)
 
+    def test_standalone_slot_ignores_stale_runtime_meta_and_restores_same_boot_slot_status(self):
+        srv = self.server_mod
+        now = int(time.time())
+        stale_acq_start = now - 48 * 3600
+        ka_boot = now - 6 * 3600
+        machine_items = [{
+            "name": "g4-ninfer",
+            "endpoint": "gpu-g4-test",
+            "gpu_slug": "g4",
+            "gpu_short": "G4 96G",
+            "orphaned": False,
+            "keepalive": {
+                "status": "ONLINE",
+                "process_running": True,
+                "vm_boot_at": ka_boot,
+                "started_at": now - 120,
+            },
+        }]
+        stale_meta = {
+            "acquire_started_at": stale_acq_start,
+            "run_started_at": stale_acq_start,
+            "round": 1,
+        }
+        cfg = {"gpuPool": ["g4"], "targetMachines": 1}
+
+        # 1) 无活跃 pid 且无匹配 slot-1.status.json：绝不借用 48 小时前已收盘的 daily-window.meta
+        with mock.patch.object(srv, "list_active_slot_workers", return_value={}):
+            cl = srv.read_cluster_slots(
+                pid=0,
+                cfg=cfg,
+                runtime_meta=stale_meta,
+                machine_items=machine_items,
+                public_health={"ok": True},
+                keepalive_info=machine_items[0]["keepalive"],
+                pos=6,
+            )
+        sl = cl["slots"][0]
+        self.assertTrue(sl["standalone"])
+        self.assertEqual(sl["acquire_started_at"], 0)
+        self.assertEqual(sl["stage_timings"]["acquire"]["duration_s"], 0)
+
+        # 2) 存在同会话且同开机轮次的 slot-1.status.json：精准还原真实抢卡与部署耗时
+        st1 = self.private_dir / "slot-1.status.json"
+        st1.write_text(json.dumps({
+            "run_id": "slot1-same-boot",
+            "slot_id": 1,
+            "state": "online",
+            "session": "g4-ninfer",
+            "model_id": "qwen4-35b-a3b-uncensored",
+            "round": 2,
+            "acquire_started_at": ka_boot - 516,
+            "acquired_at": ka_boot + 81,
+            "deploy_started_at": ka_boot + 81,
+            "online_since": ka_boot + 686,
+            "attempts_round": 7,
+            "paused_seconds": 0,
+            "deploy_retries": 0,
+        }), encoding="utf-8")
+        with mock.patch.object(srv, "list_active_slot_workers", return_value={}):
+            cl2 = srv.read_cluster_slots(
+                pid=0,
+                cfg=cfg,
+                runtime_meta=stale_meta,
+                machine_items=machine_items,
+                public_health={"ok": True},
+                keepalive_info=machine_items[0]["keepalive"],
+                pos=6,
+            )
+        sl2 = cl2["slots"][0]
+        self.assertEqual(sl2["model_id"], "qwen4-35b-a3b-uncensored")
+        self.assertEqual(sl2["stage_timings"]["acquire"]["duration_s"], 597)
+        self.assertEqual(sl2["stage_timings"]["acquire"]["attempts"], 7)
+        self.assertEqual(sl2["stage_timings"]["deploy"]["duration_s"], 605)
+
+        # 3) 若 slot-1.status.json 属于不同开机轮次（相隔超过 1 小时）：拒绝张冠李戴
+        st1.write_text(json.dumps({
+            "run_id": "slot1-old-boot",
+            "slot_id": 1,
+            "state": "online",
+            "session": "g4-ninfer",
+            "acquire_started_at": ka_boot - 20000,
+            "acquired_at": ka_boot - 19000,
+            "online_since": ka_boot - 18500,
+        }), encoding="utf-8")
+        with mock.patch.object(srv, "list_active_slot_workers", return_value={}):
+            cl3 = srv.read_cluster_slots(
+                pid=0,
+                cfg=cfg,
+                runtime_meta=stale_meta,
+                machine_items=machine_items,
+                public_health={"ok": True},
+                keepalive_info=machine_items[0]["keepalive"],
+                pos=6,
+            )
+        sl3 = cl3["slots"][0]
+        self.assertEqual(sl3["acquire_started_at"], 0)
+        self.assertEqual(sl3["stage_timings"]["acquire"]["duration_s"], 0)
+
+        # 4) 多账号隔离 + 非 1 号槽位恢复：slot-1 为其他账号同名会话时绝不串读，slot-2 为同账号时正确还原且透传 keepalive_only
+        st1.write_text(json.dumps({
+            "run_id": "slot1-other-acct",
+            "slot_id": 1,
+            "account_id": "acct2",
+            "state": "online",
+            "session": "g4-ninfer",
+            "acquire_started_at": ka_boot - 300,
+            "acquired_at": ka_boot + 10,
+            "online_since": ka_boot + 100,
+        }), encoding="utf-8")
+        st2 = self.private_dir / "slot-2.status.json"
+        st2.write_text(json.dumps({
+            "run_id": "slot2-same-acct",
+            "slot_id": 2,
+            "account_id": "default",
+            "state": "online",
+            "session": "g4-ninfer",
+            "keepalive_only": True,
+            "acquire_started_at": ka_boot - 120,
+            "acquired_at": ka_boot + 30,
+            "online_since": ka_boot + 40,
+            "attempts_round": 3,
+        }), encoding="utf-8")
+        with mock.patch.object(srv, "list_active_slot_workers", return_value={}):
+            cl4 = srv.read_cluster_slots(
+                pid=0,
+                cfg=cfg,
+                runtime_meta=stale_meta,
+                machine_items=machine_items,
+                public_health={"ok": True},
+                keepalive_info=machine_items[0]["keepalive"],
+                pos=6,
+            )
+        sl4 = cl4["slots"][0]
+        self.assertEqual(sl4["run_id"], "slot2-same-acct")
+        self.assertTrue(sl4["keepalive_only"])
+        self.assertEqual(sl4["stage_timings"]["acquire"]["duration_s"], 150)
+        self.assertEqual(sl4["stage_timings"]["deploy"]["state"], "skipped")
+
+    def test_resolve_usage_round_context_reads_runtime_meta_without_name_error(self):
+        srv = self.server_mod
+        handler = object.__new__(srv.ConsoleHandler)
+        # 1) 单机运行模式：读取 read_runtime_meta 并计算本轮 CU
+        with (
+            mock.patch.object(srv, "_collect_active_usage_run_ids", return_value=["slot1-live"]),
+            mock.patch.object(srv, "get_running_process", return_value=(12345, "daily-window.sh")),
+            mock.patch.object(srv, "list_active_slot_workers", return_value={}),
+            mock.patch.object(srv, "read_runtime_meta", return_value={"start_balance": 100.0, "used_seconds": 3600}) as mock_rm,
+            mock.patch.object(srv, "get_colab_usage", return_value={"known": True, "balance": 87.5}),
+            mock.patch.object(srv, "compute_round_usage", return_value={"available": True, "consumed_cu": 12.5}),
+        ):
+            rids, round_cu = handler._resolve_usage_round_context("round")
+        mock_rm.assert_called_once_with(running=True)
+        self.assertEqual(rids, ["slot1-live"])
+        self.assertAlmostEqual(round_cu, 12.5)
+
+        # 2) 独立多槽位模式（pid=0 且存在活跃 worker）：按默认账号活跃槽位时长估算，不读旧 daily-window.meta
+        now = int(time.time())
+        (self.private_dir / "slot-1.status.json").write_text(json.dumps({
+            "slot_id": 1,
+            "account_id": "default",
+            "state": "online",
+            "acquired_at": now - 1800,
+        }), encoding="utf-8")
+        with (
+            mock.patch.object(srv, "_collect_active_usage_run_ids", return_value=["slot1-indep"]),
+            mock.patch.object(srv, "get_running_process", return_value=(0, "")),
+            mock.patch.object(srv, "list_active_slot_workers", return_value={1: 23456}),
+            mock.patch.object(srv, "read_runtime_meta") as mock_rm_indep,
+            mock.patch.object(srv, "get_colab_usage", return_value={"known": True, "balance": 80.0, "rate": 10.0}),
+        ):
+            rids2, round_cu2 = handler._resolve_usage_round_context("round")
+        mock_rm_indep.assert_not_called()
+        self.assertEqual(rids2, ["slot1-indep"])
+        self.assertIsNotNone(round_cu2)
+        self.assertAlmostEqual(round_cu2, 5.0, delta=0.2)
+
     def test_p1_cross_round_log_isolation_and_housekeep_error_resilience(self):
         # 反例 1：槽位处于 acquiring（dep_start=0）或新一轮刚启动（日志仅含上一轮旧标记）时，绝不可串读上一轮已完成进度
         dlog = self.log_dir / "deploy-slot-1.log"
@@ -533,6 +710,13 @@ vm.runInNewContext({snippet!r}, sandbox);
 const legacy = sandbox.resolveSlotStageTimings({{ acquire_started_at: 1000, acquired_at: 1075, online_since: 1200 }}, {{ keepaliveOnly: false }}, 1500);
 // 2) 含暂停秒数有效抢卡时长
 const paused = sandbox.resolveSlotStageTimings({{ acquire_started_at: 1000, acquired_at: 1200, paused_seconds: 45 }}, {{ keepaliveOnly: false }}, 1250);
+// 2b) 反例复现：已在线但 acquired_at=0、duration_s=0 且误带 47 小时前 acquire_started_at 时，严禁用 nowSec 叠加
+const staleOnline = sandbox.resolveSlotStageTimings({{ state: "online", acquire_started_at: 1000, acquired_at: 0, online_since: 150000, stage_timings: {{ acquire: {{ state: "pending", started_at: 1000, ended_at: 0, duration_s: 0 }} }} }}, {{ keepaliveOnly: false }}, 172000);
+// 2c) 真实排队抢卡中仍须按 nowSec 实时走表
+const liveAcq = sandbox.resolveSlotStageTimings({{ state: "acquiring", acquire_started_at: 1000, acquired_at: 0 }}, {{ keepaliveOnly: false }}, 1125);
+// 2d) 兼容缺 state 老状态文件进行中态与独立纳管 deploy.ended_at 不误填
+const legacyInFlight = sandbox.resolveSlotStageTimings({{ acquire_started_at: 1000, acquired_at: 0, online_since: 0 }}, {{ keepaliveOnly: false }}, 1090);
+const kaOnlyOnline = sandbox.resolveSlotStageTimings({{ state: "online", online_since: 5000 }}, {{ keepaliveOnly: true }}, 5300);
 // 3) 签名指纹变化检测
 const sig1 = sandbox.buildStageTimingsSignature({{ stage_timings: {{ acquire: {{ state: "done", duration_s: 60, paused_seconds: 0 }}, deploy: {{ state: "running", duration_s: 20, retries: 0, substages: [{{ key: "model_fetch", state: "running", duration_s: 12, source: "hf" }}] }}, cache_source: "hf" }} }});
 const sig2 = sandbox.buildStageTimingsSignature({{ stage_timings: {{ acquire: {{ state: "done", duration_s: 60, paused_seconds: 0 }}, deploy: {{ state: "running", duration_s: 25, retries: 0, substages: [{{ key: "model_fetch", state: "done", duration_s: 17, source: "drive_api" }}] }}, cache_source: "drive_api" }} }});
@@ -543,6 +727,11 @@ console.log(JSON.stringify({{
   legacyAcq: legacy.acquire.duration_s,
   legacyDep: legacy.deploy.duration_s,
   pausedEff: paused.acquire.effective_duration_s,
+  staleOnlineAcq: staleOnline.acquire.duration_s,
+  liveAcqDur: liveAcq.acquire.duration_s,
+  legacyInFlightAcq: legacyInFlight.acquire.duration_s,
+  kaOnlyDepEnd: kaOnlyOnline.deploy.ended_at,
+  kaOnlyDepDur: kaOnlyOnline.deploy.duration_s,
   sigChanged: sig1 !== sig2,
   ganttEscaped: !gantt.includes("<img") && gantt.includes("&lt;img"),
   shortFmt: sandbox.formatStageShort(125),
@@ -554,6 +743,11 @@ console.log(JSON.stringify({{
         self.assertEqual(res["legacyAcq"], 75)
         self.assertEqual(res["legacyDep"], 125)
         self.assertEqual(res["pausedEff"], 155)
+        self.assertEqual(res["staleOnlineAcq"], 0)
+        self.assertEqual(res["liveAcqDur"], 125)
+        self.assertEqual(res["legacyInFlightAcq"], 90)
+        self.assertEqual(res["kaOnlyDepEnd"], 0)
+        self.assertEqual(res["kaOnlyDepDur"], 0)
         self.assertTrue(res["sigChanged"])
         self.assertTrue(res["ganttEscaped"])
         self.assertEqual(res["shortFmt"], "2m05s")

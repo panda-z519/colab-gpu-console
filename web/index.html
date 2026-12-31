@@ -11213,7 +11213,7 @@ main.container {
         <div>
           <div class="brand-title">
             Colab 算力驾驶舱
-            <button type="button" class="pill accent version-pill-btn" id="btnVersionUpdate" title="查看当前版本、检查更新或一键在线热更新">v6.9.1</button>
+            <button type="button" class="pill accent version-pill-btn" id="btnVersionUpdate" title="查看当前版本、检查更新或一键在线热更新">v6.9.2</button>
             <span class="pill warn dev-test-pill" id="devTestModeBadge" title="本地隔离测试环境：独立端口与数据目录，已硬禁在线热更新与发版"><span class="pill-dot"></span>本地测试版 · 禁发版</span>
           </div>
           <div class="brand-sub">双保险真保活 · 多机并行负载均衡 · 定时启停与归零重抢</div>
@@ -11583,7 +11583,7 @@ main.container {
                 <span class="ios-mob-row-title">版本检查与在线热更新</span>
                 <span class="ios-mob-row-sub">自动备份 · 热重启不释放运行中 GPU</span>
               </div>
-              <span class="ios-mob-row-trail mono" id="iosMobVersionVal">v6.9.1 ›</span>
+              <span class="ios-mob-row-trail mono" id="iosMobVersionVal">v6.9.2 ›</span>
             </button>
             <button type="button" class="ios-mob-row" id="btnIosPrefGithubStar">
               <div class="ios-mob-row-body">
@@ -13700,7 +13700,7 @@ const App = {
   external: null,
   runtimeMeta: null,
   activePlan: null,
-  version: "6.9.1",
+  version: "6.9.2",
   htmlVersion: "",
   staleHtmlWarned: false,
   updateReloadPending: false,
@@ -18513,16 +18513,30 @@ function formatStageShort(sec) {
 
 function resolveSlotStageTimings(ls, m, nowSec) {
   const raw = (ls && typeof ls.stage_timings === "object" && ls.stage_timings) ? ls.stage_timings : {};
+  const stName = String(ls?.state || "").toLowerCase();
   const acqStart = Number(raw.acquire?.started_at || ls?.acquire_started_at || 0);
   const acqEnd = Number(raw.acquire?.ended_at || ls?.acquired_at || 0);
   const pausedS = Math.max(0, Number(raw.acquire?.paused_seconds ?? ls?.paused_seconds ?? 0));
-  const acqRawDur = Number(raw.acquire?.duration_s || (acqStart > 0 ? Math.max(0, (acqEnd >= acqStart ? acqEnd : nowSec) - acqStart) : 0));
-  const acqEffDur = Math.max(0, Number(raw.acquire?.effective_duration_s ?? (acqRawDur - pausedS)));
-
   const depStart = Number(raw.deploy?.started_at || ls?.deploy_started_at || acqEnd || 0);
   const onStart = Number(raw.online?.started_at || ls?.online_since || 0);
-  const depDur = Number(raw.deploy?.duration_s || (m?.keepaliveOnly ? 0 : (depStart > 0 ? Math.max(0, (onStart >= depStart ? onStart : nowSec) - depStart) : 0)));
-  const onDur = Number(raw.online?.duration_s || (onStart > 0 ? Math.max(0, nowSec - onStart) : 0));
+  const isAcqActive = (stName === "acquiring" || stName === "paused" || stName === "starting")
+    || (!stName && onStart <= 0 && acqEnd <= 0 && acqStart > 0);
+  const isDepActive = (stName === "deploying")
+    || (!stName && onStart <= 0 && depStart > 0);
+  const isOnActive = (!stName || stName === "online");
+  const acqFallbackDur = (acqStart > 0 && acqEnd >= acqStart)
+    ? Math.max(0, acqEnd - acqStart)
+    : ((isAcqActive && acqStart > 0) ? Math.max(0, nowSec - acqStart) : 0);
+  const acqRawDur = Number(raw.acquire?.duration_s || acqFallbackDur);
+  const acqEffDur = Math.max(0, Number(raw.acquire?.effective_duration_s ?? (acqRawDur - pausedS)));
+
+  const depFallbackDur = m?.keepaliveOnly
+    ? 0
+    : ((depStart > 0 && onStart >= depStart)
+      ? Math.max(0, onStart - depStart)
+      : ((isDepActive && depStart > 0) ? Math.max(0, nowSec - depStart) : 0));
+  const depDur = m?.keepaliveOnly ? 0 : Number(raw.deploy?.duration_s || depFallbackDur);
+  const onDur = Number(raw.online?.duration_s || ((isOnActive && onStart > 0) ? Math.max(0, nowSec - onStart) : 0));
   const substages = Array.isArray(raw.deploy?.substages) ? raw.deploy.substages : [];
   const cacheSource = String(raw.cache_source || raw.deploy?.cache_source || "none");
   return {
@@ -18536,7 +18550,7 @@ function resolveSlotStageTimings(ls, m, nowSec) {
     },
     deploy: {
       started_at: depStart,
-      ended_at: Number(raw.deploy?.ended_at || (onStart >= depStart ? onStart : 0)),
+      ended_at: Number(raw.deploy?.ended_at || ((!m?.keepaliveOnly && depStart > 0 && onStart >= depStart) ? onStart : 0)),
       duration_s: depDur,
       retries: Number(raw.deploy?.retries ?? ls?.deploy_retries ?? 0),
       cache_source: cacheSource,
