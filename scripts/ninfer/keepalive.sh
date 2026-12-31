@@ -138,7 +138,7 @@ run_kernel_heartbeat() {
   local hard_to="${KEEPALIVE_EXEC_HARD_TIMEOUT:-50}"
   [[ "$hard_to" =~ ^[1-9][0-9]*$ ]] || hard_to=50
   local py_code
-  py_code="import os, subprocess, sys, time, urllib.error, urllib.request
+  py_code="import base64, json, os, subprocess, sys, time, urllib.error, urllib.request
 t0 = time.monotonic()
 hcode = '0'
 try:
@@ -148,6 +148,40 @@ except urllib.error.HTTPError as e:
     hcode = str(e.code)
 except Exception:
     hcode = '0'
+usage_part = ''
+try:
+    with urllib.request.urlopen('http://127.0.0.1:18080/_compat/usage-stats', timeout=2) as ur:
+        if getattr(ur, 'status', 200) == 200:
+            raw_u = ur.read(16384)
+            ud = json.loads(raw_u.decode('utf-8'))
+            if isinstance(ud, dict) and (int(ud.get('requests') or 0) > 0 or str(ud.get('boot_id') or '').strip()):
+                slim = {
+                    'boot_id': str(ud.get('boot_id') or ''),
+                    'requests': int(ud.get('requests') or 0),
+                    'errors': int(ud.get('errors') or 0),
+                    'input_tokens': int(ud.get('input_tokens') or 0),
+                    'cache_read_tokens': int(ud.get('cache_read_tokens') or 0),
+                    'cache_creation_tokens': int(ud.get('cache_creation_tokens') or 0),
+                    'output_tokens': int(ud.get('output_tokens') or 0),
+                    'reasoning_tokens': int(ud.get('reasoning_tokens') or 0),
+                    'cache_hit_requests': int(ud.get('cache_hit_requests') or 0),
+                    'fallback_retries': int(ud.get('fallback_retries') or 0),
+                }
+                bm = ud.get('by_model')
+                if isinstance(bm, dict) and bm:
+                    top_bm = sorted(
+                        bm.items(),
+                        key=lambda kv: int((kv[1] or {}).get('requests', 0)) if isinstance(kv[1], dict) else 0,
+                        reverse=True,
+                    )[:8]
+                    slim['by_model'] = {str(k): v for k, v in top_bm if isinstance(v, dict)}
+                tok = base64.urlsafe_b64encode(
+                    json.dumps(slim, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
+                ).decode('ascii')
+                if tok:
+                    usage_part = f' usage_b64={tok}'
+except Exception:
+    usage_part = ''
 free_mb = -1
 free_tag = '-'
 try:
@@ -191,7 +225,7 @@ if ${do_torch}:
         except Exception:
             torch_tag = 'none'
 up_part = f' uptime={uptime_sec}' if uptime_sec >= 0 else ''
-print(f'HB_OK kernel=OK torch={torch_tag} free={free_tag} health={hcode}{up_part} rtt={int((time.monotonic()-t0)*1000)}ms', flush=True)
+print(f'HB_OK kernel=OK torch={torch_tag} free={free_tag} health={hcode}{up_part} rtt={int((time.monotonic()-t0)*1000)}ms{usage_part}', flush=True)
 "
   # google-colab-cli 0.8.1 exec 无 -c 选项，内联代码须通过 stdin 管道传入；外层加进程组硬超时防止 websocket 挂死
   printf '%s\n' "$py_code" | run_with_hard_timeout "$hard_to" colab exec -s "$SESSION" --timeout 35 2>>"$LOG"
@@ -203,7 +237,7 @@ run_ssh_heartbeat_fallback() {
   local b64_code
   b64_code="$(python3 -c '
 import base64
-src = """import os, subprocess, time, urllib.error, urllib.request
+src = """import base64, json, os, subprocess, time, urllib.error, urllib.request
 t0 = time.monotonic()
 h = "0"
 try:
@@ -213,6 +247,40 @@ except urllib.error.HTTPError as e:
     h = str(e.code)
 except Exception:
     h = "0"
+usage_part = ""
+try:
+    with urllib.request.urlopen("http://127.0.0.1:18080/_compat/usage-stats", timeout=2) as ur:
+        if getattr(ur, "status", 200) == 200:
+            raw_u = ur.read(16384)
+            ud = json.loads(raw_u.decode("utf-8"))
+            if isinstance(ud, dict) and (int(ud.get("requests") or 0) > 0 or str(ud.get("boot_id") or "").strip()):
+                slim = {
+                    "boot_id": str(ud.get("boot_id") or ""),
+                    "requests": int(ud.get("requests") or 0),
+                    "errors": int(ud.get("errors") or 0),
+                    "input_tokens": int(ud.get("input_tokens") or 0),
+                    "cache_read_tokens": int(ud.get("cache_read_tokens") or 0),
+                    "cache_creation_tokens": int(ud.get("cache_creation_tokens") or 0),
+                    "output_tokens": int(ud.get("output_tokens") or 0),
+                    "reasoning_tokens": int(ud.get("reasoning_tokens") or 0),
+                    "cache_hit_requests": int(ud.get("cache_hit_requests") or 0),
+                    "fallback_retries": int(ud.get("fallback_retries") or 0),
+                }
+                bm = ud.get("by_model")
+                if isinstance(bm, dict) and bm:
+                    top_bm = sorted(
+                        bm.items(),
+                        key=lambda kv: int((kv[1] or {}).get("requests", 0)) if isinstance(kv[1], dict) else 0,
+                        reverse=True,
+                    )[:8]
+                    slim["by_model"] = {str(k): v for k, v in top_bm if isinstance(v, dict)}
+                tok = base64.urlsafe_b64encode(
+                    json.dumps(slim, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+                ).decode("ascii")
+                if tok:
+                    usage_part = f" usage_b64={tok}"
+except Exception:
+    usage_part = ""
 ft = "-"
 try:
     o = subprocess.check_output(
@@ -233,7 +301,7 @@ except Exception:
     except Exception:
         up = -1
 upp = f" uptime={up}" if up >= 0 else ""
-print(f"HB_SSH free={ft} health={h}{upp} rtt={int((time.monotonic()-t0)*1000)}ms", flush=True)
+print(f"HB_SSH free={ft} health={h}{upp} rtt={int((time.monotonic()-t0)*1000)}ms{usage_part}", flush=True)
 """
 print(base64.b64encode(src.encode("utf-8")).decode("ascii"))
 ')"

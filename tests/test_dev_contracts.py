@@ -33,6 +33,7 @@ STRICT_STDLIB_ONLY_FILES = (
     "app/github_star.py",
     "app/model_catalog.py",
     "app/timing_history.py",
+    "app/token_usage.py",
     "app/updater.py",
 )
 
@@ -42,6 +43,7 @@ PRIVATE_DIR_AWARE_FILES = (
     "app/account_pool.py",
     "app/github_star.py",
     "app/timing_history.py",
+    "app/token_usage.py",
     "scripts/dev-local.sh",
     "scripts/ninfer/daily-window.sh",
     "scripts/ninfer/deploy-unified.sh",

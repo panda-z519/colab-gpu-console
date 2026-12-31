@@ -1,0 +1,1115 @@
+"""Token 用量与前缀缓存命中全链路离线隔离单测（覆盖 S1–S13 真实接缝）。
+
+严格隔离：全部使用 TemporaryDirectory + listen(0) 随机端口，绝不触碰真实 private/ 或外网。
+"""
+
+import base64
+import http.client
+import http.server
+import json
+import os
+import pathlib
+import socket
+import socketserver
+import stat
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from unittest import mock
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+APP_DIR = ROOT / "app"
+NINFER_DIR = ROOT / "scripts" / "ninfer"
+for _p in (str(APP_DIR), str(NINFER_DIR)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
+import compat_proxy  # noqa: E402
+import gateway  # noqa: E402
+import server  # noqa: E402
+import timing_history  # noqa: E402
+import token_usage  # noqa: E402
+
+
+class _ThreadedHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+
+def _pick_free_port():
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def _start_mock_upstream(handler_cls):
+    srv = _ThreadedHTTPServer(("127.0.0.1", 0), handler_cls)
+    port = srv.server_address[1]
+    t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+    t.start()
+    return srv, port
+
+
+def _stop_http_server(srv):
+    try:
+        srv.shutdown()
+    except Exception:
+        pass
+    try:
+        srv.server_close()
+    except Exception:
+        pass
+
+
+class TokenUsageEndToEndTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.private_dir = pathlib.Path(self.tmp.name)
+        self.db_path = self.private_dir / "acquire-history.db"
+        self._servers = []
+        self._gateways = []
+
+    def tearDown(self):
+        for gw in self._gateways:
+            try:
+                gw.stop()
+            except Exception:
+                pass
+        for srv in self._servers:
+            _stop_http_server(srv)
+        self.tmp.cleanup()
+
+    def _start_gateway(self, routes_fn, options=None):
+        events = []
+
+        def _rec(ev):
+            token_usage.record_usage_event(ev, db_path=self.db_path)
+            events.append(dict(ev))
+
+        port = _pick_free_port()
+        gw = gateway.UnifiedModelGateway(
+            routes_fn,
+            bind_host="127.0.0.1",
+            port=port,
+            api_token="test-gw-token",
+            usage_recorder=_rec,
+            usage_options_provider=(lambda: dict(options or {"inject_stream_usage": True, "strip_injected_usage": True})),
+        )
+        ok, err = gw.start()
+        self.assertTrue(ok, msg=f"网关启动失败: {err}")
+        self._gateways.append(gw)
+        return gw, port, events
+
+    def test_s1_anthropic_streaming_normalization_and_zero_prompt_leak(self):
+        """S1 + S12: Anthropic /v1/messages 流式三段输入求和，且库文件 0600 绝不落盘原文与密钥。"""
+        secret_prompt = "SUPER_SECRET_PROMPT_DO_NOT_STORE_987654"
+        secret_answer = "SUPER_SECRET_ANSWER_DO_NOT_STORE_123456"
+
+        class _Upstream(http.server.BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                return
+
+            def do_POST(self):
+                cl = int(self.headers.get("Content-Length") or 0)
+                _ = self.rfile.read(cl)
+                chunks = [
+                    'event: message_start\ndata: {"type":"message_start","message":{"id":"msg_1","usage":{"input_tokens":100,"cache_read_input_tokens":750,"cache_creation_input_tokens":150}}}\n\n',
+                    f'event: content_block_delta\ndata: {{"type":"content_block_delta","delta":{{"type":"text_delta","text":"{secret_answer}"}}}}\n\n',
+                    'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":64}}\n\n',
+                    'event: message_stop\ndata: {"type":"message_stop"}\n\n',
+                ]
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                for c in chunks:
+                    self.wfile.write(c.encode("utf-8"))
+                    self.wfile.flush()
+                    time.sleep(0.01)
+
+        up_srv, up_port = _start_mock_upstream(_Upstream)
+        self._servers.append(up_srv)
+        routes = [{
+            "slot_id": 1,
+            "session": "g4-s1",
+            "run_id": "run-s1",
+            "account_id": "default",
+            "model_id": "qwen35-35b",
+            "engine": "ninfer",
+            "host": "127.0.0.1",
+            "port": up_port,
+            "state": "online",
+        }]
+        _, gw_port, events = self._start_gateway(lambda: routes)
+
+        conn = http.client.HTTPConnection("127.0.0.1", gw_port, timeout=10)
+        body = json.dumps({
+            "model": "qwen35-35b",
+            "stream": True,
+            "messages": [{"role": "user", "content": secret_prompt}],
+        }).encode("utf-8")
+        conn.request(
+            "POST",
+            "/v1/messages",
+            body=body,
+            headers={"Authorization": "Bearer test-gw-token", "Content-Type": "application/json"},
+        )
+        resp = conn.getresponse()
+        raw = resp.read().decode("utf-8")
+        conn.close()
+        for _ in range(40):
+            if len(events) >= 1:
+                break
+            time.sleep(0.02)
+
+        self.assertEqual(resp.status, 200)
+        self.assertIn(secret_answer, raw)
+        self.assertEqual(len(events), 1)
+        ev = events[0]
+        self.assertEqual(ev["protocol"], "messages")
+        self.assertEqual(ev["input_tokens"], 1000)  # 100 + 750 + 150
+        self.assertEqual(ev["cache_read_tokens"], 750)
+        self.assertEqual(ev["cache_creation_tokens"], 150)
+        self.assertEqual(ev["output_tokens"], 64)
+        self.assertGreater(ev["ttft_ms"], 0)
+
+        summary = token_usage.query_usage_summary(
+            range_key="round",
+            active_run_ids=["run-s1"],
+            round_cu=2.0,
+            db_path=self.db_path,
+        )
+        self.assertAlmostEqual(summary["totals"]["cache_hit_rate"], 75.0, places=1)
+        self.assertEqual(summary["totals"]["total_tokens"], 1064)
+        self.assertAlmostEqual(summary["totals"]["tokens_per_cu"], 532.0, places=1)
+
+        # S12: 权限 0600 且绝不含提示词、回答或令牌
+        mode = stat.S_IMODE(os.stat(self.db_path).st_mode)
+        self.assertEqual(mode, 0o600)
+        db_bytes = self.db_path.read_bytes()
+        self.assertNotIn(secret_prompt.encode("utf-8"), db_bytes)
+        self.assertNotIn(secret_answer.encode("utf-8"), db_bytes)
+        self.assertNotIn(b"test-gw-token", db_bytes)
+
+    def test_s2_openai_stream_transparent_inject_and_strip_tail(self):
+        """S2: OpenAI 流式未传 include_usage 时代理透明注入并在提取后剥离空 choices usage 尾块。"""
+        seen_upstream_bodies = []
+
+        class _Upstream(http.server.BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                return
+
+            def do_POST(self):
+                cl = int(self.headers.get("Content-Length") or 0)
+                req_obj = json.loads(self.rfile.read(cl).decode("utf-8"))
+                seen_upstream_bodies.append(req_obj)
+                chunks = [
+                    'data: {"id":"chatcmpl-1","choices":[{"index":0,"delta":{"content":"你好"}}]}\n\n',
+                    'data: {"id":"chatcmpl-1","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\n\n',
+                ]
+                if (req_obj.get("stream_options") or {}).get("include_usage"):
+                    chunks.append(
+                        'data: {"id":"chatcmpl-1","choices":[],"usage":{"prompt_tokens":400,"completion_tokens":50,"prompt_tokens_details":{"cached_tokens":300}}}\n\n'
+                    )
+                chunks.append("data: [DONE]\n\n")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                for c in chunks:
+                    self.wfile.write(c.encode("utf-8"))
+                    self.wfile.flush()
+
+        up_srv, up_port = _start_mock_upstream(_Upstream)
+        self._servers.append(up_srv)
+        routes = [{
+            "slot_id": 1, "session": "g4-s2", "run_id": "run-s2", "model_id": "glm47",
+            "engine": "ninfer", "host": "127.0.0.1", "port": up_port, "state": "online",
+        }]
+        _, gw_port, events = self._start_gateway(
+            lambda: routes,
+            options={"inject_stream_usage": True, "strip_injected_usage": True},
+        )
+
+        # 1) 客户端未传 stream_options -> 透明注入并剥离空 choices usage 尾块
+        conn = http.client.HTTPConnection("127.0.0.1", gw_port, timeout=10)
+        conn.request(
+            "POST",
+            "/v1/chat/completions",
+            body=json.dumps({"model": "glm47", "stream": True, "messages": [{"role": "user", "content": "hi"}]}).encode("utf-8"),
+            headers={"Authorization": "Bearer test-gw-token", "Content-Type": "application/json"},
+        )
+        resp = conn.getresponse()
+        client_sse = resp.read().decode("utf-8")
+        conn.close()
+        for _ in range(40):
+            if len(events) >= 1:
+                break
+            time.sleep(0.02)
+
+        self.assertEqual(resp.status, 200)
+        self.assertTrue(seen_upstream_bodies[0]["stream_options"]["include_usage"])
+        self.assertNotIn('"usage"', client_sse)
+        self.assertIn("data: [DONE]", client_sse)
+        self.assertEqual(events[0]["input_tokens"], 400)
+        self.assertEqual(events[0]["cache_read_tokens"], 300)
+        self.assertEqual(events[0]["output_tokens"], 50)
+        self.assertIn("injected_usage", events[0]["flags"])
+
+        # 2) 客户端主动传 include_usage=True -> 不剥离，客户端完整收到 usage 块
+        conn2 = http.client.HTTPConnection("127.0.0.1", gw_port, timeout=10)
+        conn2.request(
+            "POST",
+            "/v1/chat/completions",
+            body=json.dumps({
+                "model": "glm47",
+                "stream": True,
+                "stream_options": {"include_usage": True},
+                "messages": [{"role": "user", "content": "hi again"}],
+            }).encode("utf-8"),
+            headers={"Authorization": "Bearer test-gw-token", "Content-Type": "application/json"},
+        )
+        resp2 = conn2.getresponse()
+        client_sse2 = resp2.read().decode("utf-8")
+        conn2.close()
+        for _ in range(40):
+            if len(events) >= 2:
+                break
+            time.sleep(0.02)
+        self.assertIn('"usage"', client_sse2)
+        self.assertNotIn("injected_usage", events[1]["flags"])
+
+    def test_s3_responses_and_llama_timings_and_s6_cu_zero_guard(self):
+        """S3 + S6: OpenAI Responses 流式与 llama.cpp timings 归一解析，以及 CU=0 零除保护。"""
+        resp_obj = {
+            "type": "response.completed",
+            "response": {
+                "usage": {
+                    "input_tokens": 520,
+                    "output_tokens": 90,
+                    "input_tokens_details": {"cached_tokens": 390},
+                    "output_tokens_details": {"reasoning_tokens": 24},
+                }
+            },
+        }
+        parsed_r = token_usage.extract_usage_from_payload(resp_obj, protocol="responses")
+        self.assertEqual(parsed_r["input_tokens"], 520)
+        self.assertEqual(parsed_r["cache_read_tokens"], 390)
+        self.assertEqual(parsed_r["output_tokens"], 90)
+        self.assertEqual(parsed_r["reasoning_tokens"], 24)
+
+        llama_obj = {
+            "choices": [{"message": {"content": "ok"}}],
+            "timings": {"cache_n": 240, "prompt_n": 60, "predicted_n": 42, "predicted_per_second": 57.5},
+        }
+        parsed_l = token_usage.extract_usage_from_payload(llama_obj, protocol="chat")
+        self.assertEqual(parsed_l["input_tokens"], 300)
+        self.assertEqual(parsed_l["cache_read_tokens"], 240)
+        self.assertEqual(parsed_l["output_tokens"], 42)
+        self.assertAlmostEqual(parsed_l["decode_tps"], 57.5, places=1)
+
+        token_usage.record_usage_event(
+            {"run_id": "run-s6", "slot_id": 1, "model_id": "m", "protocol": "chat", "input_tokens": 300, "cache_read_tokens": 240, "output_tokens": 42},
+            db_path=self.db_path,
+        )
+        for bad_cu in (None, 0, 0.0, -3.5):
+            s = token_usage.query_usage_summary(range_key="round", active_run_ids=["run-s6"], round_cu=bad_cu, db_path=self.db_path)
+            self.assertIsNone(s["totals"]["tokens_per_cu"])
+            self.assertIsNone(s["totals"]["cu_per_million_tokens"])
+
+    def test_s4_session_affinity_hit_and_miss_and_s9_oversized_line_safety(self):
+        """S4 + S9: 会话亲和命中与原槽下线被迫换槽标记，以及 >1 MiB 超长 SSE 行安全跳过不 OOM。"""
+        class _Upstream(http.server.BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                return
+
+            def do_POST(self):
+                cl = int(self.headers.get("Content-Length") or 0)
+                _ = self.rfile.read(cl)
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                # 发送一条 > 1 MiB 的超长畸形 SSE 行，验证嗅探器安全跳过且转发不中断
+                huge_line = b"data: " + (b"x" * (1100 * 1024)) + b"\n\n"
+                self.wfile.write(huge_line)
+                self.wfile.write(
+                    b'data: {"choices":[{"delta":{"content":"ok"}}]}\n\n'
+                    b'data: {"choices":[],"usage":{"prompt_tokens":200,"completion_tokens":20,"prompt_tokens_details":{"cached_tokens":100}}}\n\n'
+                    b"data: [DONE]\n\n"
+                )
+                self.wfile.flush()
+
+        up1, p1 = _start_mock_upstream(_Upstream)
+        up2, p2 = _start_mock_upstream(_Upstream)
+        self._servers.extend([up1, up2])
+        active_routes = [
+            {"slot_id": 1, "session": "s1", "run_id": "r4", "model_id": "qwen", "engine": "ninfer", "host": "127.0.0.1", "port": p1, "state": "online"},
+            {"slot_id": 2, "session": "s2", "run_id": "r4", "model_id": "qwen", "engine": "ninfer", "host": "127.0.0.1", "port": p2, "state": "online"},
+        ]
+        _, gw_port, events = self._start_gateway(lambda: list(active_routes))
+
+        def _call():
+            c = http.client.HTTPConnection("127.0.0.1", gw_port, timeout=15)
+            c.request(
+                "POST",
+                "/v1/chat/completions",
+                body=json.dumps({"model": "qwen", "stream": True, "messages": [{"role": "user", "content": "hi"}]}).encode("utf-8"),
+                headers={
+                    "Authorization": "Bearer test-gw-token",
+                    "Content-Type": "application/json",
+                    "X-Session-Id": "sess-alpha-01",
+                },
+            )
+            r = c.getresponse()
+            raw = r.read()
+            c.close()
+            self.assertEqual(r.status, 200)
+            self.assertGreater(len(raw), 1024 * 1024)
+
+        _call()  # 首次建立绑定 -> affinity_state == "none"
+        for _ in range(40):
+            if len(events) >= 1:
+                break
+            time.sleep(0.02)
+        _call()  # 二次命中同槽 -> affinity_state == "hit"
+        for _ in range(40):
+            if len(events) >= 2:
+                break
+            time.sleep(0.02)
+        first_slot = events[0]["slot_id"]
+        self.assertEqual(events[1]["slot_id"], first_slot)
+        self.assertEqual(events[1]["affinity_state"], "hit")
+
+        # 下线首槽，强制漂移至另一槽位 -> affinity_state == "miss"
+        active_routes[:] = [r for r in active_routes if r["slot_id"] != first_slot]
+        _call()
+        for _ in range(40):
+            if len(events) >= 3:
+                break
+            time.sleep(0.02)
+        self.assertNotEqual(events[2]["slot_id"], first_slot)
+        self.assertEqual(events[2]["affinity_state"], "miss")
+        self.assertIn("affinity_miss", events[2]["flags"])
+        self.assertEqual(events[2]["input_tokens"], 200)
+
+    def test_s5_and_s11_gateway_compat_proxy_dedup_fallback_and_remote_delta_sync(self):
+        """S5 + S11: 本地网关经 compat_proxy 绝不双算并剥离去重头；VPS 直连远端通过心跳增量同步且 boot_id 变更防回退。"""
+        seen_engine_headers = []
+        attempt_counter = {"n": 0}
+
+        class _Engine(http.server.BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                return
+
+            def do_POST(self):
+                seen_engine_headers.append({k.lower(): v for k, v in self.headers.items()})
+                cl = int(self.headers.get("Content-Length") or 0)
+                _ = self.rfile.read(cl)
+                attempt_counter["n"] += 1
+                # 第 1 次模拟上下文超限触发 compat_proxy 降载重试
+                if attempt_counter["n"] == 1:
+                    err = json.dumps({"error": {"message": "prepared prompt exceeds engine max_context 32768"}}).encode("utf-8")
+                    self.send_response(400)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(err)))
+                    self.end_headers()
+                    self.wfile.write(err)
+                    return
+                ok = json.dumps({
+                    "id": "msg_ok",
+                    "type": "message",
+                    "usage": {"input_tokens": 200, "cache_read_input_tokens": 600, "cache_creation_input_tokens": 0, "output_tokens": 80},
+                }).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(ok)))
+                self.end_headers()
+                self.wfile.write(ok)
+
+        eng_srv, eng_port = _start_mock_upstream(_Engine)
+        self._servers.append(eng_srv)
+
+        spec_path = self.private_dir / "deploy-spec.json"
+        spec_path.write_text(json.dumps({"engine": "ninfer", "model_id": "qwen35", "max_context": 32768}), encoding="utf-8")
+        counters_path = self.private_dir / "usage-counters.json"
+
+        proxy_srv = compat_proxy.CompatProxyServer(
+            ("127.0.0.1", 0),
+            upstream_host="127.0.0.1",
+            upstream_port=eng_port,
+            spec_path=str(spec_path),
+            usage_counters_path=str(counters_path),
+        )
+        proxy_port = proxy_srv.server_address[1]
+        self._servers.append(proxy_srv)
+        threading.Thread(target=proxy_srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
+
+        routes = [{
+            "slot_id": 1, "session": "g4-dedup", "run_id": "run-s11", "model_id": "qwen35",
+            "engine": "ninfer", "host": "127.0.0.1", "port": proxy_port, "state": "online",
+        }]
+        _, gw_port, gw_events = self._start_gateway(lambda: routes)
+
+        # 1) 经本地网关请求（带 2 轮 assistant 且首轮含 thinking 供降载重试）：本地记 1 笔带 fallback_retry，远端计数为 0，且引擎未见 X-Colab-Gateway-Tracked
+        c1 = http.client.HTTPConnection("127.0.0.1", gw_port, timeout=10)
+        msg_body = json.dumps({
+            "model": "qwen35",
+            "messages": [
+                {"role": "user", "content": "first question"},
+                {"role": "assistant", "content": [{"type": "thinking", "thinking": "old thought"}, {"type": "text", "text": "a1"}]},
+                {"role": "user", "content": "second question"},
+                {"role": "assistant", "content": [{"type": "text", "text": "a2"}]},
+                {"role": "user", "content": "next question"},
+            ],
+        }).encode("utf-8")
+        c1.request("POST", "/v1/messages", body=msg_body, headers={"Authorization": "Bearer test-gw-token", "Content-Type": "application/json"})
+        r1 = c1.getresponse()
+        r1.read()
+        c1.close()
+        for _ in range(40):
+            if len(gw_events) >= 1:
+                break
+            time.sleep(0.02)
+        self.assertEqual(r1.status, 200)
+        self.assertEqual(len(gw_events), 1)
+        self.assertIn("fallback_retry", gw_events[0]["flags"])
+        self.assertTrue(all("x-colab-gateway-tracked" not in h for h in seen_engine_headers))
+
+        # 查远端 /_compat/usage-stats 拒绝带代理转发头或非回环 Host 的穿透请求（防 FRP 泄露）
+        cfwd = http.client.HTTPConnection("127.0.0.1", proxy_port, timeout=5)
+        cfwd.request("GET", "/_compat/usage-stats", headers={"X-Forwarded-For": "8.8.8.8"})
+        rfwd = cfwd.getresponse()
+        rfwd.read()
+        cfwd.close()
+        self.assertEqual(rfwd.status, 403)
+
+        chost = http.client.HTTPConnection("127.0.0.1", proxy_port, timeout=5)
+        chost.request("GET", "/_compat/usage-stats", headers={"Host": "public-llm.example.com"})
+        rhost = chost.getresponse()
+        rhost.read()
+        chost.close()
+        self.assertEqual(rhost.status, 403)
+
+        # 查远端 /_compat/usage-stats -> requests 必须为 0（防双算）
+        cs = http.client.HTTPConnection("127.0.0.1", proxy_port, timeout=5)
+        cs.request("GET", "/_compat/usage-stats")
+        rs = cs.getresponse()
+        snap_before = json.loads(rs.read().decode("utf-8"))
+        cs.close()
+        self.assertEqual(rs.status, 200)
+        self.assertEqual(snap_before["requests"], 0)
+
+        # 2) 模拟 VPS+FRP 公网直连 compat_proxy（不带 X-Colab-Gateway-Tracked 头）
+        c2 = http.client.HTTPConnection("127.0.0.1", proxy_port, timeout=10)
+        c2.request("POST", "/v1/messages", body=json.dumps({"model": "qwen35", "messages": [{"role": "user", "content": "vps"}]}).encode("utf-8"), headers={"Content-Type": "application/json"})
+        r2 = c2.getresponse()
+        r2.read()
+        c2.close()
+        self.assertEqual(r2.status, 200)
+
+        cs2 = http.client.HTTPConnection("127.0.0.1", proxy_port, timeout=5)
+        cs2.request("GET", "/_compat/usage-stats")
+        snap_after = json.loads(cs2.getresponse().read().decode("utf-8"))
+        cs2.close()
+        self.assertEqual(snap_after["requests"], 1)
+        self.assertEqual(snap_after["input_tokens"], 800)
+        self.assertEqual(snap_after["cache_read_tokens"], 600)
+
+        # 3) 通过 server 心跳解析同步两次（重复 token 去重 + 自动关联 slot_id/run_id）与 boot_id 重启防回退
+        (self.private_dir / "slot-2.status.json").write_text(
+            json.dumps({"slot_id": 2, "session": "g4-dedup", "account_id": "default", "run_id": "run-vps-slot2", "engine": "ninfer", "model_id": "qwen35", "state": "online"}),
+            encoding="utf-8",
+        )
+        b64 = base64.urlsafe_b64encode(json.dumps(snap_after, separators=(",", ":")).encode("utf-8")).decode("ascii")
+        with mock.patch.object(server, "PRIVATE_DIR", self.private_dir):
+            server._REMOTE_USAGE_SEEN_B64.clear()
+            res_sync1 = server._sync_remote_usage_from_keepalive_detail(f"HB_OK health=200 usage_b64={b64}", "g4-dedup", account_id="default")
+            res_sync_dup = server._sync_remote_usage_from_keepalive_detail(f"HB_OK health=200 usage_b64={b64}", "g4-dedup", account_id="default")
+            self.assertTrue(res_sync1["applied"])
+            self.assertIsNone(res_sync_dup)
+            evs_vps = token_usage.query_usage_events(range_key="round", active_run_ids=["run-vps-slot2"], slot_id=2, db_path=self.db_path)
+            self.assertEqual(evs_vps["total"], 1)
+            # 确认 Token 明细上限不受 historyRetention.maxRecords(100) 压低
+            ret_u = server._build_token_usage_retention_cfg({"historyRetention": {"retentionDays": 14, "maxRecords": 100, "autoPrune": True}})
+            self.assertEqual(ret_u["maxEvents"], token_usage.DEFAULT_MAX_EVENTS)
+            self.assertEqual(ret_u["retentionDays"], 14)
+
+            # 模拟远端重启换新 boot_id，计数从较小值重新累加（绝不扣负）
+            snap_reboot = dict(snap_after, boot_id="rebooted-boot-999", requests=1, input_tokens=300, cache_read_tokens=150, output_tokens=30, by_model={"qwen35": {"requests": 1, "input_tokens": 300, "cache_read_tokens": 150, "output_tokens": 30}})
+            res_reboot = token_usage.apply_remote_usage_snapshot(
+                sync_key="g4-dedup",
+                boot_id="rebooted-boot-999",
+                snapshot=snap_reboot,
+                meta={"session_name": "g4-dedup"},
+                db_path=self.db_path,
+            )
+            self.assertTrue(res_reboot["boot_reset"])
+            self.assertTrue(res_reboot["applied"])
+            self.assertEqual(res_reboot["delta"]["input_tokens"], 300)
+
+    def test_s8_s10_s12_s13_api_auth_csrf_prune_export_abort_and_readonly_degrade(self):
+        """S8 + S10 + S12 + S13: /api/usage/* 鉴权/防跨站/脱敏导出/清理保留趋势 + 断流释放并发 + 只读库零阻断。"""
+        # 写入 3 条测试数据（含 CSV 公式注入风险模型名与敏感词）
+        for idx, mid in enumerate(("=cmd|' /C calc'!A0", "qwen-safe-1", "qwen-safe-2")):
+            token_usage.record_usage_event(
+                {
+                    "ts": int(time.time()) - idx * 10,
+                    "run_id": "run-api",
+                    "slot_id": 1,
+                    "model_id": mid,
+                    "protocol": "chat",
+                    "input_tokens": 500,
+                    "cache_read_tokens": 300,
+                    "output_tokens": 100,
+                },
+                db_path=self.db_path,
+            )
+
+        # CSV 防公式注入校验
+        ctype_csv, raw_csv = token_usage.export_usage_data(fmt="csv", range_key="all", db_path=self.db_path)
+        self.assertIn("text/csv", ctype_csv)
+        self.assertIn("'=cmd|", raw_csv.decode("utf-8"))
+
+        # 启动真实控制台 HTTP 服务验证 /api/usage/* 鉴权与防跨站
+        srv = _ThreadedHTTPServer(("127.0.0.1", 0), server.ConsoleHandler)
+        srv_port = srv.server_address[1]
+        self._servers.append(srv)
+        threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
+
+        with mock.patch.object(server, "PRIVATE_DIR", self.private_dir), \
+             mock.patch.object(server, "CONFIG_FILE", self.private_dir / "console_config.json"), \
+             mock.patch.object(server, "CONSOLE_AUTH_TOKEN", "console-secret-xyz"):
+            # 未鉴权 -> 401
+            c_unauth = http.client.HTTPConnection("127.0.0.1", srv_port, timeout=5)
+            c_unauth.request("GET", "/api/usage/summary?range=all")
+            r_unauth = c_unauth.getresponse()
+            r_unauth.read()
+            c_unauth.close()
+            self.assertEqual(r_unauth.status, 401)
+
+            auth_hdr = {"Authorization": "Bearer console-secret-xyz"}
+            # 带鉴权查 summary & events & export -> 200
+            c_ok = http.client.HTTPConnection("127.0.0.1", srv_port, timeout=5)
+            c_ok.request("GET", "/api/usage/summary?range=all", headers=auth_hdr)
+            r_ok = c_ok.getresponse()
+            body_sum = json.loads(r_ok.read().decode("utf-8"))
+            c_ok.close()
+            self.assertEqual(r_ok.status, 200)
+            self.assertTrue(body_sum["ok"])
+            self.assertEqual(body_sum["totals"]["requests"], 3)
+
+            # 跨站 POST /api/usage/prune -> 403
+            c_csrf = http.client.HTTPConnection("127.0.0.1", srv_port, timeout=5)
+            c_csrf.request(
+                "POST",
+                "/api/usage/prune",
+                body=b'{"mode":"all","dry_run":true}',
+                headers={**auth_hdr, "Content-Type": "application/json", "Origin": "https://evil.example"},
+            )
+            r_csrf = c_csrf.getresponse()
+            r_csrf.read()
+            c_csrf.close()
+            self.assertEqual(r_csrf.status, 403)
+
+            # 合法清理明细且 keep_rollups=True -> 明细归零但趋势保留（S8）
+            c_prune = http.client.HTTPConnection("127.0.0.1", srv_port, timeout=5)
+            c_prune.request(
+                "POST",
+                "/api/usage/prune",
+                body=b'{"mode":"all","dry_run":false,"keep_rollups":true}',
+                headers={**auth_hdr, "Content-Type": "application/json", "Origin": f"http://127.0.0.1:{srv_port}"},
+            )
+            r_prune = c_prune.getresponse()
+            p_res = json.loads(r_prune.read().decode("utf-8"))
+            c_prune.close()
+            self.assertEqual(r_prune.status, 200)
+            self.assertEqual(p_res["deleted"], 3)
+            ev_after = token_usage.query_usage_events(range_key="all", db_path=self.db_path)
+            sum_after = token_usage.query_usage_summary(range_key="30d", db_path=self.db_path)
+            self.assertEqual(ev_after["total"], 0)
+            self.assertEqual(sum_after["totals"]["requests"], 3)
+
+        # S13: 只读数据库下写入降级返回 False 绝不抛错
+        ro_db = self.private_dir / "readonly.db"
+        token_usage.init_usage_db(ro_db)
+        os.chmod(ro_db, 0o400)
+        try:
+            ok_write = token_usage.record_usage_event({"slot_id": 1, "model_id": "m", "input_tokens": 10}, db_path=ro_db)
+            self.assertIn(ok_write, (True, False))  # macOS root/owner 允许与否均不抛异常
+        finally:
+            os.chmod(ro_db, 0o600)
+
+        # S10: 客户端中途断流记 499 且释放 in_flight
+        class _SlowStream(http.server.BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                return
+
+            def do_POST(self):
+                cl = int(self.headers.get("Content-Length") or 0)
+                _ = self.rfile.read(cl)
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                try:
+                    for i in range(40):
+                        self.wfile.write(f'data: {{"choices":[{{"delta":{{"content":"c{i}"}}}}]}}\n\n'.encode("utf-8"))
+                        self.wfile.flush()
+                        time.sleep(0.02)
+                except OSError:
+                    pass
+
+        slow_srv, slow_port = _start_mock_upstream(_SlowStream)
+        self._servers.append(slow_srv)
+        gw, gw_port, gw_events = self._start_gateway(
+            lambda: [{"slot_id": 1, "session": "s10", "run_id": "r10", "model_id": "m10", "engine": "ninfer", "host": "127.0.0.1", "port": slow_port, "state": "online"}]
+        )
+        raw_sock = socket.create_connection(("127.0.0.1", gw_port), timeout=5)
+        payload = json.dumps({"model": "m10", "stream": True, "messages": [{"role": "user", "content": "x"}]}).encode("utf-8")
+        raw_sock.sendall(
+            f"POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:{gw_port}\r\nAuthorization: Bearer test-gw-token\r\nContent-Type: application/json\r\nContent-Length: {len(payload)}\r\nConnection: close\r\n\r\n".encode("utf-8")
+            + payload
+        )
+        _ = raw_sock.recv(256)
+        raw_sock.close()
+        # 等待网关处理完断流回收
+        for _ in range(40):
+            if gw_events and gw.snapshot_usage_summary()["in_flight_total"] == 0:
+                break
+            time.sleep(0.05)
+        self.assertEqual(gw.snapshot_usage_summary()["in_flight_total"], 0)
+        self.assertTrue(len(gw_events) >= 1)
+        self.assertEqual(gw_events[-1]["status_code"], 499)
+        self.assertIn("aborted", gw_events[-1]["flags"])
+
+    def test_single_machine_ensure_unified_gateway_real_startup(self):
+        """回归：本机单机默认配置下真实调用 server.ensure_unified_gateway(force_start=False) 不报 NameError 并成功启动网关。"""
+        free_port = _pick_free_port()
+        with mock.patch.object(server, "PRIVATE_DIR", self.private_dir), \
+             mock.patch.object(server, "CONFIG_FILE", self.private_dir / "console_config.json"), \
+             mock.patch.object(server, "PID_FILE", self.private_dir / "daily-window.pid"), \
+             mock.patch.object(server, "GATEWAY_AUTO_START", True), \
+             mock.patch.object(server, "resolve_endpoint_info", return_value={"access_mode": "local_forward", "local_port": free_port}), \
+             mock.patch.dict(os.environ, {"COLAB_GATEWAY_BIND": "127.0.0.1"}, clear=False):
+            server.stop_unified_gateway()
+            try:
+                ok, err = server.ensure_unified_gateway(force_start=False)
+                self.assertTrue(ok, msg=f"单机默认收口启动统一网关失败: {err}")
+                st = server.get_gateway_status()
+                self.assertTrue(st["active"])
+                self.assertEqual(st["port"], free_port)
+            finally:
+                server.stop_unified_gateway()
+
+    def test_analytics_granularity_percentiles_heatmap_and_log_query(self):
+        """验证小时/日双粒度趋势、P50/P95 分位数、缓存节省估算、84 天热力图、低命中告警与日志搜索/过滤/排序。"""
+        now = int(time.time())
+        # 写入跨多小时与多天样本，含高命中、未命中、低命中模型、降载、错误与客户端断流
+        samples = [
+            # 模型 A（高命中，4 笔，覆盖 2 个小时）
+            dict(ts=now - 7200, run_id="r-a", slot_id=1, session_name="g4-1", model_id="Qwen3.5-35B-A3B", protocol="messages", status_code=200, input_tokens=20000, cache_read_tokens=16000, cache_creation_tokens=1000, output_tokens=600, reasoning_tokens=120, ttft_ms=300, duration_ms=10300, decode_tps=60.0, affinity_state="hit", flags=[]),
+            dict(ts=now - 7000, run_id="r-a", slot_id=1, session_name="g4-1", model_id="Qwen3.5-35B-A3B", protocol="responses", status_code=200, input_tokens=30000, cache_read_tokens=24000, cache_creation_tokens=500, output_tokens=900, reasoning_tokens=200, ttft_ms=360, duration_ms=14360, decode_tps=64.0, affinity_state="hit", flags=[]),
+            dict(ts=now - 3400, run_id="r-a", slot_id=1, session_name="g4-1", model_id="Qwen3.5-35B-A3B", protocol="messages", status_code=200, input_tokens=25000, cache_read_tokens=20000, cache_creation_tokens=400, output_tokens=700, reasoning_tokens=100, ttft_ms=420, duration_ms=11420, decode_tps=63.0, affinity_state="hit", flags=[]),
+            dict(ts=now - 3200, run_id="r-a", slot_id=1, session_name="g4-1", model_id="Qwen3.5-35B-A3B", protocol="messages", status_code=499, input_tokens=10000, cache_read_tokens=8000, cache_creation_tokens=0, output_tokens=100, reasoning_tokens=0, ttft_ms=380, duration_ms=2380, decode_tps=50.0, affinity_state="hit", flags=["client_abort"]),
+            # 模型 B（低命中 <30%，3 笔，含降载与换槽）
+            dict(ts=now - 1800, run_id="r-b", slot_id=2, session_name="a100-2", model_id="Cold-Model-70B", protocol="chat", status_code=200, input_tokens=10000, cache_read_tokens=0, cache_creation_tokens=2000, output_tokens=500, reasoning_tokens=0, ttft_ms=2200, duration_ms=12200, decode_tps=50.0, affinity_state="miss", flags=["fallback_retry"]),
+            dict(ts=now - 1200, run_id="r-b", slot_id=2, session_name="a100-2", model_id="Cold-Model-70B", protocol="chat", status_code=200, input_tokens=10000, cache_read_tokens=1000, cache_creation_tokens=1000, output_tokens=400, reasoning_tokens=0, ttft_ms=2400, duration_ms=10400, decode_tps=50.0, affinity_state="hit", flags=[]),
+            dict(ts=now - 86400 * 3, run_id="r-old", slot_id=2, session_name="a100-2", model_id="Cold-Model-70B", protocol="chat", status_code=502, input_tokens=10000, cache_read_tokens=0, cache_creation_tokens=0, output_tokens=0, reasoning_tokens=0, ttft_ms=2600, duration_ms=2600, decode_tps=0.0, affinity_state="miss", flags=[]),
+        ]
+        for s in samples:
+            token_usage.record_usage_event(s, db_path=self.db_path)
+
+        # 1) 小时粒度 & P50/P95 & 节省估算 & 热力图 & 低命中模型提醒
+        sm_hour = token_usage.query_usage_summary(range_key="all", granularity="hour", db_path=self.db_path)
+        self.assertEqual(sm_hour["granularity"], "hour")
+        self.assertGreaterEqual(len(sm_hour["series"]), 3)
+        tot = sm_hour["totals"]
+        self.assertEqual(tot["saved_input_tokens"], tot["cache_read_tokens"])
+        self.assertIsNotNone(tot["ttft_p50_ms"])
+        self.assertIsNotNone(tot["ttft_p95_ms"])
+        self.assertGreaterEqual(tot["ttft_p95_ms"], tot["ttft_p50_ms"])
+        self.assertIsNotNone(tot["saved_wait_ms"])
+        self.assertGreater(tot["saved_wait_ms"], 0)
+        self.assertAlmostEqual(tot["peak_decode_tps"], 64.0, places=1)
+        self.assertAlmostEqual(tot["peak_cluster_tps"], 64.0, places=1)
+        self.assertEqual(tot["peak_cluster_concurrency"], 1)
+        self.assertEqual(len(sm_hour["heatmap"]), 182)
+        self.assertTrue(any(c["level"] > 0 for c in sm_hour["heatmap"]))
+        self.assertGreaterEqual(len(sm_hour["by_protocol"]), 2)
+        low_ids = [m["model_id"] for m in sm_hour["low_cache_models"]]
+        self.assertIn("Cold-Model-70B", low_ids)
+        self.assertNotIn("Qwen3.5-35B-A3B", low_ids)
+
+        # 2) 按天粒度
+        sm_day = token_usage.query_usage_summary(range_key="all", granularity="day", db_path=self.db_path)
+        self.assertEqual(sm_day["granularity"], "day")
+        self.assertGreaterEqual(len(sm_day["series"]), 2)
+
+        # 3) 日志搜索、状态过滤、列排序与 decode_ms
+        ev_q = token_usage.query_usage_events(range_key="all", q="a100-2", db_path=self.db_path)
+        self.assertEqual(ev_q["total"], 3)
+        ev_fb = token_usage.query_usage_events(range_key="all", status_filter="fallback", db_path=self.db_path)
+        self.assertEqual(ev_fb["total"], 1)
+        ev_ab = token_usage.query_usage_events(range_key="all", status_filter="abort", db_path=self.db_path)
+        self.assertEqual(ev_ab["total"], 1)
+        ev_err = token_usage.query_usage_events(range_key="all", status_filter="error", db_path=self.db_path)
+        self.assertEqual(ev_err["total"], 2)
+        ev_sorted = token_usage.query_usage_events(range_key="all", sort_by="tokens_desc", db_path=self.db_path)
+        toks = [e["total_tokens"] for e in ev_sorted["events"]]
+        self.assertEqual(toks, sorted(toks, reverse=True))
+        self.assertEqual(ev_sorted["events"][0]["decode_ms"], ev_sorted["events"][0]["duration_ms"] - ev_sorted["events"][0]["ttft_ms"])
+
+        # 4) HTTP 接口非法参数 400 防守
+        import urllib.error
+        import urllib.request
+        port = _pick_free_port()
+        with mock.patch.object(server, "PRIVATE_DIR", self.private_dir), \
+             mock.patch.object(server, "CONFIG_FILE", self.private_dir / "console_config.json"), \
+             mock.patch.object(server, "CONSOLE_AUTH_TOKEN", ""), \
+             mock.patch.object(server, "get_gateway_status", return_value={"active": False}):
+            srv = http.server.ThreadingHTTPServer(("127.0.0.1", port), server.ConsoleHandler)
+            th = threading.Thread(target=srv.serve_forever, daemon=True)
+            th.start()
+            try:
+                for bad_url in (
+                    f"http://127.0.0.1:{port}/api/usage/summary?range=all&granularity=year",
+                    f"http://127.0.0.1:{port}/api/usage/events?range=all&status=drop_table",
+                    f"http://127.0.0.1:{port}/api/usage/events?range=all&sort=id;DROP",
+                ):
+                    with self.assertRaises(urllib.error.HTTPError) as cm:
+                        urllib.request.urlopen(bad_url, timeout=5)
+                    self.assertEqual(cm.exception.code, 400)
+                with urllib.request.urlopen(
+                    f"http://127.0.0.1:{port}/api/usage/events?range=all&status=fallback&sort=ttft_desc",
+                    timeout=5,
+                ) as resp:
+                    body = json.loads(resp.read().decode("utf-8"))
+                    self.assertTrue(body["ok"])
+                    self.assertEqual(body["total"], 1)
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
+    def test_peak_decode_tps_cluster_peak_and_legacy_rollup_migration(self):
+        """验证单请求峰值 tok/s、多路并发扫描线集群峰值 tok/s、零值反例边界与旧库缺列平滑迁移。"""
+        # 1) 空/全错误/零速率反例边界：返回 None 且并发为 0
+        now = int(time.time())
+        token_usage.record_usage_event(
+            dict(
+                ts=now - 500,
+                run_id="r-err",
+                slot_id=1,
+                model_id="Err-Model",
+                protocol="chat",
+                status_code=502,
+                input_tokens=1200,
+                output_tokens=0,
+                ttft_ms=0,
+                duration_ms=800,
+                decode_tps=0.0,
+            ),
+            db_path=self.db_path,
+        )
+        sm_err = token_usage.query_usage_summary(range_key="all", db_path=self.db_path)
+        self.assertIsNone(sm_err["totals"]["peak_decode_tps"])
+        self.assertIsNone(sm_err["totals"]["peak_cluster_tps"])
+        self.assertEqual(sm_err["totals"]["peak_cluster_concurrency"], 0)
+
+        # 1.5) 反例边界：背靠背纯串行请求 [t-10, t] 与 [t, t+10] 绝不能被误判为 2 路并发叠加
+        serial_db = self.private_dir / "serial-boundary.db"
+        token_usage.record_usage_event(
+            dict(ts=now - 100, run_id="r-s", slot_id=1, model_id="Serial-M", protocol="chat", status_code=200, input_tokens=5000, output_tokens=800, ttft_ms=0, duration_ms=10000, decode_tps=80.0),
+            db_path=serial_db,
+        )
+        token_usage.record_usage_event(
+            dict(ts=now - 90, run_id="r-s", slot_id=1, model_id="Serial-M", protocol="chat", status_code=200, input_tokens=5000, output_tokens=800, ttft_ms=0, duration_ms=10000, decode_tps=80.0),
+            db_path=serial_db,
+        )
+        sm_serial = token_usage.query_usage_summary(range_key="all", db_path=serial_db)
+        self.assertAlmostEqual(sm_serial["totals"]["peak_decode_tps"], 80.0, places=1)
+        self.assertAlmostEqual(sm_serial["totals"]["peak_cluster_tps"], 80.0, places=1)
+        self.assertEqual(sm_serial["totals"]["peak_cluster_concurrency"], 1)
+
+        # 2) 多机并发重叠请求：槽位 1/2/3 在同一 12s 区间重叠解码（92.5 + 118.4 + 64.1 = 275.0 tok/s）
+        t_peak = now - 60
+        concurrent_samples = [
+            dict(ts=t_peak, run_id="r-c", slot_id=1, model_id="Qwen3.5-35B-A3B", protocol="messages", status_code=200, input_tokens=20000, cache_read_tokens=16000, output_tokens=925, ttft_ms=300, duration_ms=10300, decode_tps=92.5),
+            dict(ts=t_peak - 2, run_id="r-c", slot_id=2, model_id="GLM-4.7-32B", protocol="chat", status_code=200, input_tokens=18000, cache_read_tokens=12000, output_tokens=1184, ttft_ms=400, duration_ms=10400, decode_tps=118.4),
+            dict(ts=t_peak - 3, run_id="r-c", slot_id=3, model_id="Qwen3.5-35B-A3B", protocol="responses", status_code=200, input_tokens=15000, cache_read_tokens=11000, output_tokens=641, ttft_ms=350, duration_ms=10350, decode_tps=64.1),
+            # 错峰请求：不参与上述并发叠加
+            dict(ts=t_peak - 300, run_id="r-c", slot_id=1, model_id="Qwen3.5-35B-A3B", protocol="messages", status_code=200, input_tokens=12000, cache_read_tokens=9000, output_tokens=400, ttft_ms=300, duration_ms=5300, decode_tps=80.0),
+        ]
+        for s in concurrent_samples:
+            token_usage.record_usage_event(s, db_path=self.db_path)
+
+        sm = token_usage.query_usage_summary(range_key="all", granularity="hour", db_path=self.db_path)
+        tot = sm["totals"]
+        self.assertAlmostEqual(tot["peak_decode_tps"], 118.4, places=1)
+        self.assertAlmostEqual(tot["peak_cluster_tps"], 275.0, places=1)
+        self.assertEqual(tot["peak_cluster_concurrency"], 3)
+        self.assertIsNotNone(tot["peak_cluster_ts"])
+        by_m = {m["model_id"]: m for m in sm["by_model"]}
+        self.assertAlmostEqual(by_m["GLM-4.7-32B"]["peak_decode_tps"], 118.4, places=1)
+        self.assertAlmostEqual(by_m["Qwen3.5-35B-A3B"]["peak_decode_tps"], 92.5, places=1)
+        by_s = {s["slot_id"]: s for s in sm["by_slot"]}
+        self.assertAlmostEqual(by_s[1]["peak_decode_tps"], 92.5, places=1)
+        self.assertAlmostEqual(by_s[2]["peak_decode_tps"], 118.4, places=1)
+        self.assertTrue(any(p.get("peak_decode_tps") == 118.4 for p in sm["series"]))
+
+        # 3) 模拟旧版 SQLite（usage_rollups 缺少 max_decode_tps 列）平滑迁移并自动回填历史峰值
+        import sqlite3
+        legacy_db = self.private_dir / "legacy-acquire-history.db"
+        conn = sqlite3.connect(str(legacy_db))
+        try:
+            conn.executescript(
+                """
+                CREATE TABLE usage_events (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    ts INTEGER NOT NULL,
+                    day_str TEXT NOT NULL,
+                    run_id TEXT NOT NULL DEFAULT '',
+                    slot_id INTEGER NOT NULL DEFAULT 0,
+                    account_id TEXT NOT NULL DEFAULT 'default',
+                    session_name TEXT NOT NULL DEFAULT '',
+                    model_id TEXT NOT NULL DEFAULT '',
+                    engine TEXT NOT NULL DEFAULT '',
+                    protocol TEXT NOT NULL DEFAULT 'chat',
+                    source TEXT NOT NULL DEFAULT 'gateway',
+                    status_code INTEGER NOT NULL DEFAULT 200,
+                    input_tokens INTEGER NOT NULL DEFAULT 0,
+                    cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+                    cache_creation_tokens INTEGER NOT NULL DEFAULT 0,
+                    output_tokens INTEGER NOT NULL DEFAULT 0,
+                    reasoning_tokens INTEGER NOT NULL DEFAULT 0,
+                    ttft_ms INTEGER NOT NULL DEFAULT 0,
+                    duration_ms INTEGER NOT NULL DEFAULT 0,
+                    decode_tps REAL NOT NULL DEFAULT 0.0,
+                    affinity_state TEXT NOT NULL DEFAULT 'none',
+                    flags_json TEXT NOT NULL DEFAULT '[]'
+                );
+                CREATE TABLE usage_rollups (
+                    day_str TEXT NOT NULL,
+                    slot_id INTEGER NOT NULL DEFAULT 0,
+                    account_id TEXT NOT NULL DEFAULT 'default',
+                    model_id TEXT NOT NULL DEFAULT '',
+                    engine TEXT NOT NULL DEFAULT '',
+                    protocol TEXT NOT NULL DEFAULT 'chat',
+                    requests_count INTEGER NOT NULL DEFAULT 0,
+                    success_count INTEGER NOT NULL DEFAULT 0,
+                    error_count INTEGER NOT NULL DEFAULT 0,
+                    input_tokens INTEGER NOT NULL DEFAULT 0,
+                    cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+                    cache_creation_tokens INTEGER NOT NULL DEFAULT 0,
+                    output_tokens INTEGER NOT NULL DEFAULT 0,
+                    reasoning_tokens INTEGER NOT NULL DEFAULT 0,
+                    cache_hit_requests INTEGER NOT NULL DEFAULT 0,
+                    ttft_hit_ms_sum INTEGER NOT NULL DEFAULT 0,
+                    ttft_hit_count INTEGER NOT NULL DEFAULT 0,
+                    ttft_miss_ms_sum INTEGER NOT NULL DEFAULT 0,
+                    ttft_miss_count INTEGER NOT NULL DEFAULT 0,
+                    tps_weighted_sum REAL NOT NULL DEFAULT 0.0,
+                    tps_weight_count INTEGER NOT NULL DEFAULT 0,
+                    affinity_hit_count INTEGER NOT NULL DEFAULT 0,
+                    affinity_miss_count INTEGER NOT NULL DEFAULT 0,
+                    fallback_retry_count INTEGER NOT NULL DEFAULT 0,
+                    updated_at INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY (day_str, slot_id, account_id, model_id, protocol)
+                );
+                CREATE TABLE usage_remote_sync (
+                    sync_key TEXT PRIMARY KEY,
+                    boot_id TEXT NOT NULL DEFAULT '',
+                    last_counters_json TEXT NOT NULL DEFAULT '{}',
+                    last_sync_at INTEGER NOT NULL DEFAULT 0,
+                    last_error TEXT NOT NULL DEFAULT ''
+                );
+                """
+            )
+            conn.execute(
+                "INSERT INTO usage_events (ts, day_str, slot_id, account_id, model_id, protocol, input_tokens, output_tokens, ttft_ms, duration_ms, decode_tps) VALUES (?, '2026-12-20', 1, 'default', 'Legacy-Model', 'chat', 5000, 500, 200, 5200, 108.6)",
+                (now - 86400 * 5,),
+            )
+            conn.execute(
+                "INSERT INTO usage_rollups (day_str, slot_id, account_id, model_id, protocol, requests_count, success_count, input_tokens, output_tokens, tps_weighted_sum, tps_weight_count, updated_at) VALUES ('2026-12-20', 1, 'default', 'Legacy-Model', 'chat', 1, 1, 5000, 500, 54300.0, 500, ?)",
+                (now - 86400 * 5,),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        token_usage._INITIALIZED_DBS.discard(str(legacy_db.resolve()))
+        sm_legacy = token_usage.query_usage_summary(range_key="all", db_path=legacy_db)
+        self.assertAlmostEqual(sm_legacy["totals"]["peak_decode_tps"], 108.6, places=1)
+        self.assertAlmostEqual(sm_legacy["by_model"][0]["peak_decode_tps"], 108.6, places=1)
+
+    def test_frontend_global_panel_hooks_and_node_vm_helpers(self):
+        """S7 + S14: 验证 v6.8.2 顶栏入口、独立宽屏全局工作台、主页零新增及 Node vm 真执行纯函数。"""
+        html = (ROOT / "web" / "index.html").read_text(encoding="utf-8")
+        for needle in (
+            'id="btnOpenTokenUsage"',
+            'id="btnMobileMenuUsage"',
+            'id="tokenUsageWorkbenchModal"',
+            'id="tuwViewTabs"',
+            'id="tuwTrendCard"',
+            'id="tuwDonutCard"',
+            'id="tuwHeatmapCard"',
+            'id="tuwLogSearch"',
+            'id="tuwLogStatusSeg"',
+            'id="tuwLogSort"',
+            'id="tuwLogDetailDrawer"',
+            'id="cfgInjectStreamUsage"',
+            'id="cfgStripInjectedUsage"',
+            "/api/usage/summary",
+            "/api/usage/events",
+            "/api/usage/export",
+            "/api/usage/prune",
+            "openTokenUsageWorkbench",
+        ):
+            self.assertIn(needle, html, msg=f"web/index.html 缺少独立全屏 3-Tab 观测台必要钩子: {needle}")
+
+        # 确认主页完全零改动（不嵌主页面板/指挥条药丸/灵动岛用量带）且原有抢占耗时历史弹窗纯粹不变
+        self.assertNotIn('id="tokenUsageGlobalPanel"', html)
+        self.assertNotIn('id="roundTokenPill"', html)
+        self.assertNotIn('id="orbUsageBand"', html)
+        self.assertIn('id="timingHistoryModal"', html)
+        self.assertNotIn("paneUsage", html)
+
+        # 确认请求流水表格具备表头冻结样式（独立滚动容器 + sticky 表头 + 不透明底色）
+        tuw_table_css = html[html.index(".tuw-table-wrap {"):html.index(".tuw-cell-main {")]
+        self.assertIn("overflow: auto;", tuw_table_css)
+        self.assertIn("position: sticky;", tuw_table_css)
+        self.assertIn("top: 0;", tuw_table_css)
+        self.assertIn("background: var(--surface-subtle);", tuw_table_css)
+
+        # 用 Node vm 真执行 web/index.html 中导出的纯辅助函数
+        node_script = r"""
+const fs = require('fs');
+const vm = require('vm');
+const html = fs.readFileSync(process.argv[1], 'utf8');
+const scripts = [...html.matchAll(/<script\b[^>]*>([\s\S]*?)<\/script>/gi)].map(m => m[1]);
+const mainJs = scripts[scripts.length - 1];
+const fnNames = [
+  'formatTokenCount',
+  'computeCacheHitRate',
+  'buildTokenUsagePillText',
+  'buildSlotUsageSignature',
+  'tuwFormatSavedDuration',
+  'tuwFormatMs',
+  'tuwFormatTs',
+  'renderTuwKpis',
+];
+function extractFn(src, name) {
+  const re = new RegExp(`function\\s+${name}\\s*\\([^)]*\\)\\s*\\{`);
+  const m = re.exec(src);
+  if (!m) throw new Error('missing fn: ' + name);
+  let i = m.index + m[0].length - 1;
+  let depth = 0, inStr = null, esc = false;
+  for (; i < src.length; i++) {
+    const ch = src[i];
+    if (inStr) {
+      if (esc) { esc = false; continue; }
+      if (ch === '\\') { esc = true; continue; }
+      if (ch === inStr) inStr = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'" || ch === '`') { inStr = ch; continue; }
+    if (ch === '{') depth++;
+    else if (ch === '}') { depth--; if (depth === 0) return src.slice(m.index, i + 1); }
+  }
+  throw new Error('unclosed fn: ' + name);
+}
+const extracted = fnNames.map(n => extractFn(mainJs, n)).join('\n');
+const domMap = new Map();
+const getEl = id => {
+  if (!domMap.has(id)) domMap.set(id, { id, textContent: '', innerHTML: '', className: '', title: '' });
+  return domMap.get(id);
+};
+const sandbox = {
+  document: { getElementById: getEl },
+  escapeHtml: v => String(v ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;'),
+  Number, Math, String, Boolean, Array, Object, Date, RegExp, isFinite,
+};
+vm.createContext(sandbox);
+vm.runInContext(extracted, sandbox);
+
+sandbox.renderTuwKpis({
+  requests: 27,
+  error_count: 1,
+  total_tokens: 1094600,
+  input_tokens: 885000,
+  output_tokens: 209600,
+  cache_read_tokens: 618000,
+  cache_creation_tokens: 42000,
+  cache_hit_requests: 21,
+  cache_hit_rate: 69.8,
+  saved_wait_ms: 40700,
+  saved_input_tokens: 618000,
+  ttft_p50_ms: 370,
+  ttft_p95_ms: 2430,
+  ttft_hit_p50_ms: 310,
+  ttft_miss_p50_ms: 2150,
+  avg_decode_tps: 46.5,
+  peak_decode_tps: 68.4,
+  peak_cluster_tps: 162.8,
+  peak_cluster_concurrency: 3,
+  peak_cluster_ts: 1798700000,
+  fallback_retries: 0,
+});
+const kpiDualPeak = {
+  avgHtml: getEl('tuwKpiTps').innerHTML,
+  badgeTxt: getEl('tuwKpiFallbackBadge').textContent,
+  badgeCls: getEl('tuwKpiFallbackBadge').className,
+  subTxt: getEl('tuwKpiPerfSub').textContent,
+};
+sandbox.renderTuwKpis({ requests: 0, total_tokens: 0, avg_decode_tps: 0, peak_decode_tps: 0, peak_cluster_tps: 0 });
+const kpiEmptyPeak = {
+  avgTxt: getEl('tuwKpiTps').textContent,
+  badgeTxt: getEl('tuwKpiFallbackBadge').textContent,
+};
+
+const out = {
+  fmt0: sandbox.formatTokenCount(0),
+  fmtK: sandbox.formatTokenCount(14820),
+  fmtM: sandbox.formatTokenCount(1974500),
+  fmtBad: sandbox.formatTokenCount(NaN),
+  hitZero: sandbox.computeCacheHitRate(0, 0),
+  hitVal: sandbox.computeCacheHitRate(750, 1000),
+  pillEmpty: sandbox.buildTokenUsagePillText({ requests: 0, total_tokens: 0 }),
+  pillLive: sandbox.buildTokenUsagePillText({ requests: 12, total_tokens: 148200, input_tokens: 120000, cache_read_tokens: 90000, cache_hit_rate: 75.0 }),
+  sig1: sandbox.buildSlotUsageSignature({ requests: 1, total_tokens: 100, cache_read_tokens: 50, in_flight: 0 }),
+  sig2: sandbox.buildSlotUsageSignature({ requests: 2, total_tokens: 200, cache_read_tokens: 100, in_flight: 1 }),
+  kpiDualPeak,
+  kpiEmptyPeak,
+};
+console.log(JSON.stringify(out));
+"""
+        proc = subprocess.run(
+            ["node", "-e", node_script, str(ROOT / "web" / "index.html")],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, msg=f"Node vm 沙盒执行失败: {proc.stderr}")
+        res = json.loads(proc.stdout.strip())
+        self.assertEqual(res["fmt0"], "0")
+        self.assertIn("K", res["fmtK"])
+        self.assertIn("M", res["fmtM"])
+        self.assertEqual(res["fmtBad"], "0")
+        self.assertIn(res["hitZero"], (None, 0))
+        self.assertAlmostEqual(float(res["hitVal"]), 75.0, places=1)
+        self.assertTrue(bool(res["pillLive"]))
+        self.assertNotEqual(res["sig1"], res["sig2"])
+        self.assertIn("46.5", res["kpiDualPeak"]["avgHtml"])
+        self.assertIn("集群峰 162.8 t/s (3路)", res["kpiDualPeak"]["badgeTxt"])
+        self.assertIn("is-ok", res["kpiDualPeak"]["badgeCls"])
+        self.assertIn("单峰 68.4 t/s", res["kpiDualPeak"]["subTxt"])
+        self.assertIn("并发 3路", res["kpiDualPeak"]["subTxt"])
+        self.assertEqual(res["kpiEmptyPeak"]["avgTxt"], "--")
+        self.assertEqual(res["kpiEmptyPeak"]["badgeTxt"], "集群峰 --")
+
+
+if __name__ == "__main__":
+    unittest.main()

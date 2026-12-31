@@ -59,6 +59,17 @@
   --danger-bg: rgba(220, 38, 38, 0.08);
   --danger-border: rgba(220, 38, 38, 0.30);
 
+  --purple: #7c3aed;
+  --purple-text: #6d28d9;
+  --purple-bg: rgba(124, 58, 237, 0.09);
+  --purple-border: rgba(124, 58, 237, 0.30);
+  --output-bar: #64748b;
+  --heat-0: rgba(15, 23, 42, 0.06);
+  --heat-1: rgba(5, 150, 105, 0.22);
+  --heat-2: rgba(5, 150, 105, 0.45);
+  --heat-3: rgba(5, 150, 105, 0.72);
+  --heat-4: #047857;
+
   --bar-track: rgba(15, 23, 42, 0.08);
   --stage-upload: #64748b;
   --stage-env: #0284c7;
@@ -117,6 +128,17 @@
   --danger-text: #fca5a5;
   --danger-bg: rgba(239, 68, 68, 0.14);
   --danger-border: rgba(248, 113, 113, 0.36);
+
+  --purple: #a78bfa;
+  --purple-text: #ddd6fe;
+  --purple-bg: rgba(167, 139, 250, 0.16);
+  --purple-border: rgba(167, 139, 250, 0.38);
+  --output-bar: #94a3b8;
+  --heat-0: rgba(255, 255, 255, 0.06);
+  --heat-1: rgba(16, 185, 129, 0.22);
+  --heat-2: rgba(16, 185, 129, 0.45);
+  --heat-3: rgba(16, 185, 129, 0.72);
+  --heat-4: #34d399;
 
   --bar-track: rgba(255, 255, 255, 0.09);
   --stage-upload: #94a3b8;
@@ -193,6 +215,11 @@ header.topbar {
   align-items: center;
   gap: 10px;
   min-width: 0;
+  overflow: hidden;
+}
+.brand > div {
+  min-width: 0;
+  overflow: hidden;
 }
 .brand-mark {
   width: 32px;
@@ -212,17 +239,12 @@ header.topbar {
   display: flex;
   align-items: center;
   gap: 8px;
+  min-width: 0;
+  overflow: hidden;
 }
 .brand-sub {
   font-size: 11.5px;
   color: var(--dim);
-}
-
-.top-controls {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 8px;
 }
 
 .segmented {
@@ -538,12 +560,6 @@ body.log-expanded .terminal-body {
 .hero-sub {
   font-size: 12.5px;
   color: var(--muted);
-}
-.hero-actions {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 8px;
 }
 
 /* 抢卡实时遥测条（嵌合在总控台内部，随时盯盘） */
@@ -2807,11 +2823,6 @@ main.container > .fleet-card { order: 1; scroll-margin-top: 420px; }
   white-space: nowrap;
   flex-shrink: 0;
 }
-.btn-orb-top.is-active {
-  background: var(--accent-bg);
-  border-color: var(--accent-border);
-  color: var(--accent-text);
-}
 .orb-node-pill { gap: 12px !important; }
 .orb-node-left { min-width: 0; overflow: hidden; }
 .orb-node-right { flex-shrink: 0; margin-left: auto; }
@@ -2890,44 +2901,50 @@ main.container > .log-card { order: 4; scroll-margin-top: 76px; }
 }
 
 .top-controls {
+  display: flex;
+  align-items: center;
   flex-wrap: nowrap;
-  gap: 6px;
+  gap: 2px;
   flex-shrink: 0;
+}
+.top-controls > .btn,
+.top-controls > .top-more-wrap > .btn {
+  height: 30px;
+  min-height: 30px;
+  border-color: transparent;
+  background: transparent;
+  box-shadow: none;
+  color: var(--muted);
+  border-radius: 8px;
+  font-size: 12.5px;
+  font-weight: 550;
+  padding: 0 9px;
+  transition: background-color 130ms ease, color 130ms ease;
+}
+.top-controls > .btn:hover:not(:disabled),
+.top-controls > .top-more-wrap > .btn:hover:not(:disabled) {
+  background: var(--surface-subtle);
+  color: var(--fg);
+  border-color: transparent;
+}
+.top-controls > .btn.mobile-only-inline.btn-primary {
+  background: var(--accent);
+  color: #ffffff;
 }
 .top-ctrl-divider {
   width: 1px;
-  height: 16px;
+  height: 15px;
   background: var(--border);
-  margin: 0 2px;
+  margin: 0 6px;
   flex-shrink: 0;
 }
-.top-icon-btn {
+#btnTopMore {
   width: 30px;
-  height: 30px;
   padding: 0;
   justify-content: center;
-  position: relative;
-}
-.top-icon-btn .top-icon-label {
-  position: absolute;
-  width: 1px;
-  height: 1px;
-  padding: 0;
-  margin: -1px;
-  overflow: hidden;
-  clip: rect(0, 0, 0, 0);
-  white-space: nowrap;
-  border: 0;
-}
-#btnTopStatusOrb.has-activity::after {
-  content: "";
-  position: absolute;
-  top: 4px;
-  right: 4px;
-  width: 5px;
-  height: 5px;
-  border-radius: 50%;
-  background: var(--accent);
+  font-size: 15px;
+  letter-spacing: 0.04em;
+  margin-left: 2px;
 }
 .top-more-wrap {
   position: relative;
@@ -2935,43 +2952,144 @@ main.container > .log-card { order: 4; scroll-margin-top: 76px; }
 }
 .top-more-menu {
   position: absolute;
-  top: calc(100% + 6px);
+  top: calc(100% + 8px);
   right: 0;
-  min-width: 228px;
+  width: 236px;
   max-width: calc(100vw - 20px);
-  padding: 8px;
-  border-radius: var(--radius-md);
+  padding: 6px;
+  border-radius: 12px;
   background: var(--surface);
-  border: 1px solid var(--border-strong);
-  box-shadow: var(--shadow-lg);
+  border: 1px solid var(--border);
+  box-shadow: 0 12px 32px -8px rgba(15, 23, 42, 0.16), 0 2px 6px rgba(15, 23, 42, 0.06);
   display: none;
   flex-direction: column;
-  gap: 6px;
+  gap: 2px;
   z-index: 70;
+}
+[data-theme="dark"] .top-more-menu {
+  border-color: var(--border-strong);
+  box-shadow: 0 18px 42px -10px rgba(0, 0, 0, 0.62), 0 2px 8px rgba(0, 0, 0, 0.35);
 }
 .top-more-menu.open { display: flex; }
 .top-more-menu .btn {
   width: 100%;
   justify-content: flex-start;
-  min-height: 34px;
+  align-items: center;
+  gap: 9px;
+  min-height: 32px;
+  height: 32px;
+  padding: 0 9px;
+  border: none;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--fg);
+  font-size: 12.5px;
+  font-weight: 550;
+  box-shadow: none;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+.top-more-menu .btn:hover:not(:disabled) {
+  background: var(--surface-subtle);
+  color: var(--fg);
+  border-color: transparent;
+}
+.top-more-menu .btn.btn-ok {
+  background: transparent;
+  border-color: transparent;
+  color: var(--fg);
+}
+.top-more-menu .btn.btn-ok:hover:not(:disabled) {
+  background: var(--surface-subtle);
+}
+.top-more-menu .btn .menu-ico {
+  width: 15px;
+  height: 15px;
+  flex-shrink: 0;
+  color: var(--muted);
+  stroke: currentColor;
+  fill: none;
+  stroke-width: 1.8;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  transition: color 120ms ease;
+}
+.top-more-menu .btn:hover .menu-ico {
+  color: var(--fg);
+}
+.top-more-menu .btn.is-starred .menu-ico {
+  color: #f59e0b;
+  fill: #f59e0b;
+}
+.top-more-menu .btn.is-active .menu-ico {
+  color: var(--accent-text);
+}
+.top-more-menu .menu-label {
+  flex: 1 1 auto;
+  min-width: 0;
+  text-align: left;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.top-more-menu .menu-pill {
+  flex-shrink: 0;
+  font-size: 11px;
+  font-weight: 600;
+  padding: 1px 7px;
+  height: 19px;
+  line-height: 17px;
+  border-radius: 999px;
+  background: var(--surface-subtle);
+  color: var(--muted);
+}
+.top-more-menu .menu-pill.is-on {
+  background: var(--ok-bg);
+  color: var(--ok-text);
+}
+.top-more-menu .menu-pill.is-accent {
+  background: var(--accent-bg);
+  color: var(--accent-text);
+}
+.top-more-menu .menu-ext {
+  flex-shrink: 0;
+  font-size: 11px;
+  color: var(--dim);
+}
+.top-more-divider {
+  height: 1px;
+  background: var(--border);
+  margin: 4px 6px;
 }
 .top-more-section-label {
-  font-size: 11px;
+  font-size: 10.5px;
   font-weight: 650;
+  letter-spacing: 0.03em;
   color: var(--dim);
-  padding: 2px 6px 0;
+  padding: 4px 9px 2px;
 }
 .top-more-menu .segmented {
   width: 100%;
   justify-content: space-between;
+  padding: 2px;
+  margin-bottom: 2px;
+  border-radius: 8px;
+  background: var(--surface-subtle);
+  border: 1px solid var(--border);
 }
 .top-more-menu .seg-btn {
   flex: 1;
   justify-content: center;
-  padding: 5px 6px;
+  height: 26px;
+  min-height: 26px;
+  padding: 0 6px;
+  border-radius: 6px;
+  font-size: 12px;
 }
 
 .mobile-only-inline { display: none; }
+.mobile-only-block { display: none; }
+.compact-menu-inline { display: none; }
+.compact-menu-block { display: none; }
 .mobile-status-ribbon { display: none; }
 
 /* 紧凑系统状态与 5 步轨折叠区（默认收起，释放首屏空间） */
@@ -3252,17 +3370,27 @@ body.config-drawer-open {
   }
 }
 
-/* 桌面端分屏窄宽度（769px~960px）收敛次要状态胶囊与 Star 胶囊（更多菜单内常驻等价入口），确保 769px 极限叠加态零溢出且与 <=768px 手机端零串扰 */
-@media (min-width: 769px) and (max-width: 960px) {
+/* 桌面端分屏窄宽度（769px~1080px）收敛次要状态胶囊与 Star 胶囊，并同步在更多菜单中放开等价「开源项目」入口（零重复且绝不双杀） */
+@media (min-width: 769px) and (max-width: 1080px) {
   header.topbar {
     padding: 8px 14px;
     gap: 8px;
   }
-  #topPillDrive,
+  .top-controls > .btn {
+    padding: 0 7px;
+    font-size: 12px;
+  }
+  #topPillDrive:not(.err),
   #globalSaveBadge:not(.is-error),
   .top-ctrl-divider,
   #githubStarSplit {
     display: none;
+  }
+  .compact-menu-inline {
+    display: inline-flex;
+  }
+  .compact-menu-block {
+    display: block;
   }
   header.topbar .brand-title .dev-test-pill.is-dev-mode {
     font-size: 0;
@@ -3273,6 +3401,24 @@ body.config-drawer-open {
     content: "测试";
     font-size: 10.5px;
     line-height: 1.2;
+  }
+}
+
+/* 极限分屏宽度（769px~880px）进一步收敛顶栏次要按钮文字与状态药丸，防止横向挤压 */
+@media (min-width: 769px) and (max-width: 880px) {
+  #topPillDrive,
+  #globalSaveBadge {
+    display: none;
+  }
+  #btnOpenTimingHistory .top-btn-txt,
+  #btnOpenTokenUsage .top-btn-txt {
+    display: none;
+  }
+  #btnOpenTimingHistory,
+  #btnOpenTokenUsage {
+    width: 30px;
+    padding: 0;
+    justify-content: center;
   }
 }
 
@@ -3599,11 +3745,16 @@ body.config-drawer-open {
   .top-status-pills {
     display: none;
   }
-  #btnOpenSetup, #btnOpenSettings, #btnTopStatusOrb, .top-ctrl-divider {
+  #btnOpenSetup, #btnOpenSettings, #btnOpenTimingHistory, #btnOpenTokenUsage, .top-ctrl-divider {
     display: none;
   }
-  .mobile-only-inline {
+  .mobile-only-inline,
+  .compact-menu-inline {
     display: inline-flex;
+  }
+  .mobile-only-block,
+  .compact-menu-block {
+    display: block;
   }
   .mobile-status-ribbon {
     display: flex;
@@ -3658,24 +3809,6 @@ body.config-drawer-open {
   /* 手机端展开总控与自检区精简排布 */
   .command-hero {
     padding: 12px;
-  }
-  .hero-actions {
-    width: 100%;
-    display: grid;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 8px;
-  }
-  .hero-actions .btn {
-    width: 100%;
-    min-height: 38px;
-    font-size: 12.5px;
-    padding: 6px 10px;
-  }
-  .hero-actions #btnStartMain {
-    grid-column: 1 / -1;
-  }
-  .hero-actions #btnOpenStatusOrb {
-    display: none !important;
   }
   .hero-rail {
     grid-template-columns: minmax(0, 1fr);
@@ -4881,48 +5014,73 @@ body.config-drawer-open {
 }
 .github-star-split {
   display: inline-flex;
-  align-items: stretch;
-  border-radius: var(--radius-sm);
+  align-items: center;
+  height: 30px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  overflow: hidden;
+  transition: border-color 140ms ease, background-color 140ms ease;
+}
+.github-star-split:hover {
+  border-color: var(--border-strong);
 }
 .github-star-split .btn-github-star {
-  border-top-right-radius: 0;
-  border-bottom-right-radius: 0;
-  border-right: none;
-  padding: 4px 9px;
+  height: 100%;
+  min-height: 28px;
+  border: none;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+  padding: 0 9px;
   gap: 5px;
-  font-weight: 650;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--fg);
+}
+.github-star-split .btn-github-star:hover {
+  background: var(--surface-subtle);
 }
 .github-star-split .btn-github-star .star-svg {
-  width: 14px;
-  height: 14px;
+  width: 13.5px;
+  height: 13.5px;
   stroke: currentColor;
-  stroke-width: 2;
+  stroke-width: 1.9;
   fill: none;
   flex-shrink: 0;
-  transition: transform 0.18s ease, fill 0.18s ease;
+  color: var(--muted);
+  transition: transform 0.18s ease, fill 0.18s ease, color 0.18s ease;
 }
 .github-star-split .btn-github-star:hover .star-svg {
-  transform: scale(1.12);
+  transform: scale(1.1);
+  color: var(--fg);
 }
 .github-star-split .btn-github-star.is-starred {
   color: var(--warn-text);
   background: var(--warn-bg);
-  border-color: var(--warn-border);
 }
 .github-star-split .btn-github-star.is-starred .star-svg {
   fill: var(--warn);
   stroke: var(--warn);
+  color: var(--warn);
 }
 .btn-github-link {
   text-decoration: none;
-  padding: 4px 8px;
-  gap: 5px;
+  padding: 0 8px;
+  gap: 4px;
 }
 .github-star-split .btn-github-link {
-  border-top-left-radius: 0;
-  border-bottom-left-radius: 0;
+  height: 100%;
+  min-height: 28px;
+  border: none;
+  border-left: 1px solid var(--border);
+  border-radius: 0;
   background: var(--surface-subtle);
-  padding: 4px 7px;
+  box-shadow: none;
+  padding: 0 8px;
+}
+.github-star-split .btn-github-link:hover {
+  background: var(--surface-hover);
 }
 .btn-github-link svg {
   width: 14px;
@@ -5740,39 +5898,59 @@ main.container {
 }
 .cmd-top {
   display: flex;
-  gap: 14px;
-  align-items: flex-start;
+  gap: 20px;
+  align-items: center;
   justify-content: space-between;
   min-width: 0;
 }
 .cmd-copy {
   min-width: 0;
-  display: grid;
-  gap: 5px;
+  flex: 1 1 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
 }
 .cmd-badges {
   display: flex;
   gap: 6px;
   flex-wrap: wrap;
   align-items: center;
+  margin-bottom: 1px;
+}
+.cmd-badges .pill {
+  border-color: transparent;
+  padding: 2px 8px;
+  font-size: 11.5px;
+  font-weight: 600;
+  border-radius: 6px;
 }
 .cmd-headline {
-  font-size: 17px;
-  font-weight: 750;
-  letter-spacing: -0.01em;
+  font-size: 16.5px;
+  font-weight: 700;
+  letter-spacing: -0.015em;
+  line-height: 1.3;
   color: var(--fg);
 }
 .cmd-sub {
   font-size: 12.5px;
+  line-height: 1.45;
   color: var(--muted);
+}
+.cmd-hint {
+  font-size: 11.5px;
+  line-height: 1.4;
+  color: var(--dim);
+  text-align: left;
+  margin-top: 1px;
 }
 .cmd-actions {
   display: flex;
-  flex-direction: column;
-  align-items: flex-end;
-  gap: 6px;
+  flex-direction: row;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
   flex-shrink: 0;
-  max-width: 520px;
+  flex-wrap: wrap;
 }
 .cmd-actions-row {
   display: flex;
@@ -5780,6 +5958,61 @@ main.container {
   flex-wrap: wrap;
   justify-content: flex-end;
   align-items: center;
+}
+#cmdPrimaryRow {
+  order: 2;
+}
+#cmdExtraRow {
+  order: 1;
+  gap: 6px;
+  padding-right: 10px;
+  margin-right: 2px;
+  border-right: 1px solid var(--border);
+}
+.cmd-actions-row .btn-lg {
+  height: 34px;
+  min-height: 34px;
+  padding: 0 13px;
+  border-radius: 8px;
+  font-size: 12.5px;
+  font-weight: 600;
+}
+.cmd-actions-row.is-extra .btn {
+  height: 34px;
+  min-height: 34px;
+  padding: 0 11px;
+  border-radius: 8px;
+  font-size: 12.5px;
+  font-weight: 600;
+  box-shadow: none;
+}
+.cmd-actions-row.is-extra .btn.cmd-soft-accent {
+  background: var(--accent-bg);
+  color: var(--accent-text);
+  border-color: transparent;
+}
+.cmd-actions-row.is-extra .btn.cmd-soft-accent:hover:not(:disabled) {
+  background: var(--accent-border);
+  color: var(--accent-text);
+}
+.cmd-actions-row.is-extra .btn.cmd-soft-danger {
+  background: var(--danger-bg);
+  color: var(--danger-text);
+  border-color: transparent;
+}
+.cmd-actions-row.is-extra .btn.cmd-soft-danger:hover:not(:disabled) {
+  background: var(--danger-border);
+  color: var(--danger-text);
+}
+.cmd-actions-row.is-extra .btn.cmd-soft-warn {
+  background: var(--warn-bg);
+  color: var(--warn-text);
+  border-color: transparent;
+}
+.cmd-actions-row.is-extra .btn.cmd-soft-neutral {
+  background: var(--surface-subtle);
+  color: var(--fg);
+  border-color: transparent;
 }
 .cmd-more-wrap {
   position: relative;
@@ -5822,11 +6055,6 @@ main.container {
 .cmd-more-pop .btn.btn-ok {
   color: var(--ok-text);
   background: var(--ok-bg);
-}
-.cmd-hint {
-  font-size: 11.5px;
-  color: var(--muted);
-  text-align: right;
 }
 .stats {
   display: grid;
@@ -6971,6 +7199,31 @@ main.container {
   color: var(--dim);
 }
 
+@media (max-width: 1040px) {
+  .cmd-top {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 12px;
+  }
+  .cmd-actions {
+    flex-direction: row;
+    align-items: center;
+    justify-content: flex-start;
+    max-width: none;
+  }
+  #cmdPrimaryRow {
+    order: 1;
+    justify-content: flex-start;
+  }
+  #cmdExtraRow {
+    order: 2;
+    justify-content: flex-start;
+    border-right: none;
+    padding-right: 0;
+    margin-right: 0;
+  }
+}
+
 @media (max-width: 640px) {
   .acct-quota-grid,
   .acct-pol-grid,
@@ -6998,8 +7251,18 @@ main.container {
     font-size: 15.5px;
   }
   .cmd-actions {
+    flex-direction: column;
     align-items: stretch;
     max-width: none;
+  }
+  #cmdPrimaryRow {
+    order: 1;
+  }
+  #cmdExtraRow {
+    order: 2;
+    border-right: none;
+    padding-right: 0;
+    margin-right: 0;
   }
   .cmd-actions-row {
     justify-content: stretch;
@@ -7600,6 +7863,1689 @@ main.container {
   flex-wrap: wrap;
   font-size: 12px;
   color: var(--muted);
+}
+
+/* ===== 独立全屏 3-Tab「AI 用量与缓存观测台」（UI Studio 视觉精修版） ===== */
+#tokenUsageWorkbenchModal.modal-backdrop {
+  --tuw-bg: #f7f8fa;
+  --tuw-surface: #ffffff;
+  --tuw-surface-2: #f3f5f8;
+  --tuw-surface-hover: #eef1f6;
+  --tuw-border: rgba(15, 23, 42, 0.08);
+  --tuw-border-strong: rgba(15, 23, 42, 0.14);
+  --tuw-divider: rgba(15, 23, 42, 0.06);
+  --tuw-shadow-xs: 0 1px 2px rgba(15, 23, 42, 0.03);
+  --tuw-shadow-sm: 0 1px 3px rgba(15, 23, 42, 0.04), 0 6px 16px -8px rgba(15, 23, 42, 0.06);
+  --tuw-shadow-drawer: -12px 0 36px -12px rgba(15, 23, 42, 0.14);
+  --tuw-fg: #0f172a;
+  --tuw-fg-2: #334155;
+  --tuw-muted: #64748b;
+  --tuw-dim: #94a3b8;
+  --tuw-accent: #2563eb;
+  --tuw-accent-soft: rgba(37, 99, 235, 0.09);
+  --tuw-accent-text: #1d4ed8;
+  --tuw-c-read: #10b981;
+  --tuw-c-read-soft: rgba(16, 185, 129, 0.10);
+  --tuw-c-read-text: #047857;
+  --tuw-c-write: #8b7cf6;
+  --tuw-c-write-soft: rgba(139, 124, 246, 0.11);
+  --tuw-c-write-text: #6d28d9;
+  --tuw-c-input: #3b82f6;
+  --tuw-c-output: #38bdf8;
+  --tuw-c-reason: #f59e0b;
+  --tuw-c-line: #d97706;
+  --tuw-c-danger: #e11d48;
+  --tuw-c-danger-soft: rgba(225, 29, 72, 0.09);
+  --tuw-c-danger-text: #be123c;
+  --tuw-c-warn-soft: rgba(217, 119, 6, 0.10);
+  --tuw-c-warn-text: #b45309;
+  --tuw-track: rgba(15, 23, 42, 0.06);
+  --tuw-grid-line: rgba(15, 23, 42, 0.055);
+  --tuw-heat-0: #eef1f5;
+  --tuw-heat-1: #cceee1;
+  --tuw-heat-2: #7fdcb9;
+  --tuw-heat-3: #34c18e;
+  --tuw-heat-4: #059669;
+  --tuw-tooltip-bg: rgba(15, 23, 42, 0.94);
+  --tuw-tooltip-fg: #f8fafc;
+  --tuw-tooltip-muted: #94a3b8;
+  --tuw-scrim: rgba(15, 23, 42, 0.24);
+  position: fixed;
+  inset: 0;
+  z-index: 82;
+  background: var(--tuw-bg);
+  color: var(--tuw-fg);
+  padding: 0;
+  display: none;
+  flex-direction: column;
+  align-items: stretch;
+  justify-content: flex-start;
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+  overflow: hidden;
+  -webkit-font-smoothing: antialiased;
+}
+[data-theme="dark"] #tokenUsageWorkbenchModal.modal-backdrop {
+  --tuw-bg: #0a0d12;
+  --tuw-surface: #11161f;
+  --tuw-surface-2: #171e2a;
+  --tuw-surface-hover: #1e2736;
+  --tuw-border: rgba(255, 255, 255, 0.075);
+  --tuw-border-strong: rgba(255, 255, 255, 0.14);
+  --tuw-divider: rgba(255, 255, 255, 0.055);
+  --tuw-shadow-xs: 0 1px 2px rgba(0, 0, 0, 0.30);
+  --tuw-shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.35), 0 8px 24px -12px rgba(0, 0, 0, 0.55);
+  --tuw-shadow-drawer: -16px 0 44px -8px rgba(0, 0, 0, 0.65);
+  --tuw-fg: #f1f5f9;
+  --tuw-fg-2: #cbd5e1;
+  --tuw-muted: #8b9bb4;
+  --tuw-dim: #64748b;
+  --tuw-accent: #3b82f6;
+  --tuw-accent-soft: rgba(59, 130, 246, 0.16);
+  --tuw-accent-text: #93c5fd;
+  --tuw-c-read: #34d399;
+  --tuw-c-read-soft: rgba(52, 211, 153, 0.13);
+  --tuw-c-read-text: #6ee7b7;
+  --tuw-c-write: #a78bfa;
+  --tuw-c-write-soft: rgba(167, 139, 250, 0.14);
+  --tuw-c-write-text: #c4b5fd;
+  --tuw-c-input: #60a5fa;
+  --tuw-c-output: #7dd3fc;
+  --tuw-c-reason: #fbbf24;
+  --tuw-c-line: #f59e0b;
+  --tuw-c-danger: #fb7185;
+  --tuw-c-danger-soft: rgba(251, 113, 133, 0.14);
+  --tuw-c-danger-text: #fda4af;
+  --tuw-c-warn-soft: rgba(245, 158, 11, 0.14);
+  --tuw-c-warn-text: #fcd34d;
+  --tuw-track: rgba(255, 255, 255, 0.065);
+  --tuw-grid-line: rgba(255, 255, 255, 0.055);
+  --tuw-heat-0: #18202c;
+  --tuw-heat-1: #13392e;
+  --tuw-heat-2: #125c45;
+  --tuw-heat-3: #108b63;
+  --tuw-heat-4: #22c58b;
+  --tuw-tooltip-bg: rgba(17, 22, 31, 0.96);
+  --tuw-tooltip-fg: #f8fafc;
+  --tuw-tooltip-muted: #94a3b8;
+  --tuw-scrim: rgba(0, 0, 0, 0.48);
+}
+#tokenUsageWorkbenchModal.modal-backdrop.open {
+  display: flex;
+}
+#tokenUsageWorkbenchModal .btn {
+  height: 30px;
+  min-height: 30px;
+  padding: 0 11px;
+  border-radius: 7px;
+  border: 1px solid var(--tuw-border);
+  background: var(--tuw-surface);
+  color: var(--tuw-fg-2);
+  font-size: 12px;
+  font-weight: 550;
+  box-shadow: none;
+  transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease;
+}
+#tokenUsageWorkbenchModal .btn:hover:not(:disabled) {
+  background: var(--tuw-surface-2);
+  border-color: var(--tuw-border-strong);
+  color: var(--tuw-fg);
+}
+#tokenUsageWorkbenchModal .btn-ghost {
+  border-color: transparent;
+  background: transparent;
+  color: var(--tuw-muted);
+}
+#tokenUsageWorkbenchModal .btn-ghost:hover:not(:disabled) {
+  background: var(--tuw-surface-2);
+  border-color: transparent;
+  color: var(--tuw-fg);
+}
+#tokenUsageWorkbenchModal .btn-primary {
+  background: var(--tuw-fg);
+  color: var(--tuw-surface);
+  border-color: var(--tuw-fg);
+}
+#tokenUsageWorkbenchModal .btn-primary:hover:not(:disabled) {
+  opacity: 0.9;
+  background: var(--tuw-fg);
+  color: var(--tuw-surface);
+  border-color: var(--tuw-fg);
+}
+#tokenUsageWorkbenchModal .btn-danger {
+  background: var(--tuw-c-danger);
+  color: #ffffff;
+  border-color: var(--tuw-c-danger);
+}
+#tokenUsageWorkbenchModal .btn-warn {
+  background: var(--tuw-c-warn-soft);
+  color: var(--tuw-c-warn-text);
+  border-color: transparent;
+}
+#tokenUsageWorkbenchModal .btn.tuw-btn-active {
+  background: var(--tuw-accent-soft);
+  border-color: transparent;
+  color: var(--tuw-accent-text);
+}
+#tokenUsageWorkbenchModal .segmented {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px;
+  gap: 2px;
+  border-radius: 8px;
+  background: var(--tuw-surface-2);
+  border: 1px solid var(--tuw-border);
+}
+#tokenUsageWorkbenchModal .seg-btn {
+  border: none;
+  background: transparent;
+  color: var(--tuw-muted);
+  font-size: 12px;
+  font-weight: 550;
+  height: 26px;
+  min-height: 26px;
+  padding: 0 10px;
+  border-radius: 6px;
+  box-shadow: none;
+  transition: background-color 140ms ease, color 140ms ease;
+}
+#tokenUsageWorkbenchModal .seg-btn:hover {
+  color: var(--tuw-fg);
+}
+#tokenUsageWorkbenchModal .seg-btn.active {
+  background: var(--tuw-surface);
+  color: var(--tuw-fg);
+  font-weight: 650;
+  box-shadow: var(--tuw-shadow-xs);
+}
+
+/* 顶部一体式轻量导航栏（Linear / Vercel 下划线式 3-Tab） */
+.tuw-topbar {
+  flex: 0 0 auto;
+  background: var(--tuw-surface);
+  border-bottom: 1px solid var(--tuw-border);
+  z-index: 6;
+}
+.tuw-topbar-inner {
+  max-width: 1360px;
+  width: 100%;
+  min-height: 52px;
+  margin: 0 auto;
+  padding: 0 24px;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+  align-items: center;
+  gap: 16px;
+}
+.tuw-top-left {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+.tuw-back-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 30px;
+  padding: 0 10px;
+  border-radius: 7px;
+  border: 1px solid var(--tuw-border);
+  background: transparent;
+  color: var(--tuw-muted);
+  font-size: 12px;
+  font-weight: 550;
+  cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
+  transition: background-color 140ms ease, color 140ms ease, border-color 140ms ease;
+}
+.tuw-back-btn:hover {
+  background: var(--tuw-surface-2);
+  color: var(--tuw-fg);
+  border-color: var(--tuw-border-strong);
+}
+.tuw-v-sep {
+  width: 1px;
+  height: 16px;
+  background: var(--tuw-border-strong);
+  flex-shrink: 0;
+}
+.tuw-title-wrap {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.tuw-title {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 650;
+  letter-spacing: -0.015em;
+  color: var(--tuw-fg);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.tuw-live-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 550;
+  color: var(--tuw-muted);
+  background: var(--tuw-surface-2);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.tuw-live-badge.is-live {
+  color: var(--tuw-c-read-text);
+  background: var(--tuw-c-read-soft);
+}
+.tuw-live-badge.is-loading {
+  color: var(--tuw-accent-text);
+  background: var(--tuw-accent-soft);
+}
+.tuw-live-badge.is-warn {
+  color: var(--tuw-c-warn-text);
+  background: var(--tuw-c-warn-soft);
+}
+.tuw-live-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+}
+.tuw-view-tabs {
+  display: inline-flex;
+  align-items: stretch;
+  gap: 4px;
+  height: 52px;
+  justify-self: center;
+}
+.tuw-view-tab {
+  position: relative;
+  border: none;
+  background: transparent;
+  color: var(--tuw-muted);
+  font-size: 13px;
+  font-weight: 550;
+  padding: 0 14px;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  white-space: nowrap;
+  transition: color 140ms ease;
+}
+.tuw-view-tab:hover {
+  color: var(--tuw-fg);
+}
+.tuw-view-tab.active {
+  color: var(--tuw-fg);
+  font-weight: 650;
+}
+.tuw-view-tab.active::after {
+  content: "";
+  position: absolute;
+  left: 10px;
+  right: 10px;
+  bottom: 0;
+  height: 2px;
+  border-radius: 2px 2px 0 0;
+  background: var(--tuw-fg);
+}
+.tuw-tab-count {
+  font-size: 11px;
+  font-weight: 600;
+  padding: 0 6px;
+  height: 18px;
+  line-height: 18px;
+  border-radius: 999px;
+  background: var(--tuw-surface-2);
+  color: var(--tuw-muted);
+}
+.tuw-view-tab.active .tuw-tab-count {
+  background: var(--tuw-accent-soft);
+  color: var(--tuw-accent-text);
+}
+.tuw-top-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+  flex-wrap: nowrap;
+}
+
+/* 轻盈二级筛选栏 */
+.tuw-toolbar {
+  flex: 0 0 auto;
+  background: var(--tuw-bg);
+  border-bottom: 1px solid var(--tuw-border);
+  z-index: 5;
+}
+.tuw-toolbar-inner {
+  max-width: 1360px;
+  width: 100%;
+  margin: 0 auto;
+  padding: 10px 24px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.tuw-filter-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+.tuw-select {
+  height: 30px;
+  padding: 0 26px 0 10px;
+  border-radius: 7px;
+  border: 1px solid var(--tuw-border);
+  background: var(--tuw-surface);
+  color: var(--tuw-fg-2);
+  font-size: 12px;
+  font-weight: 550;
+  cursor: pointer;
+  outline: none;
+  max-width: 190px;
+}
+.tuw-select:hover,
+.tuw-select:focus {
+  border-color: var(--tuw-border-strong);
+  color: var(--tuw-fg);
+}
+.tuw-model-chip {
+  display: none;
+  align-items: center;
+  gap: 6px;
+  height: 26px;
+  padding: 0 9px;
+  border-radius: 999px;
+  background: var(--tuw-accent-soft);
+  color: var(--tuw-accent-text);
+  font-size: 11.5px;
+  font-weight: 600;
+  max-width: 280px;
+}
+.tuw-model-chip.show {
+  display: inline-flex;
+}
+.tuw-model-chip-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.tuw-model-chip-clear {
+  border: none;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+  padding: 0;
+  font-size: 13px;
+  line-height: 1;
+}
+.tuw-storage-meta {
+  font-size: 11.5px;
+  color: var(--tuw-muted);
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+/* 折叠清理预演条与远端同步提示 */
+.tuw-prune-bar {
+  display: none;
+  flex: 0 0 auto;
+  background: var(--tuw-surface);
+  border-bottom: 1px solid var(--tuw-border);
+}
+.tuw-prune-bar.open {
+  display: block;
+}
+.tuw-prune-inner {
+  max-width: 1360px;
+  margin: 0 auto;
+  padding: 10px 24px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.tuw-prune-left {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+  font-size: 12px;
+  color: var(--tuw-fg-2);
+}
+.tuw-prune-stats {
+  color: var(--tuw-muted);
+  font-weight: 550;
+}
+.tuw-prune-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+  font-size: 12px;
+  color: var(--tuw-fg-2);
+}
+.tuw-prune-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.tuw-remote-alert {
+  display: none;
+  flex: 0 0 auto;
+  background: var(--tuw-c-warn-soft);
+  border-bottom: 1px solid var(--tuw-border);
+}
+.tuw-remote-alert.show {
+  display: block;
+}
+.tuw-remote-alert-inner {
+  max-width: 1360px;
+  margin: 0 auto;
+  padding: 8px 24px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  font-size: 12px;
+  color: var(--tuw-c-warn-text);
+}
+
+/* 单一纵向滚动主画布 */
+.tuw-main {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  -webkit-overflow-scrolling: touch;
+}
+.tuw-container {
+  max-width: 1360px;
+  width: 100%;
+  margin: 0 auto;
+  padding: 20px 24px 38px;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+.tuw-view-pane {
+  display: none;
+  flex-direction: column;
+  gap: 16px;
+}
+.tuw-view-pane.active {
+  display: flex;
+}
+
+/* 一体式 5 栏精密指标带（单卡 1px 细竖分隔，彻底告别碎片盒子和塑料胶囊） */
+.tuw-kpi-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) minmax(0, 1fr) minmax(0, 1fr) minmax(0, 1.24fr);
+  background: var(--tuw-surface);
+  border: 1px solid var(--tuw-border);
+  border-radius: 14px;
+  box-shadow: var(--tuw-shadow-sm);
+  overflow: hidden;
+}
+.tuw-kpi-card {
+  padding: 16px 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+  position: relative;
+  transition: background-color 140ms ease;
+}
+.tuw-kpi-card + .tuw-kpi-card {
+  border-left: 1px solid var(--tuw-divider);
+}
+.tuw-kpi-card:hover {
+  background: var(--tuw-surface-2);
+}
+.tuw-kpi-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+.tuw-kpi-label {
+  font-size: 12px;
+  font-weight: 550;
+  color: var(--tuw-muted);
+  white-space: nowrap;
+}
+.tuw-kpi-tag {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--tuw-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.tuw-kpi-tag.is-ok {
+  color: var(--tuw-c-read-text);
+}
+.tuw-kpi-tag.is-accent {
+  color: var(--tuw-accent-text);
+}
+.tuw-kpi-tag.is-warn {
+  color: var(--tuw-c-warn-text);
+}
+.tuw-kpi-val {
+  font-size: 27px;
+  font-weight: 700;
+  letter-spacing: -0.03em;
+  line-height: 1.1;
+  color: var(--tuw-fg);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.tuw-kpi-val.is-ok {
+  color: var(--tuw-c-read-text);
+}
+.tuw-kpi-val.is-accent {
+  color: var(--tuw-fg);
+}
+.tuw-kpi-val.is-warn {
+  color: var(--tuw-c-warn-text);
+}
+.tuw-kpi-unit {
+  font-size: 13px;
+  font-weight: 550;
+  color: var(--tuw-muted);
+  margin-left: 3px;
+  letter-spacing: 0;
+}
+.tuw-kpi-sub {
+  font-size: 11.5px;
+  color: var(--tuw-muted);
+  line-height: 1.4;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-variant-numeric: tabular-nums;
+}
+
+/* 克制单行低命中轻提示条（34px 轻盈提醒，不打断首屏视觉） */
+.tuw-low-cache-banner {
+  display: none;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 8px 14px;
+  border-radius: 10px;
+  background: var(--tuw-surface);
+  border: 1px solid var(--tuw-border);
+  font-size: 12px;
+  color: var(--tuw-fg-2);
+}
+.tuw-low-cache-banner.show {
+  display: flex;
+}
+.tuw-low-cache-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.tuw-low-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--tuw-c-line);
+  flex-shrink: 0;
+}
+.tuw-low-cache-chips {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.tuw-low-chip {
+  border: none;
+  background: var(--tuw-c-warn-soft);
+  color: var(--tuw-c-warn-text);
+  font-size: 11.5px;
+  font-weight: 600;
+  padding: 3px 9px;
+  border-radius: 6px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: filter 140ms ease;
+}
+.tuw-low-chip:hover {
+  filter: brightness(0.95);
+}
+
+/* 统一极简卡片容器 */
+.tuw-card {
+  background: var(--tuw-surface);
+  border: 1px solid var(--tuw-border);
+  border-radius: 14px;
+  box-shadow: var(--tuw-shadow-sm);
+  padding: 18px 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  min-width: 0;
+}
+.tuw-card-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.tuw-card-title-group {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.tuw-card-title {
+  font-size: 14px;
+  font-weight: 650;
+  letter-spacing: -0.015em;
+  color: var(--tuw-fg);
+}
+.tuw-card-sub {
+  font-size: 12px;
+  color: var(--tuw-muted);
+}
+.tuw-card-controls {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.tuw-legend-row {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  flex-wrap: wrap;
+  margin-top: 6px;
+}
+.tuw-legend-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11.5px;
+  color: var(--tuw-muted);
+}
+.tuw-swatch {
+  width: 8px;
+  height: 8px;
+  border-radius: 2px;
+  flex-shrink: 0;
+  display: inline-block;
+}
+.tuw-swatch.is-line {
+  width: 14px;
+  height: 2.5px;
+  border-radius: 99px;
+}
+
+/* 交互式平滑双轴 SVG 趋势图 */
+.tuw-chart-wrap {
+  position: relative;
+  width: 100%;
+  min-height: 210px;
+}
+.tuw-trend-svg {
+  width: 100%;
+  height: auto;
+  display: block;
+  overflow: visible;
+}
+.tuw-svg-grid {
+  stroke: var(--tuw-grid-line);
+  stroke-dasharray: 3 4;
+  stroke-width: 1;
+}
+.tuw-svg-axis-label {
+  fill: var(--tuw-dim);
+  font-size: 10.5px;
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+.tuw-svg-hover-band {
+  fill: transparent;
+  transition: fill 120ms ease;
+}
+.tuw-svg-hover-band.active {
+  fill: var(--tuw-surface-2);
+}
+.tuw-svg-guide {
+  stroke: var(--tuw-border-strong);
+  stroke-dasharray: 3 3;
+  stroke-width: 1;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 100ms ease;
+}
+.tuw-svg-guide.active {
+  opacity: 1;
+}
+.tuw-svg-hit-col {
+  fill: transparent;
+  cursor: crosshair;
+}
+.tuw-chart-empty {
+  height: 200px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  color: var(--tuw-dim);
+  font-size: 12.5px;
+  border: 1px dashed var(--tuw-border-strong);
+  border-radius: 10px;
+}
+
+/* 双列分析区：均衡 1 : 1.08 细环 Donut + 近 26 周（半年）1:1 像素热力图 */
+.tuw-viz-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.08fr);
+  gap: 16px;
+}
+.tuw-donut-body {
+  display: grid;
+  grid-template-columns: 154px minmax(0, 1fr);
+  align-items: center;
+  gap: 18px;
+  flex: 1;
+}
+.tuw-donut-svg-box {
+  position: relative;
+  width: 150px;
+  height: 150px;
+  margin: 0 auto;
+  flex-shrink: 0;
+}
+.tuw-donut-svg {
+  width: 150px;
+  height: 150px;
+  display: block;
+}
+.tuw-donut-seg {
+  cursor: pointer;
+  transition: opacity 150ms ease, stroke-width 150ms ease;
+}
+.tuw-donut-center {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  pointer-events: none;
+  text-align: center;
+  padding: 0 18px;
+}
+.tuw-donut-center-val {
+  font-size: 21px;
+  font-weight: 700;
+  letter-spacing: -0.025em;
+  color: var(--tuw-fg);
+  font-variant-numeric: tabular-nums;
+}
+.tuw-donut-center-sub {
+  font-size: 11px;
+  color: var(--tuw-muted);
+  margin-top: 2px;
+}
+.tuw-donut-legend {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+.tuw-donut-row {
+  border: none;
+  background: transparent;
+  padding: 5px 8px;
+  border-radius: 8px;
+  cursor: pointer;
+  text-align: left;
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  transition: background-color 140ms ease;
+}
+.tuw-donut-row:hover,
+.tuw-donut-row.is-hover,
+.tuw-donut-row.is-active {
+  background: var(--tuw-surface-2);
+}
+.tuw-donut-row.is-active {
+  box-shadow: inset 0 0 0 1px var(--tuw-border-strong);
+}
+.tuw-donut-row-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  min-width: 0;
+}
+.tuw-donut-name {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--tuw-fg);
+}
+.tuw-donut-name-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.tuw-donut-pct {
+  font-size: 12px;
+  font-weight: 650;
+  color: var(--tuw-fg);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.tuw-donut-bar-track {
+  height: 3px;
+  border-radius: 99px;
+  background: var(--tuw-track);
+  overflow: hidden;
+}
+.tuw-donut-bar-fill {
+  height: 100%;
+  border-radius: 99px;
+}
+.tuw-donut-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11px;
+  color: var(--tuw-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+/* 26 周（半年）像素级 1:1 日历热力图（杜绝 viewBox 拉伸失真与撑高行高） */
+.tuw-heat-wrap {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 10px;
+  min-width: 0;
+}
+.tuw-heat-scroll {
+  width: 100%;
+  overflow-x: auto;
+  overflow-y: hidden;
+  -webkit-overflow-scrolling: touch;
+}
+.tuw-heat-svg {
+  display: block;
+  max-width: none;
+}
+.tuw-heat-cell {
+  cursor: pointer;
+  transition: opacity 120ms ease;
+}
+.tuw-heat-cell:hover {
+  stroke: var(--tuw-fg);
+  stroke-width: 1.4;
+}
+.tuw-heat-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  font-size: 11.5px;
+  color: var(--tuw-muted);
+}
+.tuw-heat-scale {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
+  color: var(--tuw-muted);
+}
+.tuw-heat-box {
+  width: 10px;
+  height: 10px;
+  border-radius: 2.5px;
+  display: inline-block;
+}
+
+/* 底部双卡：Token 构成 & 首字加速对比 */
+.tuw-bottom-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
+}
+.tuw-seg-bar {
+  display: flex;
+  height: 8px;
+  border-radius: 99px;
+  overflow: hidden;
+  background: var(--tuw-track);
+}
+.tuw-seg-part {
+  height: 100%;
+  min-width: 2px;
+}
+.tuw-mix-list {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px 20px;
+}
+.tuw-mix-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+}
+.tuw-mix-k {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  color: var(--tuw-muted);
+}
+.tuw-mix-v {
+  font-weight: 600;
+  color: var(--tuw-fg);
+  font-variant-numeric: tabular-nums;
+}
+.tuw-ttft-rows {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.tuw-ttft-row {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.tuw-ttft-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+}
+.tuw-ttft-track {
+  height: 7px;
+  border-radius: 99px;
+  background: var(--tuw-track);
+  overflow: hidden;
+}
+.tuw-ttft-fill {
+  height: 100%;
+  border-radius: 99px;
+}
+.tuw-ttft-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  font-size: 11.5px;
+  color: var(--tuw-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+/* 极简无边框微标签（彻底取代花哨塑料描边胶囊） */
+.tuw-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 20px;
+  padding: 0 7px;
+  border-radius: 5px;
+  font-size: 11px;
+  font-weight: 600;
+  background: var(--tuw-surface-2);
+  color: var(--tuw-fg-2);
+  white-space: nowrap;
+}
+.tuw-badge.ok {
+  background: var(--tuw-c-read-soft);
+  color: var(--tuw-c-read-text);
+}
+.tuw-badge.purple {
+  background: var(--tuw-c-write-soft);
+  color: var(--tuw-c-write-text);
+}
+.tuw-badge.accent {
+  background: var(--tuw-accent-soft);
+  color: var(--tuw-accent-text);
+}
+.tuw-badge.warn {
+  background: var(--tuw-c-warn-soft);
+  color: var(--tuw-c-warn-text);
+}
+.tuw-badge.danger {
+  background: var(--tuw-c-danger-soft);
+  color: var(--tuw-c-danger-text);
+}
+
+/* Tab 2：模型对比、机器槽位遥测卡 & 协议分布 */
+.tuw-breakdown-bottom {
+  display: grid;
+  grid-template-columns: minmax(0, 7fr) minmax(0, 5fr);
+  gap: 16px;
+}
+.tuw-slot-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
+  gap: 12px;
+}
+.tuw-slot-card {
+  border: 1px solid var(--tuw-border);
+  border-radius: 12px;
+  background: var(--tuw-bg);
+  padding: 14px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  cursor: pointer;
+  text-align: left;
+  width: 100%;
+  transition: border-color 140ms ease, background-color 140ms ease;
+}
+.tuw-slot-card:hover {
+  border-color: var(--tuw-border-strong);
+  background: var(--tuw-surface-2);
+}
+.tuw-slot-card.is-active {
+  border-color: var(--tuw-accent);
+  background: var(--tuw-accent-soft);
+}
+.tuw-slot-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.tuw-slot-title {
+  font-size: 13.5px;
+  font-weight: 650;
+  color: var(--tuw-fg);
+}
+.tuw-slot-metrics {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px 14px;
+}
+.tuw-slot-kv {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.tuw-slot-kv span {
+  font-size: 11px;
+  color: var(--tuw-muted);
+}
+.tuw-slot-kv strong {
+  font-size: 14.5px;
+  font-weight: 700;
+  color: var(--tuw-fg);
+  font-variant-numeric: tabular-nums;
+}
+.tuw-slot-kv-sub {
+  font-size: 11px;
+  font-weight: 550;
+  color: var(--tuw-muted);
+  font-variant-numeric: tabular-nums;
+}
+.tuw-proto-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.tuw-proto-row {
+  border: 1px solid transparent;
+  background: transparent;
+  border-radius: 10px;
+  padding: 8px 10px;
+  cursor: pointer;
+  text-align: left;
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  transition: background-color 140ms ease, border-color 140ms ease;
+}
+.tuw-proto-row:hover {
+  background: var(--tuw-surface-2);
+}
+.tuw-proto-row.is-active {
+  background: var(--tuw-accent-soft);
+  border-color: var(--tuw-border-strong);
+}
+.tuw-proto-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12.5px;
+  color: var(--tuw-fg);
+}
+.tuw-proto-sub {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11px;
+  color: var(--tuw-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+/* Tab 3：请求日志专业筛选条与不透明冻结表头表格 */
+.tuw-log-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  background: var(--tuw-surface);
+  border: 1px solid var(--tuw-border);
+  border-radius: 12px;
+  padding: 10px 12px;
+  box-shadow: var(--tuw-shadow-xs);
+}
+.tuw-search-wrap {
+  position: relative;
+  flex: 1 1 220px;
+  max-width: 300px;
+  min-width: 180px;
+}
+.tuw-search-wrap .icon {
+  position: absolute;
+  left: 10px;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 14px;
+  height: 14px;
+  color: var(--tuw-dim);
+  pointer-events: none;
+}
+.tuw-search-input {
+  width: 100%;
+  height: 32px;
+  padding: 0 12px 0 30px;
+  border-radius: 7px;
+  border: 1px solid var(--tuw-border);
+  background: var(--tuw-bg);
+  color: var(--tuw-fg);
+  font-size: 12.5px;
+  outline: none;
+}
+.tuw-search-input:focus {
+  border-color: var(--tuw-accent);
+  background: var(--tuw-surface);
+}
+.tuw-status-pills {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+.tuw-status-pill {
+  border: none;
+  background: transparent;
+  color: var(--tuw-muted);
+  font-size: 12px;
+  font-weight: 550;
+  height: 28px;
+  padding: 0 10px;
+  border-radius: 6px;
+  cursor: pointer;
+  transition: background-color 140ms ease, color 140ms ease;
+}
+.tuw-status-pill:hover {
+  background: var(--tuw-surface-2);
+  color: var(--tuw-fg);
+}
+.tuw-status-pill.active {
+  background: var(--tuw-fg);
+  color: var(--tuw-surface);
+  font-weight: 600;
+}
+.tuw-table-wrap {
+  width: 100%;
+  max-height: clamp(320px, 56vh, 660px);
+  overflow: auto;
+  border: 1px solid var(--tuw-border);
+  border-radius: 12px;
+  background: var(--tuw-surface);
+  box-shadow: var(--tuw-shadow-sm);
+}
+.tuw-table-wrap.is-compact {
+  max-height: none;
+  overflow-x: auto;
+  overflow-y: visible;
+  box-shadow: none;
+}
+.tuw-table {
+  width: 100%;
+  border-collapse: separate;
+  border-spacing: 0;
+  font-size: 12.5px;
+}
+.tuw-table thead th {
+  position: sticky;
+  top: 0;
+  z-index: 3;
+  background: var(--surface-subtle);
+  color: var(--tuw-muted);
+  font-size: 11.5px;
+  font-weight: 600;
+  text-align: left;
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--tuw-border);
+  white-space: nowrap;
+}
+.tuw-table thead th.is-right,
+.tuw-table td.is-right {
+  text-align: right;
+}
+.tuw-table thead th.is-sortable {
+  cursor: pointer;
+  user-select: none;
+}
+.tuw-table thead th.is-sortable:hover {
+  color: var(--tuw-fg);
+}
+.tuw-sort-ind {
+  font-size: 10.5px;
+  color: var(--tuw-accent-text);
+  margin-left: 2px;
+}
+.tuw-table td {
+  padding: 11px 14px;
+  border-bottom: 1px solid var(--tuw-divider);
+  color: var(--tuw-fg);
+  vertical-align: middle;
+}
+.tuw-table tbody tr:last-child td {
+  border-bottom: none;
+}
+.tuw-table tbody tr.tuw-log-row {
+  cursor: pointer;
+  transition: background-color 110ms ease;
+}
+.tuw-table tbody tr.tuw-log-row:hover td {
+  background: var(--tuw-surface-2);
+}
+.tuw-table tbody tr.tuw-log-row.is-selected td {
+  background: var(--tuw-accent-soft);
+}
+.tuw-cell-main {
+  font-weight: 600;
+  color: var(--tuw-fg);
+  line-height: 1.35;
+}
+.tuw-cell-sub {
+  font-size: 11px;
+  color: var(--tuw-muted);
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+  margin-top: 3px;
+}
+.tuw-model-cell {
+  max-width: 240px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.tuw-hit-bar-wrap {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  font-variant-numeric: tabular-nums;
+}
+.tuw-hit-track {
+  display: inline-block;
+  width: 56px;
+  height: 5px;
+  border-radius: 99px;
+  background: var(--tuw-track);
+  overflow: hidden;
+  flex-shrink: 0;
+}
+.tuw-hit-fill {
+  display: block;
+  height: 100%;
+  border-radius: 99px;
+}
+.tuw-mini-bar {
+  display: inline-flex;
+  width: 78px;
+  height: 4px;
+  border-radius: 99px;
+  overflow: hidden;
+  background: var(--tuw-track);
+  margin-top: 4px;
+}
+.tuw-pager {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  font-size: 12px;
+  color: var(--tuw-muted);
+}
+.tuw-pager-btns {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.tuw-privacy-note {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11.5px;
+  color: var(--tuw-dim);
+}
+
+/* 空态引导卡 */
+.tuw-empty-state {
+  display: none;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  padding: 56px 24px;
+  gap: 12px;
+  background: var(--tuw-surface);
+  border: 1px solid var(--tuw-border);
+  border-radius: 14px;
+  box-shadow: var(--tuw-shadow-sm);
+}
+.tuw-empty-state.show {
+  display: flex;
+}
+.tuw-empty-icon {
+  width: 44px;
+  height: 44px;
+  border-radius: 12px;
+  background: var(--tuw-surface-2);
+  color: var(--tuw-muted);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.tuw-empty-title {
+  font-size: 15px;
+  font-weight: 650;
+  color: var(--tuw-fg);
+}
+.tuw-empty-desc {
+  max-width: 480px;
+  font-size: 12.5px;
+  color: var(--tuw-muted);
+  line-height: 1.55;
+}
+.tuw-empty-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-top: 4px;
+}
+
+/* 右侧精致滑出详情抽屉（无厚灰盒嵌套 + 刻度标尺瀑布条） */
+.tuw-drawer-scrim {
+  position: fixed;
+  inset: 0;
+  background: var(--tuw-scrim);
+  z-index: 88;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 200ms ease;
+}
+.tuw-drawer-scrim.open {
+  opacity: 1;
+  pointer-events: auto;
+}
+.tuw-detail-drawer {
+  position: fixed;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  width: 440px;
+  max-width: 100%;
+  background: var(--tuw-surface);
+  border-left: 1px solid var(--tuw-border);
+  box-shadow: var(--tuw-shadow-drawer);
+  z-index: 90;
+  display: flex;
+  flex-direction: column;
+  transform: translateX(100%);
+  transition: transform 240ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+.tuw-detail-drawer.open {
+  transform: translateX(0);
+}
+.tuw-drawer-head {
+  padding: 16px 20px;
+  border-bottom: 1px solid var(--tuw-border);
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+.tuw-drawer-title {
+  font-size: 14.5px;
+  font-weight: 700;
+  color: var(--tuw-fg);
+  word-break: break-all;
+}
+.tuw-drawer-body {
+  flex: 1 1 auto;
+  overflow-y: auto;
+  padding: 18px 20px 26px;
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+.tuw-drawer-section {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding-bottom: 16px;
+  border-bottom: 1px solid var(--tuw-divider);
+}
+.tuw-drawer-section:last-of-type {
+  border-bottom: none;
+  padding-bottom: 0;
+}
+.tuw-drawer-sec-title {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11.5px;
+  font-weight: 650;
+  letter-spacing: 0.03em;
+  color: var(--tuw-muted);
+}
+.tuw-meta-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px 16px;
+}
+.tuw-meta-kv {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.tuw-meta-kv span {
+  font-size: 11px;
+  color: var(--tuw-muted);
+}
+.tuw-meta-kv strong {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--tuw-fg);
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.tuw-token-rows {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  font-size: 12px;
+}
+.tuw-token-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+.tuw-wf-ruler {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 10.5px;
+  color: var(--tuw-dim);
+  font-variant-numeric: tabular-nums;
+}
+.tuw-waterfall-bar {
+  display: flex;
+  height: 10px;
+  border-radius: 99px;
+  overflow: hidden;
+  background: var(--tuw-track);
+}
+.tuw-wf-ttft {
+  background: var(--tuw-c-line);
+  height: 100%;
+}
+.tuw-wf-decode {
+  background: var(--tuw-c-input);
+  height: 100%;
+}
+
+/* 悬浮暗色卡片 Tooltip */
+.tuw-tooltip {
+  position: fixed;
+  z-index: 96;
+  pointer-events: none;
+  background: var(--tuw-tooltip-bg);
+  color: var(--tuw-tooltip-fg);
+  border-radius: 10px;
+  padding: 10px 12px;
+  min-width: 204px;
+  font-size: 11.5px;
+  box-shadow: 0 12px 30px -8px rgba(0, 0, 0, 0.38);
+  opacity: 0;
+  transform: translateY(4px);
+  transition: opacity 120ms ease, transform 120ms ease;
+}
+.tuw-tooltip.show {
+  opacity: 1;
+  transform: translateY(0);
+}
+.tuw-tt-title {
+  font-weight: 650;
+  margin-bottom: 5px;
+  color: var(--tuw-tooltip-fg);
+  font-family: var(--font-mono);
+}
+.tuw-tt-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  margin-top: 4px;
+}
+.tuw-tt-k {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--tuw-tooltip-muted);
+}
+.tuw-tt-v {
+  font-weight: 600;
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  color: var(--tuw-tooltip-fg);
+}
+
+/* 设置弹窗中受限禁用行清晰视觉提示 */
+.checkbox-row.is-sub-disabled {
+  opacity: 0.62;
+}
+
+@media (max-width: 1120px) {
+  .tuw-topbar-inner {
+    grid-template-columns: minmax(0, 1fr) auto;
+    padding: 8px 16px 0;
+  }
+  .tuw-view-tabs {
+    grid-column: 1 / -1;
+    order: 3;
+    height: 42px;
+    justify-self: stretch;
+    justify-content: center;
+  }
+  .tuw-kpi-grid {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+  .tuw-kpi-card:nth-child(4) {
+    border-left: none;
+    border-top: 1px solid var(--tuw-divider);
+  }
+  .tuw-kpi-card:nth-child(5) {
+    border-top: 1px solid var(--tuw-divider);
+  }
+  .tuw-viz-grid,
+  .tuw-bottom-grid,
+  .tuw-breakdown-bottom {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .tuw-detail-drawer,
+  .tuw-drawer-scrim,
+  .tuw-tooltip,
+  .tuw-view-tab,
+  .tuw-back-btn {
+    transition: none !important;
+  }
 }
 
 @media (max-width: 768px) {
@@ -8913,9 +10859,6 @@ main.container {
   }
 
   /* 15. 抢占耗时历史弹窗移动端紧凑适配 */
-  #btnOpenTimingHistory {
-    display: none;
-  }
   #timingHistoryModal .th-modal-header {
     flex-direction: column;
     align-items: stretch;
@@ -8989,6 +10932,197 @@ main.container {
   }
   .th-time-cell {
     align-items: flex-start;
+  }
+
+  /* 16. AI 用量与缓存观测台移动端紧凑适配 */
+  #tokenUsageWorkbenchModal.modal-backdrop {
+    align-items: stretch;
+    justify-content: flex-start;
+    padding: 0;
+    overflow-y: auto;
+    overflow-x: hidden;
+    -webkit-overflow-scrolling: touch;
+  }
+  .tuw-topbar {
+    position: sticky;
+    top: 0;
+    z-index: 12;
+  }
+  .tuw-toolbar {
+    position: static;
+  }
+  .tuw-main {
+    flex: 0 0 auto;
+    overflow: visible;
+  }
+  .tuw-topbar-inner {
+    grid-template-columns: minmax(0, 1fr);
+    padding: calc(6px + env(safe-area-inset-top, 0px)) 12px 0;
+    gap: 6px;
+  }
+  .tuw-top-left {
+    justify-content: space-between;
+  }
+  .tuw-v-sep {
+    display: none;
+  }
+  .tuw-title {
+    font-size: 13.5px;
+  }
+  .tuw-top-actions {
+    justify-content: flex-start;
+    overflow-x: auto;
+    padding-bottom: 4px;
+  }
+  .tuw-view-tabs {
+    width: 100%;
+    height: 40px;
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+  .tuw-view-tab {
+    justify-content: center;
+    padding: 0 6px;
+    font-size: 12px;
+  }
+  .tuw-toolbar-inner {
+    padding: 8px 12px;
+    gap: 8px;
+  }
+  .tuw-filter-left {
+    width: 100%;
+  }
+  .tuw-filter-left .segmented {
+    width: 100%;
+    display: grid;
+    grid-template-columns: repeat(5, minmax(0, 1fr));
+  }
+  .tuw-filter-left .seg-btn {
+    justify-content: center;
+    padding: 0 4px;
+    font-size: 11.5px;
+  }
+  .tuw-storage-meta {
+    font-size: 11px;
+  }
+  .tuw-prune-inner,
+  .tuw-remote-alert-inner {
+    padding-left: 12px;
+    padding-right: 12px;
+  }
+  .tuw-container {
+    padding: 12px 12px calc(24px + env(safe-area-inset-bottom, 0px));
+    gap: 12px;
+  }
+  .tuw-kpi-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .tuw-kpi-card {
+    padding: 12px 14px;
+    gap: 4px;
+  }
+  .tuw-kpi-card:nth-child(odd) {
+    border-left: none;
+  }
+  .tuw-kpi-card:nth-child(n+3) {
+    border-top: 1px solid var(--tuw-divider);
+  }
+  .tuw-kpi-card:last-child:nth-child(odd) {
+    grid-column: 1 / -1;
+    border-left: none;
+  }
+  .tuw-kpi-head {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 2px;
+  }
+  .tuw-kpi-val {
+    font-size: 21px;
+  }
+  .tuw-kpi-sub {
+    white-space: normal;
+    overflow: visible;
+    text-overflow: clip;
+  }
+  .tuw-card {
+    padding: 14px;
+  }
+  .tuw-donut-body,
+  .tuw-mix-list {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .tuw-log-toolbar {
+    padding: 10px 11px;
+  }
+  .tuw-search-wrap {
+    max-width: none;
+    min-width: 100%;
+  }
+  .tuw-table-wrap {
+    max-height: none;
+    overflow: visible;
+    border: none;
+    background: transparent;
+    box-shadow: none;
+  }
+  .tuw-table thead {
+    display: none;
+  }
+  .tuw-table,
+  .tuw-table tbody,
+  .tuw-table tr,
+  .tuw-table td {
+    display: block;
+    width: 100%;
+  }
+  .tuw-table tbody {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .tuw-table tbody tr.tuw-log-row {
+    background: var(--tuw-surface);
+    border: 1px solid var(--tuw-border);
+    border-radius: 12px;
+    padding: 10px 12px;
+  }
+  .tuw-table td {
+    border-bottom: none;
+    padding: 3px 0;
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 10px;
+    text-align: right;
+  }
+  .tuw-table td::before {
+    content: attr(data-label);
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--tuw-dim);
+    text-align: left;
+    flex-shrink: 0;
+  }
+  .tuw-model-cell {
+    max-width: 210px;
+  }
+  .tuw-detail-drawer {
+    top: auto;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    width: 100%;
+    max-height: 88vh;
+    border-left: none;
+    border-top: 1px solid var(--tuw-border-strong);
+    border-radius: 18px 18px 0 0;
+    transform: translateY(100%);
+  }
+  .tuw-detail-drawer.open {
+    transform: translateY(0);
+  }
+  .tuw-drawer-body {
+    padding-bottom: calc(18px + env(safe-area-inset-bottom, 0px));
   }
 }
 
@@ -9101,12 +11235,16 @@ main.container {
         <button type="button" class="top-pill mobile-only-inline mono" id="mobTopBalancePill" title="查看账号与算力余额">CU --</button>
         <button type="button" class="btn btn-primary btn-sm mobile-only-inline" id="btnMobileAddMachine">＋ 加机器</button>
 
-        <button type="button" class="btn btn-sm btn-orb-top top-icon-btn" id="btnTopStatusOrb" title="展开或收起底部悬浮灵动状态岛"><svg class="icon" viewBox="0 0 24 24"><rect x="3" y="7" width="18" height="10" rx="5"/><circle cx="9" cy="12" r="1.5" fill="currentColor" stroke="none"/></svg><span class="top-icon-label">灵动岛</span></button>
-        <button type="button" class="btn btn-sm top-icon-btn" id="btnOpenTimingHistory" title="抢占耗时历史：查看各阶段耗时统计与保留策略" aria-label="抢占耗时历史">
+        <button type="button" class="btn btn-sm" id="btnOpenTimingHistory" title="抢占耗时历史：查看各阶段耗时统计与保留策略" aria-label="抢占耗时历史">
           <svg class="icon" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15 14"/></svg>
-          <span class="top-icon-label">历史</span>
+          <span class="top-btn-txt">历史</span>
+        </button>
+        <button type="button" class="btn btn-sm" id="btnOpenTokenUsage" title="AI 用量与缓存观测台：查看 Token 消耗、前缀缓存命中率、延迟与请求日志" aria-label="AI 用量与缓存观测台">
+          <svg class="icon" viewBox="0 0 24 24"><line x1="18" y1="20" x2="18" y2="10"/><line x1="12" y1="20" x2="12" y2="4"/><line x1="6" y1="20" x2="6" y2="14"/></svg>
+          <span class="top-btn-txt">用量</span>
         </button>
         <button type="button" class="btn btn-sm" id="btnOpenSetup" title="在网页中直接配置 Colab 登录授权、Google Drive 云盘与访问入口">
+          <svg class="icon" viewBox="0 0 24 24"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>
           账号与云盘
           <span class="dirty-dot" id="setupNeedDot"></span>
         </button>
@@ -9148,16 +11286,55 @@ main.container {
                 自动
               </button>
             </div>
+            <div class="top-more-divider" aria-hidden="true"></div>
             <div class="top-more-section-label">快捷工具</div>
-            <button type="button" class="btn btn-sm" id="btnSoundToggle" title="抢到显卡、模型上线或异常熔断时播放清脆提示音">🔔 提示音: 开</button>
-            <button type="button" class="btn btn-sm" id="btnTopDiag" title="单次测试 Colab CPU/T4/G4 官方 API 连通性并自动释放">🩺 连通自检</button>
-            <button type="button" class="btn btn-sm" id="btnTopRemote" title="查看 Colab 远端部署、推理引擎与 GPU 显存">📟 远端日志</button>
-            <button type="button" class="btn btn-sm" id="btnMobileMenuHistory" title="查看每台机器历史抢占与部署各阶段耗时统计及保留策略">⏱ 抢占耗时历史</button>
-            <button type="button" class="btn btn-sm" id="btnTopCheckUpdate" style="display:none;" title="检查 GitHub 远程最新版本或一键在线热更新">🔄 检查更新</button>
-            <button type="button" class="btn btn-sm" id="btnMenuGithubStar" title="一键为开源项目自动点 Star">⭐ 点赞支持项目（Star）</button>
-            <a class="btn btn-sm" id="btnMenuGithubRepo" href="https://github.com/panda-z519/colab-gpu-console" target="_blank" rel="noopener noreferrer" style="text-decoration:none;">📦 GitHub 开源仓库 ↗</a>
-            <button type="button" class="btn btn-sm mobile-only-inline" id="btnMobileMenuOrb">🏝️ 展开/收起灵动岛</button>
-            <button type="button" class="btn btn-sm mobile-only-inline" id="btnMobileMenuSettings">⚙️ 高级设置</button>
+            <button type="button" class="btn btn-sm" id="btnSoundToggle" title="抢到显卡、模型上线或异常熔断时播放清脆提示音">
+              <svg class="menu-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9"/><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"/></svg>
+              <span class="menu-label">提示音</span>
+              <span class="menu-pill is-on" id="soundToggleState">开启</span>
+            </button>
+            <button type="button" class="btn btn-sm" id="btnTopDiag" title="单次测试 Colab CPU/T4/G4 官方 API 连通性并自动释放">
+              <svg class="menu-ico" viewBox="0 0 24 24" aria-hidden="true"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>
+              <span class="menu-label">连通自检</span>
+            </button>
+            <button type="button" class="btn btn-sm" id="btnTopRemote" title="查看 Colab 远端部署、推理引擎与 GPU 显存">
+              <svg class="menu-ico" viewBox="0 0 24 24" aria-hidden="true"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
+              <span class="menu-label">远端日志</span>
+            </button>
+            <button type="button" class="btn btn-sm" id="btnTopStatusOrb" title="展开或收起底部悬浮灵动状态岛">
+              <svg class="menu-ico" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="7" width="18" height="10" rx="5"/><circle cx="9" cy="12" r="1.5" fill="currentColor" stroke="none"/></svg>
+              <span class="menu-label">灵动岛</span>
+              <span class="menu-pill" id="orbToggleState">待命</span>
+            </button>
+            <button type="button" class="btn btn-sm mobile-only-inline" id="btnMobileMenuHistory" title="查看每台机器历史抢占与部署各阶段耗时统计及保留策略">
+              <svg class="menu-ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15.5 14"/></svg>
+              <span class="menu-label">抢占耗时历史</span>
+            </button>
+            <button type="button" class="btn btn-sm mobile-only-inline" id="btnMobileMenuUsage" title="打开 AI 用量与缓存观测台：查看 Token 统计、缓存命中率与请求日志">
+              <svg class="menu-ico" viewBox="0 0 24 24" aria-hidden="true"><line x1="18" y1="20" x2="18" y2="10"/><line x1="12" y1="20" x2="12" y2="4"/><line x1="6" y1="20" x2="6" y2="14"/></svg>
+              <span class="menu-label">AI 用量与缓存</span>
+            </button>
+            <button type="button" class="btn btn-sm" id="btnTopCheckUpdate" style="display:none;" title="检查 GitHub 远程最新版本或一键在线热更新">
+              <svg class="menu-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/><path d="M16 16h5v5"/></svg>
+              <span class="menu-label">检查更新</span>
+            </button>
+            <div class="top-more-divider compact-menu-block" aria-hidden="true"></div>
+            <div class="top-more-section-label compact-menu-block">开源项目</div>
+            <button type="button" class="btn btn-sm compact-menu-inline" id="btnMenuGithubStar" title="一键为开源项目自动点 Star">
+              <svg class="menu-ico" viewBox="0 0 24 24" aria-hidden="true"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/></svg>
+              <span class="menu-label" id="menuGithubStarLabel">点赞支持项目</span>
+              <span class="menu-pill mono" id="menuGithubStarCount" style="display:none;"></span>
+            </button>
+            <a class="btn btn-sm compact-menu-inline" id="btnMenuGithubRepo" href="https://github.com/panda-z519/colab-gpu-console" target="_blank" rel="noopener noreferrer" style="text-decoration:none;">
+              <svg class="menu-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 19c-5 1.5-5-2.5-7-3m14 6v-3.87a3.37 3.37 0 0 0-.94-2.61c3.14-.35 6.44-1.54 6.44-7A5.44 5.44 0 0 0 20 4.77 5.07 5.07 0 0 0 19.91 1S18.73.65 16 2.48a13.38 13.38 0 0 0-7 0C6.27.65 5.09 1 5.09 1A5.07 5.07 0 0 0 5 4.77a5.44 5.44 0 0 0-1.5 3.78c0 5.42 3.3 6.61 6.44 7A3.37 3.37 0 0 0 9 18.13V22"/></svg>
+              <span class="menu-label">GitHub 开源仓库</span>
+              <span class="menu-ext" aria-hidden="true">↗</span>
+            </a>
+            <div class="top-more-divider mobile-only-block" aria-hidden="true"></div>
+            <button type="button" class="btn btn-sm mobile-only-inline" id="btnMobileMenuSettings">
+              <svg class="menu-ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.01a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.01a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z"/></svg>
+              <span class="menu-label">高级设置</span>
+            </button>
           </div>
         </div>
       </div>
@@ -9262,6 +11439,7 @@ main.container {
             </div>
             <div class="cmd-headline" id="cockpitHeadline">正在读取后端状态…</div>
             <div class="cmd-sub" id="cockpitSub">每台机器独立自检、互不阻塞；主按钮只会启动已就绪的机器。</div>
+            <div class="cmd-hint" id="cmdHint" style="display:none;"></div>
           </div>
           <div class="cmd-actions">
             <div class="cmd-actions-row" id="cmdPrimaryRow">
@@ -9274,17 +11452,15 @@ main.container {
                   <button type="button" class="btn" id="btnRedeployMain" style="display:none;" role="menuitem" title="不释放当前已抢到的显卡，直接重新部署当前所选模型">重新部署</button>
                   <button type="button" class="btn" id="btnRestartSupMain" style="display:none;" role="menuitem" title="重启远端推理与隧道守护">重启守护</button>
                   <button type="button" class="btn" id="btnQuickTestChat" style="display:none;" role="menuitem" title="发一条真实消息检验推理接口">实测对话</button>
-                  <button type="button" class="btn" id="btnOpenStatusOrb" style="display:none;" role="menuitem" title="展开或收起底部悬浮灵动状态岛">展开灵动岛</button>
                 </div>
               </div>
             </div>
             <div class="cmd-actions-row is-extra" id="cmdExtraRow" style="display:none;">
-              <button type="button" class="btn btn-sm" id="btnSaveDraftOnly" style="display:none;">仅保存修改</button>
-              <button type="button" class="btn btn-sm btn-warn" id="btnSaveRestartNow" style="display:none;">保存并重启生效</button>
-              <button type="button" class="btn btn-sm btn-primary" id="btnAdoptOrphanMain" style="display:none;" title="将云端未登记的孤儿实例认领为受控会话并开启保活">接管并保活</button>
-              <button type="button" class="btn btn-sm btn-danger" id="btnStopOrphanMain" style="display:none;" title="按云端 Endpoint ID 强制释放孤儿实例，立即停止扣费">单独释放止损</button>
+              <button type="button" class="btn btn-sm cmd-soft-neutral" id="btnSaveDraftOnly" style="display:none;">仅保存修改</button>
+              <button type="button" class="btn btn-sm cmd-soft-warn" id="btnSaveRestartNow" style="display:none;">保存并重启生效</button>
+              <button type="button" class="btn btn-sm cmd-soft-accent" id="btnAdoptOrphanMain" style="display:none;" title="将云端未登记的孤儿实例认领为受控会话并开启保活">接管并保活</button>
+              <button type="button" class="btn btn-sm cmd-soft-danger" id="btnStopOrphanMain" style="display:none;" title="按云端 Endpoint ID 强制释放孤儿实例，立即停止扣费">单独释放止损</button>
             </div>
-            <div class="cmd-hint" id="cmdHint"></div>
           </div>
         </div>
 
@@ -10118,6 +12294,29 @@ main.container {
               <div>
                 <div style="font-weight:650;">部署途中显卡被平台回收时，自动回退状态并重新抢占</div>
                 <div class="form-helper">部署监控检测到会话意外消失时自动退出部署并回退「排队抢卡」；取消勾选则直接停止窗口。</div>
+              </div>
+            </label>
+          </div>
+
+          <div class="settings-group-card">
+            <div class="settings-group-head">
+              <div>
+                <div class="settings-group-title"><svg class="icon" viewBox="0 0 24 24"><path d="M3 3v18h18"/><rect x="7" y="12" width="3" height="6" rx="0.8"/><rect x="12" y="8" width="3" height="10" rx="0.8"/><rect x="17" y="5" width="3" height="13" rx="0.8"/></svg><span>OpenAI 流式透明统计</span></div>
+                <div class="settings-group-sub">当客户端调用 <code>/v1/chat/completions</code> 流式接口未主动开启 <code>stream_options.include_usage</code> 时，本地网关可自动注入统计字段并在回传时保持零侵入兼容。</div>
+              </div>
+            </div>
+            <label class="checkbox-row">
+              <input type="checkbox" id="cfgInjectStreamUsage" checked>
+              <div>
+                <div style="font-weight:650;">自动向上游流式请求注入 Token 用量统计（推荐）</div>
+                <div class="form-helper">开启后，即使客户端未传 <code>include_usage</code>，观测台仍可精确统计每次流式调用的输入/输出与前缀缓存命中 Token。</div>
+              </div>
+            </label>
+            <label class="checkbox-row" id="rowStripInjectedUsage">
+              <input type="checkbox" id="cfgStripInjectedUsage" checked>
+              <div>
+                <div style="font-weight:650;">向客户端返回 SSE 前剥离网关自动注入的尾包 usage</div>
+                <div class="form-helper" id="hintStripInjectedUsage">防止部分严格校验 SSE chunk 结构的旧版客户端出现解析异常（仅当客户端原本未请求 usage 时剥离）。</div>
               </div>
             </label>
           </div>
@@ -10998,6 +13197,397 @@ main.container {
     </div>
   </div>
 
+  <!-- 独立全屏 3-Tab「AI 用量与缓存观测台」（UI Studio 视觉精修版） -->
+  <div class="modal-backdrop tuw-shell" id="tokenUsageWorkbenchModal" role="dialog" aria-modal="true" aria-labelledby="tokenUsageWorkbenchTitle">
+    <!-- 顶部一体式轻量导航栏 -->
+    <header class="tuw-topbar">
+      <div class="tuw-topbar-inner">
+        <div class="tuw-top-left">
+          <button type="button" class="tuw-back-btn" data-close-modal="tokenUsageWorkbenchModal" aria-label="返回主控制台">
+            <svg class="icon" style="width:14px;height:14px;" viewBox="0 0 24 24"><polyline points="15 18 9 12 15 6"/></svg>
+            <span>返回</span>
+          </button>
+          <span class="tuw-v-sep" aria-hidden="true"></span>
+          <div class="tuw-title-wrap">
+            <h2 class="tuw-title" id="tokenUsageWorkbenchTitle">AI 用量与缓存观测台</h2>
+            <span class="tuw-live-badge" id="tuwLiveBadge"><span class="tuw-live-dot"></span>待同步</span>
+          </div>
+        </div>
+
+        <nav class="tuw-view-tabs" id="tuwViewTabs" role="tablist" aria-label="观测台视图切换">
+          <button type="button" class="tuw-view-tab active" data-tuw-view="overview" role="tab" aria-selected="true">
+            <span>总览看板</span>
+          </button>
+          <button type="button" class="tuw-view-tab" data-tuw-view="breakdown" role="tab" aria-selected="false">
+            <span>模型与机器</span>
+          </button>
+          <button type="button" class="tuw-view-tab" data-tuw-view="logs" role="tab" aria-selected="false">
+            <span>请求日志</span>
+            <span class="tuw-tab-count mono" id="tuwLogsTabCount">0</span>
+          </button>
+        </nav>
+
+        <div class="tuw-top-actions">
+          <button type="button" class="btn btn-ghost" id="btnTuwToggleTheme" title="切换浅色/深色外观">☾ 深色</button>
+          <button type="button" class="btn" id="btnTuwExportJson" title="按当前筛选导出脱敏 JSON 报告">JSON</button>
+          <button type="button" class="btn" id="btnTuwExportCsv" title="按当前筛选导出 CSV 表格（已做公式注入转义）">导出 CSV</button>
+          <button type="button" class="btn" id="btnTuwTogglePrune" title="预演并清理过期或全量请求明细">清理预演</button>
+          <button type="button" class="btn btn-primary" id="btnTuwRefresh" title="立即重新拉取最新用量统计">刷新</button>
+        </div>
+      </div>
+    </header>
+
+    <!-- 轻盈二级筛选条 -->
+    <div class="tuw-toolbar">
+      <div class="tuw-toolbar-inner">
+        <div class="tuw-filter-left">
+          <div class="segmented" id="tuwRangeSeg" role="group" aria-label="统计时间范围">
+            <button type="button" class="seg-btn" data-tuw-range="round">本轮</button>
+            <button type="button" class="seg-btn" data-tuw-range="today">今日</button>
+            <button type="button" class="seg-btn" data-tuw-range="7d">7 天</button>
+            <button type="button" class="seg-btn" data-tuw-range="30d">30 天</button>
+            <button type="button" class="seg-btn active" data-tuw-range="all">全部</button>
+          </div>
+          <select class="tuw-select" id="tuwFltSlot" aria-label="按机器槽位筛选">
+            <option value="all">全部机器</option>
+            <option value="1">机器 #1</option>
+            <option value="2">机器 #2</option>
+            <option value="3">机器 #3</option>
+            <option value="4">机器 #4</option>
+            <option value="5">机器 #5</option>
+          </select>
+          <select class="tuw-select" id="tuwFltProto" aria-label="按接口协议筛选">
+            <option value="all">全部协议</option>
+            <option value="messages">Anthropic Messages</option>
+            <option value="chat">OpenAI Chat</option>
+            <option value="responses">OpenAI Responses</option>
+            <option value="media">多模态 Media</option>
+            <option value="other">其他协议</option>
+          </select>
+          <span class="tuw-model-chip" id="tuwModelChip" title="当前已下钻至单一模型，点击右侧关闭以恢复全部模型">
+            <span class="tuw-model-chip-text mono" id="tuwModelChipText"></span>
+            <button type="button" class="tuw-model-chip-clear" id="btnTuwClearModel" aria-label="清除模型下钻筛选">×</button>
+          </span>
+        </div>
+        <div class="tuw-storage-meta mono" id="tuwStorageMeta">明细 0 条 · 按日趋势 0 条</div>
+      </div>
+    </div>
+
+    <!-- 折叠清理预演条 -->
+    <div class="tuw-prune-bar" id="tuwPruneBar" aria-label="用量记录清理预演">
+      <div class="tuw-prune-inner">
+        <div class="tuw-prune-left">
+          <div class="segmented" role="group" aria-label="清理模式">
+            <button type="button" class="seg-btn active" data-tuw-prune-mode="expired">仅清理已过期</button>
+            <button type="button" class="seg-btn" data-tuw-prune-mode="all">清空全部明细</button>
+          </div>
+          <span class="tuw-prune-stats" id="tuwPruneStats">正在预演待清理记录…</span>
+          <label class="tuw-prune-check">
+            <input type="checkbox" id="tuwPruneKeepRollups" checked>
+            <span>保留按日汇总趋势</span>
+          </label>
+        </div>
+        <div class="tuw-prune-actions">
+          <button type="button" class="btn" id="btnTuwCancelPrune">取消</button>
+          <button type="button" class="btn btn-danger" id="btnTuwExecPrune">确认执行清理</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- 远端同步降级提示条 -->
+    <div class="tuw-remote-alert" id="tuwRemoteAlert" role="alert">
+      <div class="tuw-remote-alert-inner">
+        <span id="tuwRemoteAlertText">远端公网同步暂有降级，当前展示本地网关实时数据。</span>
+        <button type="button" class="btn btn-warn" id="btnTuwRetrySync">立即重试同步</button>
+      </div>
+    </div>
+
+    <!-- 单一纵向滚动主画布 -->
+    <main class="tuw-main" id="tuwMainScroll">
+      <div class="tuw-container">
+        <!-- 空态引导卡 -->
+        <div class="tuw-empty-state" id="tuwEmptyState">
+          <div class="tuw-empty-icon">
+            <svg class="icon" style="width:22px;height:22px;" viewBox="0 0 24 24"><path d="M3 3v18h18"/><rect x="7" y="12" width="3" height="6" rx="0.8"/><rect x="12" y="8" width="3" height="10" rx="0.8"/><rect x="17" y="5" width="3" height="13" rx="0.8"/></svg>
+          </div>
+          <div class="tuw-empty-title" id="tuwEmptyTitle">当前筛选条件下暂无推理用量记录</div>
+          <div class="tuw-empty-desc" id="tuwEmptyDesc">通过本地统一路由网关发起 Claude Code、Cursor 或 OpenAI 兼容请求后，此处将自动呈现 Token 消耗、前缀缓存命中率、双峰值吞吐与请求级排障日志。</div>
+          <div class="tuw-empty-actions">
+            <button type="button" class="btn btn-primary" id="btnTuwEmptyAll">查看全部历史</button>
+            <button type="button" class="btn" id="btnTuwEmpty30d">查看近 30 天</button>
+            <button type="button" class="btn" id="btnTuwEmptyReset" style="display:none;">重置筛选条件</button>
+          </div>
+        </div>
+
+        <!-- 视图 1：总览看板 -->
+        <section class="tuw-view-pane active" id="tuwViewOverview" role="tabpanel" aria-label="总览看板">
+          <!-- 一体式 5 栏精密指标带 -->
+          <div class="tuw-kpi-grid" id="tuwKpiGrid">
+            <div class="tuw-kpi-card">
+              <div class="tuw-kpi-head">
+                <span class="tuw-kpi-label">总消耗 Token</span>
+                <span class="tuw-kpi-tag mono" id="tuwKpiReqBadge">0 请求</span>
+              </div>
+              <div class="tuw-kpi-val mono" id="tuwKpiTotal">0</div>
+              <div class="tuw-kpi-sub mono" id="tuwKpiTotalSub">输入 0 · 输出 0</div>
+            </div>
+
+            <div class="tuw-kpi-card">
+              <div class="tuw-kpi-head">
+                <span class="tuw-kpi-label">前缀缓存命中率</span>
+                <span class="tuw-kpi-tag is-ok mono" id="tuwKpiHitReqBadge">--</span>
+              </div>
+              <div class="tuw-kpi-val is-ok mono" id="tuwKpiHitRate">--</div>
+              <div class="tuw-kpi-sub mono" id="tuwKpiHitSub">读 0 · 写 0</div>
+            </div>
+
+            <div class="tuw-kpi-card">
+              <div class="tuw-kpi-head">
+                <span class="tuw-kpi-label">缓存累计节省</span>
+                <span class="tuw-kpi-tag is-accent mono" id="tuwKpiSavedBadge">免重算 0</span>
+              </div>
+              <div class="tuw-kpi-val is-accent mono" id="tuwKpiSaved">0s</div>
+              <div class="tuw-kpi-sub" id="tuwKpiSavedSub">首字等待节省估算</div>
+            </div>
+
+            <div class="tuw-kpi-card">
+              <div class="tuw-kpi-head">
+                <span class="tuw-kpi-label">首字延迟 P50</span>
+                <span class="tuw-kpi-tag mono" id="tuwKpiTtftP95Badge">P95 --</span>
+              </div>
+              <div class="tuw-kpi-val mono" id="tuwKpiTtftP50">--</div>
+              <div class="tuw-kpi-sub mono" id="tuwKpiTtftSub">命中 -- · 冷启 --</div>
+            </div>
+
+            <div class="tuw-kpi-card">
+              <div class="tuw-kpi-head">
+                <span class="tuw-kpi-label">解码吞吐</span>
+                <span class="tuw-kpi-tag is-accent mono" id="tuwKpiFallbackBadge">并发峰 --</span>
+              </div>
+              <div class="tuw-kpi-val mono" id="tuwKpiTps">--</div>
+              <div class="tuw-kpi-sub mono" id="tuwKpiPerfSub">单次峰 -- · 集群峰 --</div>
+            </div>
+          </div>
+
+          <!-- 克制单行低命中轻提示条 -->
+          <div class="tuw-low-cache-banner" id="tuwLowCacheBanner">
+            <div class="tuw-low-cache-left">
+              <span class="tuw-low-dot" aria-hidden="true"></span>
+              <span id="tuwLowCacheSummary">以下模型近阶段缓存命中率低于 30%，建议检查系统提示词稳定性</span>
+            </div>
+            <div class="tuw-low-cache-chips" id="tuwLowCacheChips"></div>
+          </div>
+
+          <!-- 全宽平滑单调样条双轴趋势主图 -->
+          <div class="tuw-card" id="tuwTrendCard">
+            <div class="tuw-card-head">
+              <div class="tuw-card-title-group">
+                <div class="tuw-card-title">Token 消耗与前缀缓存命中趋势</div>
+                <div class="tuw-legend-row" id="tuwTrendLegend">
+                  <span class="tuw-legend-item"><span class="tuw-swatch" style="background:var(--tuw-c-read);"></span>缓存读取</span>
+                  <span class="tuw-legend-item"><span class="tuw-swatch" style="background:var(--tuw-c-write);"></span>缓存写入</span>
+                  <span class="tuw-legend-item"><span class="tuw-swatch" style="background:var(--tuw-c-input);"></span>常规输入</span>
+                  <span class="tuw-legend-item"><span class="tuw-swatch" style="background:var(--tuw-c-output);"></span>输出与思考</span>
+                  <span class="tuw-legend-item"><span class="tuw-swatch is-line" style="background:var(--tuw-c-line);"></span>缓存命中率 (%)</span>
+                </div>
+              </div>
+              <div class="tuw-card-controls">
+                <div class="segmented" id="tuwGranSeg" role="group" aria-label="时间桶粒度">
+                  <button type="button" class="seg-btn active" data-tuw-gran="auto">自动</button>
+                  <button type="button" class="seg-btn" data-tuw-gran="hour">按小时</button>
+                  <button type="button" class="seg-btn" data-tuw-gran="day">按天</button>
+                </div>
+                <div class="segmented" id="tuwChartModeSeg" role="group" aria-label="主图指标模式">
+                  <button type="button" class="seg-btn active" data-tuw-chart-mode="tokens">Token</button>
+                  <button type="button" class="seg-btn" data-tuw-chart-mode="requests">请求数</button>
+                </div>
+              </div>
+            </div>
+            <div class="tuw-chart-wrap" id="tuwTrendChartWrap"></div>
+          </div>
+
+          <!-- 双列分析区：精致细环 Donut + 近 26 周（半年）1:1 像素热力图 -->
+          <div class="tuw-viz-grid">
+            <div class="tuw-card" id="tuwDonutCard">
+              <div class="tuw-card-head">
+                <div class="tuw-card-title-group">
+                  <div class="tuw-card-title">模型消耗占比</div>
+                  <div class="tuw-card-sub">悬停联动高亮圆心读数，点击直接下钻筛选</div>
+                </div>
+                <span class="tuw-badge mono" id="tuwDonutCountBadge">0 个模型</span>
+              </div>
+              <div class="tuw-donut-body" id="tuwDonutBody"></div>
+            </div>
+
+            <div class="tuw-card" id="tuwHeatmapCard">
+              <div class="tuw-card-head">
+                <div class="tuw-card-title-group">
+                  <div class="tuw-card-title">近半年活跃热力图</div>
+                  <div class="tuw-card-sub">近 26 周自然日 Token 强度分布，悬停方格查看当日详情</div>
+                </div>
+                <span class="tuw-storage-meta mono" id="tuwHeatPeakMeta">活跃 0 天</span>
+              </div>
+              <div class="tuw-heat-wrap" id="tuwHeatmapWrap"></div>
+            </div>
+          </div>
+
+          <!-- 底部精炼双卡 -->
+          <div class="tuw-bottom-grid">
+            <div class="tuw-card" id="tuwMixCard">
+              <div class="tuw-card-head">
+                <div class="tuw-card-title-group">
+                  <div class="tuw-card-title">Token 细分类构成</div>
+                  <div class="tuw-card-sub" id="tuwMixSub">包含前缀缓存读/写、常规输入及深度思考输出占比</div>
+                </div>
+              </div>
+              <div id="tuwMixBody"></div>
+            </div>
+
+            <div class="tuw-card" id="tuwTtftCompareCard">
+              <div class="tuw-card-head">
+                <div class="tuw-card-title-group">
+                  <div class="tuw-card-title">前缀缓存首字加速对比</div>
+                  <div class="tuw-card-sub">命中缓存 vs 冷启未命中 TTFT 中位数对比</div>
+                </div>
+                <span class="tuw-badge ok mono" id="tuwSpeedupBadge">--</span>
+              </div>
+              <div id="tuwTtftCompareBody"></div>
+            </div>
+          </div>
+        </section>
+
+        <!-- 视图 2：模型与机器 -->
+        <section class="tuw-view-pane" id="tuwViewBreakdown" role="tabpanel" aria-label="模型与机器">
+          <div class="tuw-card">
+            <div class="tuw-card-head">
+              <div class="tuw-card-title-group">
+                <div class="tuw-card-title">模型性能与缓存效率对比</div>
+                <div class="tuw-card-sub">跨协议归并模型请求数、Token 总量、缓存命中率、均值/峰值速率与命中首字延迟</div>
+              </div>
+              <span class="tuw-badge mono" id="tuwModelCountBadge">0 个模型</span>
+            </div>
+            <div class="tuw-table-wrap is-compact">
+              <table class="tuw-table" id="tuwModelTable">
+                <thead>
+                  <tr>
+                    <th>模型 / 引擎</th>
+                    <th>协议</th>
+                    <th class="is-right">请求数</th>
+                    <th class="is-right">总 Token</th>
+                    <th class="is-right">缓存命中率</th>
+                    <th class="is-right">均值 / 峰值速率</th>
+                    <th class="is-right">命中 TTFT</th>
+                    <th class="is-right">异常 / 降载</th>
+                    <th class="is-right">操作</th>
+                  </tr>
+                </thead>
+                <tbody id="tuwModelTbody"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="tuw-breakdown-bottom">
+            <div class="tuw-card">
+              <div class="tuw-card-head">
+                <div class="tuw-card-title-group">
+                  <div class="tuw-card-title">机器槽位负载遥测</div>
+                  <div class="tuw-card-sub">点击槽位卡片快速聚焦对应机器（含均值与单次峰值 tok/s）</div>
+                </div>
+              </div>
+              <div class="tuw-slot-grid" id="tuwSlotGrid"></div>
+            </div>
+
+            <div class="tuw-card">
+              <div class="tuw-card-head">
+                <div class="tuw-card-title-group">
+                  <div class="tuw-card-title">接口协议分布</div>
+                  <div class="tuw-card-sub">各协议流量占比与平均缓存命中表现，点击可筛选</div>
+                </div>
+              </div>
+              <div class="tuw-proto-list" id="tuwProtoList"></div>
+            </div>
+          </div>
+        </section>
+
+        <!-- 视图 3：请求日志 -->
+        <section class="tuw-view-pane" id="tuwViewLogs" role="tabpanel" aria-label="请求日志">
+          <div class="tuw-log-toolbar">
+            <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;flex:1 1 auto;min-width:0;">
+              <div class="tuw-search-wrap">
+                <svg class="icon" viewBox="0 0 24 24"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+                <input type="search" class="tuw-search-input" id="tuwLogSearch" placeholder="搜索模型、会话名或 Run ID…" autocomplete="off">
+              </div>
+
+              <div class="tuw-status-pills" id="tuwLogStatusSeg" role="group" aria-label="按请求状态与特征筛选">
+                <button type="button" class="tuw-status-pill active" data-tuw-status="all">全部</button>
+                <button type="button" class="tuw-status-pill" data-tuw-status="ok">成功</button>
+                <button type="button" class="tuw-status-pill" data-tuw-status="error">异常</button>
+                <button type="button" class="tuw-status-pill" data-tuw-status="cache_hit">缓存命中</button>
+                <button type="button" class="tuw-status-pill" data-tuw-status="cache_miss">未命中</button>
+                <button type="button" class="tuw-status-pill" data-tuw-status="fallback">降载</button>
+                <button type="button" class="tuw-status-pill" data-tuw-status="abort">断流</button>
+                <button type="button" class="tuw-status-pill" data-tuw-status="affinity_miss">换槽</button>
+              </div>
+            </div>
+
+            <select class="tuw-select" id="tuwLogSort" aria-label="请求日志排序方式">
+              <option value="ts_desc">最新优先</option>
+              <option value="tokens_desc">Token 降序</option>
+              <option value="hit_desc">命中率降序</option>
+              <option value="ttft_desc">TTFT 最慢</option>
+              <option value="tps_desc">速率最快</option>
+              <option value="ts_asc">最早优先</option>
+              <option value="tokens_asc">Token 升序</option>
+              <option value="hit_asc">命中率升序</option>
+              <option value="ttft_asc">TTFT 最快</option>
+              <option value="tps_asc">速率最慢</option>
+            </select>
+          </div>
+
+          <div class="tuw-table-wrap" id="tuwLogTableWrap">
+            <table class="tuw-table" id="tuwLogTable">
+              <thead>
+                <tr>
+                  <th class="is-sortable" data-tuw-sort-col="ts">时间 <span class="tuw-sort-ind" id="tuwSortIndTs">↓</span></th>
+                  <th>模型 / 协议</th>
+                  <th>机器 / 来源</th>
+                  <th class="is-right is-sortable" data-tuw-sort-col="tokens">Token 构成 <span class="tuw-sort-ind" id="tuwSortIndTokens"></span></th>
+                  <th class="is-right is-sortable" data-tuw-sort-col="hit">命中率 <span class="tuw-sort-ind" id="tuwSortIndHit"></span></th>
+                  <th class="is-right is-sortable" data-tuw-sort-col="ttft">首字 / 总耗时 <span class="tuw-sort-ind" id="tuwSortIndTtft"></span></th>
+                  <th class="is-right is-sortable" data-tuw-sort-col="tps">解码速率 <span class="tuw-sort-ind" id="tuwSortIndTps"></span></th>
+                  <th class="is-right">状态</th>
+                </tr>
+              </thead>
+              <tbody id="tuwLogTbody"></tbody>
+            </table>
+          </div>
+
+          <div class="tuw-pager" id="tuwPager"></div>
+          <div class="tuw-privacy-note">
+            <svg class="icon" style="width:13px;height:13px;" viewBox="0 0 24 24"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
+            <span>隐私保护：观测台仅本地记录脱敏数值指标与路由特征（0600 权限），绝不保存提示词与回复正文。</span>
+          </div>
+        </section>
+      </div>
+    </main>
+
+    <!-- 请求详情右侧滑出抽屉 -->
+    <div class="tuw-drawer-scrim" id="tuwDrawerScrim"></div>
+    <aside class="tuw-detail-drawer" id="tuwLogDetailDrawer" role="complementary" aria-label="单次请求详情">
+      <div class="tuw-drawer-head">
+        <div style="min-width:0;display:flex;flex-direction:column;gap:6px;">
+          <div class="tuw-drawer-title mono" id="tuwDrawerTitle">请求详情</div>
+          <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;" id="tuwDrawerBadges"></div>
+        </div>
+        <button type="button" class="btn btn-ghost" id="btnTuwCloseDrawer" aria-label="关闭请求详情">✕</button>
+      </div>
+      <div class="tuw-drawer-body" id="tuwDrawerBody"></div>
+    </aside>
+
+    <!-- 图表与热力图悬停 Tooltip -->
+    <div class="tuw-tooltip" id="tuwChartTooltip" role="tooltip" aria-hidden="true"></div>
+  </div>
+
   <div class="toast" id="toast" role="status" aria-live="polite"></div>
 
   <!-- 手机端底部原生 4-Tab 导航栏（仅 <= 768px 展示，自动适配刘海/安全区） -->
@@ -11309,7 +13899,13 @@ function playAlertTone(kind = "acquired", force = false) {
 function syncSoundToggleUi() {
   const btn = document.getElementById("btnSoundToggle");
   if (btn) {
-    btn.textContent = App.soundEnabled ? "🔔 提示音: 开" : "🔕 提示音: 关";
+    const stEl = document.getElementById("soundToggleState");
+    if (stEl) {
+      stEl.textContent = App.soundEnabled ? "开启" : "关闭";
+      stEl.classList.toggle("is-on", App.soundEnabled);
+    } else {
+      btn.textContent = App.soundEnabled ? "提示音: 开启" : "提示音: 关闭";
+    }
     btn.classList.toggle("btn-ok", App.soundEnabled);
     btn.setAttribute("aria-pressed", String(App.soundEnabled));
   }
@@ -11809,10 +14405,6 @@ function updateStatusOrbContent() {
 
   const titleEl = document.getElementById("orbMainTitle");
   if (titleEl) titleEl.textContent = App.orbOpen ? fullTitle : shortTitle;
-  const mobMenuOrbBtn = document.getElementById("btnMobileMenuOrb");
-  if (mobMenuOrbBtn) {
-    mobMenuOrbBtn.textContent = App.orbOpen ? "🏝️ 收起灵动岛" : "🏝️ 展开灵动岛";
-  }
 
   const clockDisp = resolvePrimaryClockDisplay();
   const clockStr = clockDisp.orbClock;
@@ -12115,12 +14707,6 @@ function updateStatusOrbContent() {
 
   const toggleBtn = document.getElementById("btnOrbToggle");
   if (toggleBtn) toggleBtn.setAttribute("aria-expanded", String(Boolean(App.orbOpen)));
-  const btnOrb = document.getElementById("btnOpenStatusOrb");
-  if (btnOrb) {
-    btnOrb.setAttribute("aria-expanded", String(Boolean(App.orbOpen)));
-    btnOrb.setAttribute("aria-controls", "islandExpandBody");
-    btnOrb.textContent = App.orbOpen ? "收起灵动岛" : (deployingMode ? "部署灵动岛" : "展开灵动岛");
-  }
   if (App.orbOpen && App.orbCustomPos && !App.orbDragging) {
     scheduleOrbViewportClamp();
   }
@@ -12134,17 +14720,20 @@ function syncOrbTriggerButtons() {
     topOrbBtn.classList.toggle("is-active", Boolean(App.orbOpen || canShow));
     topOrbBtn.classList.toggle("has-activity", Boolean(orbActivity));
     topOrbBtn.setAttribute("aria-expanded", String(Boolean(App.orbOpen)));
-    const topOrbLabel = topOrbBtn.querySelector("span");
+    const topOrbLabel = topOrbBtn.querySelector(".menu-label") || topOrbBtn.querySelector("span");
     const orbTxt = App.orbOpen ? "收起灵动岛" : (orbActivity ? "灵动岛 ●" : "灵动岛");
     if (topOrbLabel) setTextIfChanged(topOrbLabel, orbTxt);
     else setTextIfChanged(topOrbBtn, orbTxt);
+    const statePill = document.getElementById("orbToggleState");
+    if (statePill) {
+      const stateTxt = App.orbOpen ? "已展开" : (orbActivity ? "活跃" : "待命");
+      setTextIfChanged(statePill, stateTxt);
+      statePill.classList.toggle("is-on", Boolean(App.orbOpen));
+      statePill.classList.toggle("is-accent", Boolean(!App.orbOpen && orbActivity));
+    }
     topOrbBtn.title = App.orbOpen
       ? "收起底部悬浮灵动状态岛"
       : (orbActivity ? "灵动岛有活跃运行状态，点击展开" : "展开底部悬浮灵动状态岛");
-  }
-  const mobMenuOrbBtn = document.getElementById("btnMobileMenuOrb");
-  if (mobMenuOrbBtn) {
-    mobMenuOrbBtn.textContent = App.orbOpen ? "🏝️ 收起灵动岛" : "🏝️ 展开灵动岛";
   }
 }
 
@@ -12432,11 +15021,16 @@ function closeStatusOrb(markCooldown = true) {
   if (!modal) return;
   const expandBody = document.getElementById("islandExpandBody");
   const focusInsideExpand = Boolean(expandBody && expandBody.contains(document.activeElement));
+  const focusInsideModal = Boolean(modal.contains(document.activeElement));
   if (!hasAutoOrbActivity()) {
     App.orbPinned = false;
     resetStatusOrbSessionState();
-    if (focusInsideExpand) {
-      document.getElementById("btnTopStatusOrb")?.focus();
+    if (focusInsideModal || focusInsideExpand) {
+      const menuOpen = document.getElementById("topMoreMenu")?.classList?.contains("open");
+      const targetBtn = menuOpen
+        ? document.getElementById("btnTopStatusOrb")
+        : (document.getElementById("btnTopMore") || document.getElementById("btnTopStatusOrb"));
+      targetBtn?.focus();
     }
     return;
   }
@@ -12483,12 +15077,10 @@ function resetStatusOrbSessionState() {
 
 function syncStatusOrbLifecycle() {
   const modal = document.getElementById("statusOrbModal");
-  const btnOrb = document.getElementById("btnOpenStatusOrb");
   // 本地后端断连时隐藏挂载态避免虚假绿灯，同时保留已见状态避免恢复后击穿「仅常驻胶囊」
   if (!App.online) {
     if (modal) modal.classList.remove("mounted", "open");
     document.body.classList.remove("island-mounted");
-    if (btnOrb) btnOrb.style.display = "none";
     App.orbOpen = false;
     App.orbKaOpen = false;
     syncOrbTriggerButtons();
@@ -12498,16 +15090,6 @@ function syncStatusOrbLifecycle() {
 
   const onlineNow = isDeployedOnlineForOrb();
   const canShow = canShowStatusOrb();
-  if (btnOrb) btnOrb.style.display = canShow ? "inline-flex" : "none";
-  const moreWrapOrb = document.getElementById("cmdMoreWrap");
-  if (moreWrapOrb) {
-    const anyMoreNow = ["btnPauseMain", "btnRedeployMain", "btnRestartSupMain", "btnQuickTestChat", "btnOpenStatusOrb"]
-      .some(id => {
-        const el = document.getElementById(id);
-        return Boolean(el && el.style.display !== "none");
-      });
-    moreWrapOrb.style.display = anyMoreNow ? "inline-flex" : "none";
-  }
   syncOrbTriggerButtons();
 
   if (!canShow) {
@@ -13743,11 +16325,11 @@ function computeCommandState(fr, env) {
     mode: "fix", pillCls: "pill warn", pillText: "暂无可开抢机器",
     headline: target && target.status === "pending" && ff
       ? `机器 #${target.slot_id} 还差 ${target.fails || 1} 项 · ${ff.label}未通过`
-      : `机器 #${target ? target.slot_id : 1} 云端管理中 · 暂无可开抢机器`,
+      : `机器 #${target ? target.slot_id : 1} 云端已有外部实例`,
     sub: target && target.status === "pending" && ff
-      ? `${String(target.first_blocker || ff.detail || "").replace(/[。.]$/, "")}。问题只出在这台机器自己，处理完即可开抢。`
-      : "绑定账号在云端已有外部实例，可去管理云端实例或换绑空闲账号。",
-    hint: "主按钮不会死灰：没有就绪机器时直接带你去修第一处问题",
+      ? `${String(target.first_blocker || ff.detail || "").replace(/[。.]$/, "")}。处理完此项即可开抢。`
+      : "绑定账号在云端已有未纳管实例，可直接接管保活、释放止损或换绑空闲账号。",
+    hint: "",
     buttons: [{ id: "btnStartMain", label: `去处理机器 #${target ? target.slot_id : 1}`, cls: "btn btn-lg btn-primary", disabled: false, icon: "wrench", action: "fix" }],
     targetSlotId: target ? target.slot_id : 0,
     targetIdx: target ? target.idx : -1,
@@ -17000,7 +19582,7 @@ function renderCockpit() {
 
   const moreWrap = document.getElementById("cmdMoreWrap");
   if (moreWrap) {
-    const anyMore = ["btnPauseMain", "btnRedeployMain", "btnRestartSupMain", "btnQuickTestChat", "btnOpenStatusOrb"]
+    const anyMore = ["btnPauseMain", "btnRedeployMain", "btnRestartSupMain", "btnQuickTestChat"]
       .some(id => {
         const el = document.getElementById(id);
         return Boolean(el && el.style.display !== "none");
@@ -19090,6 +21672,10 @@ function fillSettingsModal() {
   document.getElementById("cfgCircuitBreaker").value = p.circuitBreaker ?? 20;
   document.getElementById("cfgReapply").checked = Boolean(p.reapply);
   document.getElementById("cfgReapplyOnDeployRecycle").checked = p.reapplyOnDeployRecycle !== false;
+  const injStreamEl = document.getElementById("cfgInjectStreamUsage");
+  if (injStreamEl) injStreamEl.checked = p.injectStreamUsage !== false;
+  const stripStreamEl = document.getElementById("cfgStripInjectedUsage");
+  if (stripStreamEl) stripStreamEl.checked = p.stripInjectedUsage !== false;
   document.getElementById("cfgKeepaliveMode").value = p.keepaliveMode === "readonly" ? "readonly" : "dual";
   document.getElementById("cfgInterval").value = p.interval || 120;
   document.getElementById("cfgKeepaliveTorchEnabled").checked = p.keepaliveTorchEnabled !== false;
@@ -19150,6 +21736,18 @@ function toggleStopFields() {
   const torchOn = document.getElementById("cfgKeepaliveTorchEnabled").checked;
   document.getElementById("rowKeepaliveTorch").style.display = isDual ? "flex" : "none";
   document.getElementById("groupTorchInterval").style.display = (isDual && torchOn) ? "flex" : "none";
+  const injStreamChk = document.getElementById("cfgInjectStreamUsage");
+  const injOn = !injStreamChk || injStreamChk.checked;
+  const stripRow = document.getElementById("rowStripInjectedUsage");
+  const stripChk = document.getElementById("cfgStripInjectedUsage");
+  const stripHint = document.getElementById("hintStripInjectedUsage");
+  if (stripRow) stripRow.classList.toggle("is-sub-disabled", !injOn);
+  if (stripChk) stripChk.disabled = !injOn;
+  if (stripHint) {
+    stripHint.textContent = injOn
+      ? "防止部分严格校验 SSE chunk 结构的旧版客户端出现解析异常（仅当客户端原本未请求 usage 时剥离）。"
+      : "已关闭自动注入 usage，当前不会改写上游流式请求，因此无需剥离尾包；开启上方开关后可单独配置。";
+  }
 }
 
 function collectSettingsModal() {
@@ -19200,6 +21798,12 @@ function collectSettingsModal() {
     circuitBreaker: Number.isNaN(cbVal) ? 20 : cbVal,
     reapply: document.getElementById("cfgReapply").checked,
     reapplyOnDeployRecycle: document.getElementById("cfgReapplyOnDeployRecycle").checked,
+    injectStreamUsage: document.getElementById("cfgInjectStreamUsage")
+      ? document.getElementById("cfgInjectStreamUsage").checked
+      : (App.policy?.injectStreamUsage !== false),
+    stripInjectedUsage: document.getElementById("cfgStripInjectedUsage")
+      ? document.getElementById("cfgStripInjectedUsage").checked
+      : (App.policy?.stripInjectedUsage !== false),
     keepaliveMode: document.getElementById("cfgKeepaliveMode").value,
     interval: Number(document.getElementById("cfgInterval").value) || 120,
     keepaliveTorchEnabled: document.getElementById("cfgKeepaliveTorchEnabled").checked,
@@ -19329,7 +21933,13 @@ function populateRemoteTargetSelect() {
   };
 }
 
+function closeTopMoreMenu() {
+  document.getElementById("topMoreMenu")?.classList.remove("open");
+  document.getElementById("btnTopMore")?.setAttribute("aria-expanded", "false");
+}
+
 function openModal(id) {
+  closeTopMoreMenu();
   if (id === "selftestModal") {
     populateSelftestModelSelect();
     if (typeof renderSelftestCurlExample === "function") renderSelftestCurlExample();
@@ -19370,6 +21980,56 @@ function closeModal(id, forceClose = false) {
   if (id === "credClearConfirmModal") App.pendingCredClear = null;
   if (id === "remoteLogModal") App.remoteSession = "";
   if (id === "setupModal") stopDriveQuickPoll();
+  if (id === "tokenUsageWorkbenchModal") {
+    if (typeof window.__tuwOnModalClose === "function") window.__tuwOnModalClose();
+  }
+}
+
+/* ===== AI 用量与缓存观测台顶层纯函数（供 Node vm 离线契约单测直接提取） ===== */
+function formatTokenCount(n) {
+  const v = Number(n);
+  if (!Number.isFinite(v) || v <= 0) return "0";
+  if (v >= 1000000000) return (v / 1000000000).toFixed(2).replace(/\.?0+$/, "") + "B";
+  if (v >= 1000000) return (v / 1000000).toFixed(2).replace(/\.?0+$/, "") + "M";
+  if (v >= 1000) {
+    const fixed = v >= 100000 ? (v / 1000).toFixed(0) : (v / 1000).toFixed(1).replace(/\.0$/, "");
+    return fixed + "K";
+  }
+  return String(Math.round(v));
+}
+
+function computeCacheHitRate(cacheRead, totalInput) {
+  const r = Number(cacheRead);
+  const t = Number(totalInput);
+  if (!Number.isFinite(r) || !Number.isFinite(t) || t <= 0) return null;
+  const pct = Math.max(0, Math.min(100, (r / t) * 100));
+  return Math.round(pct * 10) / 10;
+}
+
+function buildTokenUsagePillText(summary) {
+  if (!summary || typeof summary !== "object") return "";
+  const reqs = Number(summary.requests || 0);
+  const total = Number(summary.total_tokens || 0);
+  if ((!Number.isFinite(reqs) || reqs <= 0) && (!Number.isFinite(total) || total <= 0)) return "";
+  let hit = summary.cache_hit_rate;
+  if (hit === null || hit === undefined || !Number.isFinite(Number(hit))) {
+    hit = computeCacheHitRate(summary.cache_read_tokens, summary.input_tokens);
+  }
+  const tokText = formatTokenCount(total);
+  if (hit !== null && hit !== undefined && Number.isFinite(Number(hit))) {
+    return `${tokText} tok · 命中 ${Number(hit).toFixed(1)}%`;
+  }
+  return `${tokText} tok · ${Math.max(0, Math.round(reqs))} 请求`;
+}
+
+function buildSlotUsageSignature(slotUsage) {
+  const u = slotUsage && typeof slotUsage === "object" ? slotUsage : {};
+  return [
+    Math.max(0, Number(u.requests || 0) || 0),
+    Math.max(0, Number(u.total_tokens || 0) || 0),
+    Math.max(0, Number(u.cache_read_tokens || 0) || 0),
+    Math.max(0, Number(u.in_flight || 0) || 0),
+  ].join(":");
 }
 
 function stopDriveQuickPoll() {
@@ -20752,8 +23412,16 @@ document.addEventListener("DOMContentLoaded", () => {
     if (ev.key !== "Escape") return;
     const moreMenu = document.getElementById("topMoreMenu");
     if (moreMenu && moreMenu.classList.contains("open")) {
-      moreMenu.classList.remove("open");
-      document.getElementById("btnTopMore")?.setAttribute("aria-expanded", "false");
+      closeTopMoreMenu();
+      return;
+    }
+    const tuwDrawer = document.getElementById("tuwLogDetailDrawer");
+    if (tuwDrawer && tuwDrawer.classList.contains("open")) {
+      if (typeof window.__tuwCloseDrawer === "function") window.__tuwCloseDrawer();
+      else {
+        tuwDrawer.classList.remove("open");
+        document.getElementById("tuwDrawerScrim")?.classList.remove("open");
+      }
       return;
     }
     const openModals = [...document.querySelectorAll(".modal-backdrop.open")];
@@ -20771,10 +23439,7 @@ document.addEventListener("DOMContentLoaded", () => {
   });
 
   // 方案 A：滑出配置抽屉 + 紧凑总控展开 + 顶栏更多菜单 + 手机端底部 4-Tab 绑定
-  const closeMoreMenu = () => {
-    document.getElementById("topMoreMenu")?.classList.remove("open");
-    document.getElementById("btnTopMore")?.setAttribute("aria-expanded", "false");
-  };
+  const closeMoreMenu = () => closeTopMoreMenu();
   document.getElementById("btnTopMore")?.addEventListener("click", ev => {
     ev.stopPropagation();
     const menu = document.getElementById("topMoreMenu");
@@ -20785,10 +23450,6 @@ document.addEventListener("DOMContentLoaded", () => {
   });
   document.addEventListener("click", ev => {
     if (!ev.target.closest("#topMoreWrap")) closeMoreMenu();
-  });
-  document.getElementById("btnMobileMenuOrb")?.addEventListener("click", () => {
-    closeMoreMenu();
-    document.getElementById("btnTopStatusOrb")?.click();
   });
   document.getElementById("btnMobileMenuSettings")?.addEventListener("click", () => {
     closeMoreMenu();
@@ -21046,6 +23707,7 @@ document.addEventListener("DOMContentLoaded", () => {
     }
   };
   document.getElementById("btnTopStatusOrb").onclick = () => {
+    closeTopMoreMenu();
     if (App.orbOpen) {
       App.orbPinned = false;
       closeStatusOrb(true);
@@ -21084,7 +23746,6 @@ document.addEventListener("DOMContentLoaded", () => {
   });
   document.getElementById("btnOrbToggle").onclick = ev => { ev.stopPropagation(); toggleIslandOpen(); };
   document.getElementById("btnOrbClose").onclick = () => closeStatusOrb(true);
-  document.getElementById("btnOpenStatusOrb").onclick = () => toggleIslandOpen();
   document.getElementById("btnOrbTestChat").onclick = ev => {
     ev.stopPropagation();
     const isIdlePreview = !hasAnyCloudMachineForOrb() && !App.running && !App.acquiring;
@@ -21208,8 +23869,9 @@ document.addEventListener("DOMContentLoaded", () => {
   document.getElementById("btnAlertSetupColab").onclick = () => openSetupModal("setupPaneColab");
   document.getElementById("btnAlertSetupVps").onclick = () => openSetupModal("setupPaneVps");
   document.getElementById("btnQuickConfigDrive").onclick = () => openSetupModal("setupPaneDrive");
-  document.getElementById("btnTopDiag").onclick = openDiag;
-  document.getElementById("btnTopRemote").onclick = openRemote;
+  document.getElementById("btnTopDiag").onclick = () => { closeTopMoreMenu(); openDiag(); };
+  document.getElementById("btnTopRemote").onclick = () => { closeTopMoreMenu(); openRemote(); };
+  document.getElementById("btnMenuGithubRepo")?.addEventListener("click", () => closeTopMoreMenu());
 
   // 向导式配置中心交互（步骤前进/后退/跳过 + 一键复制命令）
   document.querySelectorAll("#setupTabs .modal-tab-btn").forEach(btn => {
@@ -22166,6 +24828,7 @@ document.addEventListener("DOMContentLoaded", () => {
     } catch (_) {}
   };
   document.getElementById("cfgStopMode").onchange = toggleStopFields;
+  document.getElementById("cfgInjectStreamUsage")?.addEventListener("change", toggleStopFields);
   document.querySelectorAll("#settingsTabs .modal-tab-btn").forEach(btn => {
     btn.onclick = () => {
       document.querySelectorAll("#settingsTabs .modal-tab-btn").forEach(b => {
@@ -22820,7 +25483,7 @@ document.addEventListener("DOMContentLoaded", () => {
   }
 
   function openTimingHistoryModal(slotFilter = "all") {
-    document.getElementById("topMoreMenu")?.classList.remove("open");
+    closeTopMoreMenu();
     TimingHistoryState.filters.slot_id = String(slotFilter || "all");
     TimingHistoryState.offset = 0;
     const selSlot = document.getElementById("thFltSlot");
@@ -22933,7 +25596,7 @@ document.addEventListener("DOMContentLoaded", () => {
 
   document.getElementById("btnVersionUpdate")?.addEventListener("click", () => openUpdateModal(true));
   document.getElementById("btnTopCheckUpdate")?.addEventListener("click", () => {
-    document.getElementById("topMoreMenu")?.classList.remove("open");
+    closeTopMoreMenu();
     openUpdateModal(true);
   });
   document.getElementById("btnBannerOpenUpdate")?.addEventListener("click", () => openUpdateModal(false));
@@ -23055,9 +25718,16 @@ document.addEventListener("DOMContentLoaded", () => {
     const menuBtn = document.getElementById("btnMenuGithubStar");
     if (menuBtn) {
       menuBtn.disabled = Boolean(GithubStarState.busy);
-      menuBtn.textContent = starred
-        ? `★ 已点赞支持${countShort ? ` (${countShort})` : ""}`
-        : `⭐ 点赞支持项目${countShort ? ` (${countShort})` : ""}`;
+      menuBtn.classList?.toggle("is-starred", starred);
+      const lbl = document.getElementById("menuGithubStarLabel");
+      const cnt = document.getElementById("menuGithubStarCount");
+      if (lbl) {
+        lbl.textContent = starred ? "已点赞支持" : "点赞支持项目";
+      }
+      if (cnt) {
+        cnt.textContent = countShort || "";
+        if (cnt.style) cnt.style.display = countShort ? "" : "none";
+      }
     }
 
     const mobVal = document.getElementById("iosMobStarVal");
@@ -23137,7 +25807,7 @@ document.addEventListener("DOMContentLoaded", () => {
     handleGithubStarClick();
   });
   document.getElementById("btnMenuGithubStar")?.addEventListener("click", () => {
-    document.getElementById("topMoreMenu")?.classList.remove("open");
+    closeTopMoreMenu();
     handleGithubStarClick();
   });
   document.getElementById("btnIosPrefGithubStar")?.addEventListener("click", () => {
@@ -23152,6 +25822,1790 @@ document.addEventListener("DOMContentLoaded", () => {
 
   // 页面加载后立即异步获取一次公开 Star 总数与本机直通能力（不阻塞首屏）
   fetchGithubStarStatus(false).catch(() => {});
+
+  /* ===== 独立全屏 3-Tab「AI 用量与缓存观测台」交互引擎（UI Studio 视觉精修版 + 双峰值 tok/s） ===== */
+  const TUW_DONUT_PALETTE = [
+    "var(--tuw-c-read)",
+    "var(--tuw-c-input)",
+    "var(--tuw-c-write)",
+    "var(--tuw-c-line)",
+    "var(--tuw-c-output)",
+    "var(--tuw-c-danger)",
+    "var(--tuw-muted)",
+  ];
+  const TUW_PROTO_META = {
+    messages: { label: "Anthropic Messages", short: "Messages", badge: "purple", color: "var(--tuw-c-write)" },
+    chat: { label: "OpenAI Chat", short: "Chat", badge: "accent", color: "var(--tuw-c-input)" },
+    responses: { label: "OpenAI Responses", short: "Responses", badge: "ok", color: "var(--tuw-c-read)" },
+    media: { label: "多模态 Media", short: "Media", badge: "warn", color: "var(--tuw-c-line)" },
+    other: { label: "其他协议", short: "Other", badge: "", color: "var(--tuw-muted)" },
+  };
+  const TUW_FLAG_META = {
+    fallback: { label: "降载重试", cls: "warn", desc: "主槽位忙或异常后自动回退其他槽位重试" },
+    fallback_retry: { label: "降载重试", cls: "warn", desc: "主槽位忙或异常后自动回退其他槽位重试" },
+    abort: { label: "客户端断流", cls: "danger", desc: "生成尚未结束前客户端主动取消或连接断开" },
+    client_abort: { label: "客户端断流", cls: "danger", desc: "生成尚未结束前客户端主动取消或连接断开" },
+    stream_usage_injected: { label: "透明注入 usage", cls: "accent", desc: "网关自动向流式请求补齐 include_usage 统计" },
+    remote_sync: { label: "公网同步", cls: "purple", desc: "由远端 Colab 节点异步回传的直连聚合记录" },
+    estimated: { label: "估算值", cls: "warn", desc: "上游未返回明细时的保守估算" },
+  };
+  const TUW_AFFINITY_META = {
+    hit: { label: "亲和命中", cls: "ok" },
+    miss: { label: "换槽冷启", cls: "warn" },
+    none: { label: "无会话粘性", cls: "" },
+  };
+
+  const TuwState = {
+    view: "overview",
+    range: "all",
+    slot: "all",
+    protocol: "all",
+    model: "",
+    granularity: "auto",
+    chartMode: "tokens",
+    logQuery: "",
+    logStatus: "all",
+    logSort: "ts_desc",
+    logLimit: 30,
+    logOffset: 0,
+    logTotal: 0,
+    pruneMode: "expired",
+    summary: null,
+    events: [],
+    selectedEventId: null,
+    summarySeq: 0,
+    eventsSeq: 0,
+    loadingSummary: false,
+    loadingEvents: false,
+    searchTimer: 0,
+    resizeTimer: 0,
+    eventsDirty: true,
+    hoveredDonutIdx: -1,
+  };
+
+  function tuwProtoInfo(proto) {
+    const k = String(proto || "other").toLowerCase();
+    return TUW_PROTO_META[k] || { label: proto || "其他", short: proto || "Other", badge: "", color: "var(--tuw-muted)" };
+  }
+
+  function tuwFormatMs(ms) {
+    const v = Number(ms);
+    if (!Number.isFinite(v) || v <= 0) return "--";
+    if (v >= 60000) {
+      const mins = Math.floor(v / 60000);
+      const secs = Math.round((v % 60000) / 1000);
+      return `${mins}m ${secs}s`;
+    }
+    if (v >= 1000) return `${(v / 1000).toFixed(v >= 10000 ? 1 : 2)}s`;
+    return `${Math.round(v)}ms`;
+  }
+
+  function tuwFormatSavedDuration(ms) {
+    const v = Number(ms);
+    if (!Number.isFinite(v) || v <= 0) return "0s";
+    if (v >= 3600000) return `${(v / 3600000).toFixed(1)}h`;
+    if (v >= 60000) return `${(v / 60000).toFixed(1)}m`;
+    if (v >= 1000) return `${(v / 1000).toFixed(1)}s`;
+    return `${Math.round(v)}ms`;
+  }
+
+  function tuwFormatBytes(bytes) {
+    const v = Number(bytes || 0);
+    if (!Number.isFinite(v) || v <= 0) return "0 B";
+    if (v >= 1048576) return `${(v / 1048576).toFixed(2)} MB`;
+    if (v >= 1024) return `${(v / 1024).toFixed(1)} KB`;
+    return `${Math.round(v)} B`;
+  }
+
+  function tuwFormatTs(ts) {
+    const v = Number(ts || 0);
+    if (!Number.isFinite(v) || v <= 0) return "--";
+    const d = new Date(v * 1000);
+    const pad = n => String(n).padStart(2, "0");
+    return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+  }
+
+  function tuwFormatPct(val) {
+    if (val === null || val === undefined || !Number.isFinite(Number(val))) return "--";
+    return `${Number(val).toFixed(1)}%`;
+  }
+
+  function tuwFormatTps(val, suffix = " t/s") {
+    const v = Number(val);
+    if (!Number.isFinite(v) || v <= 0) return "--";
+    return `${v.toFixed(1)}${suffix}`;
+  }
+
+  function tuwHitColor(rate) {
+    const v = Number(rate);
+    if (!Number.isFinite(v)) return "var(--tuw-dim)";
+    if (v >= 60) return "var(--tuw-c-read)";
+    if (v >= 30) return "var(--tuw-c-line)";
+    return "var(--tuw-c-danger)";
+  }
+
+  function syncTuwThemeBtn() {
+    const btn = document.getElementById("btnTuwToggleTheme");
+    if (!btn) return;
+    const isDark = document.documentElement.getAttribute("data-theme") === "dark";
+    btn.textContent = isDark ? "☀ 浅色" : "☾ 深色";
+  }
+
+  function tuwSetLiveBadge(mode, text) {
+    const el = document.getElementById("tuwLiveBadge");
+    if (!el) return;
+    el.className = `tuw-live-badge${mode ? ` is-${mode}` : ""}`;
+    el.innerHTML = `<span class="tuw-live-dot"></span>${escapeHtml(text)}`;
+  }
+
+  function hideTuwTooltip() {
+    const tip = document.getElementById("tuwChartTooltip");
+    if (!tip) return;
+    tip.classList.remove("show");
+    tip.setAttribute("aria-hidden", "true");
+  }
+
+  function showTuwTooltip(clientX, clientY, html) {
+    const tip = document.getElementById("tuwChartTooltip");
+    if (!tip) return;
+    tip.innerHTML = html;
+    tip.classList.add("show");
+    tip.setAttribute("aria-hidden", "false");
+    const pad = 14;
+    const vw = window.innerWidth || 1280;
+    const vh = window.innerHeight || 800;
+    const rect = tip.getBoundingClientRect();
+    let left = clientX + 14;
+    let top = clientY - rect.height / 2;
+    if (left + rect.width + pad > vw) left = clientX - rect.width - 14;
+    if (left < pad) left = pad;
+    if (top + rect.height + pad > vh) top = vh - rect.height - pad;
+    if (top < pad) top = pad;
+    tip.style.left = `${Math.round(left)}px`;
+    tip.style.top = `${Math.round(top)}px`;
+  }
+
+  function closeTuwLogDetailDrawer() {
+    document.getElementById("tuwLogDetailDrawer")?.classList.remove("open");
+    document.getElementById("tuwDrawerScrim")?.classList.remove("open");
+    TuwState.selectedEventId = null;
+    document.querySelectorAll("#tuwLogTbody tr.is-selected").forEach(tr => tr.classList.remove("is-selected"));
+  }
+  window.__tuwCloseDrawer = closeTuwLogDetailDrawer;
+  window.__tuwOnModalClose = () => {
+    closeTuwLogDetailDrawer();
+    hideTuwTooltip();
+  };
+
+  /* Fritsch–Carlson 单调三次样条：丝滑且严格不过冲 0%~100% 边界 */
+  function tuwBuildSmoothPath(pts) {
+    const n = pts.length;
+    if (!n) return "";
+    if (n === 1) return `M${pts[0][0].toFixed(1)} ${pts[0][1].toFixed(1)}`;
+    if (n === 2) return `M${pts[0][0].toFixed(1)} ${pts[0][1].toFixed(1)} L${pts[1][0].toFixed(1)} ${pts[1][1].toFixed(1)}`;
+    const dxs = [], dys = [], ms = [];
+    for (let i = 0; i < n - 1; i++) {
+      const dx = (pts[i + 1][0] - pts[i][0]) || 1;
+      const dy = pts[i + 1][1] - pts[i][1];
+      dxs.push(dx);
+      dys.push(dy);
+      ms.push(dy / dx);
+    }
+    const c1s = [ms[0]];
+    for (let i = 0; i < dxs.length - 1; i++) {
+      const m = ms[i];
+      const mNext = ms[i + 1];
+      if (m * mNext <= 0) {
+        c1s.push(0);
+      } else {
+        const dx = dxs[i];
+        const dxNext = dxs[i + 1];
+        const common = dx + dxNext;
+        c1s.push((3 * common) / ((common + dxNext) / m + (common + dx) / mNext));
+      }
+    }
+    c1s.push(ms[ms.length - 1]);
+    let d = `M${pts[0][0].toFixed(1)} ${pts[0][1].toFixed(1)}`;
+    for (let i = 0; i < n - 1; i++) {
+      const dx3 = dxs[i] / 3;
+      const cp1x = pts[i][0] + dx3;
+      const cp1y = pts[i][1] + c1s[i] * dx3;
+      const cp2x = pts[i + 1][0] - dx3;
+      const cp2y = pts[i + 1][1] - c1s[i + 1] * dx3;
+      d += ` C${cp1x.toFixed(1)} ${cp1y.toFixed(1)}, ${cp2x.toFixed(1)} ${cp2y.toFixed(1)}, ${pts[i + 1][0].toFixed(1)} ${pts[i + 1][1].toFixed(1)}`;
+    }
+    return d;
+  }
+
+  function buildTuwCommonQueryParams(extra = {}) {
+    const qs = new URLSearchParams();
+    qs.set("range", TuwState.range || "all");
+    if (TuwState.slot && TuwState.slot !== "all") qs.set("slot", TuwState.slot);
+    if (TuwState.protocol && TuwState.protocol !== "all") qs.set("protocol", TuwState.protocol);
+    if (TuwState.model) qs.set("model", TuwState.model);
+    Object.entries(extra).forEach(([k, v]) => {
+      if (v !== undefined && v !== null && v !== "") qs.set(k, String(v));
+    });
+    return qs.toString();
+  }
+
+  function syncTuwFilterControlsUi() {
+    document.querySelectorAll("#tuwRangeSeg [data-tuw-range]").forEach(btn => {
+      btn.classList.toggle("active", btn.dataset.tuwRange === TuwState.range);
+    });
+    document.querySelectorAll("#tuwGranSeg [data-tuw-gran]").forEach(btn => {
+      btn.classList.toggle("active", btn.dataset.tuwGran === TuwState.granularity);
+    });
+    document.querySelectorAll("#tuwChartModeSeg [data-tuw-chart-mode]").forEach(btn => {
+      btn.classList.toggle("active", btn.dataset.tuwChartMode === TuwState.chartMode);
+    });
+    const slotSel = document.getElementById("tuwFltSlot");
+    if (slotSel) slotSel.value = TuwState.slot || "all";
+    const protoSel = document.getElementById("tuwFltProto");
+    if (protoSel) protoSel.value = TuwState.protocol || "all";
+    const chip = document.getElementById("tuwModelChip");
+    const chipTxt = document.getElementById("tuwModelChipText");
+    if (chip && chipTxt) {
+      chipTxt.textContent = TuwState.model ? `模型：${TuwState.model}` : "";
+      chip.classList.toggle("show", Boolean(TuwState.model));
+    }
+    document.querySelectorAll("#tuwLogStatusSeg [data-tuw-status]").forEach(btn => {
+      btn.classList.toggle("active", btn.dataset.tuwStatus === TuwState.logStatus);
+    });
+    const sortSel = document.getElementById("tuwLogSort");
+    if (sortSel) sortSel.value = TuwState.logSort;
+    syncTuwSortHeaders();
+    syncTuwThemeBtn();
+  }
+
+  function syncTuwSortHeaders() {
+    const [col, dir] = String(TuwState.logSort || "ts_desc").split("_");
+    const map = {
+      ts: "tuwSortIndTs",
+      tokens: "tuwSortIndTokens",
+      hit: "tuwSortIndHit",
+      ttft: "tuwSortIndTtft",
+      tps: "tuwSortIndTps",
+    };
+    Object.entries(map).forEach(([k, id]) => {
+      const el = document.getElementById(id);
+      if (!el) return;
+      el.textContent = k === col ? (dir === "asc" ? "↑" : "↓") : "";
+    });
+  }
+
+  function setTuwView(viewName, { fetchLogsIfNeeded = true } = {}) {
+    const valid = ["overview", "breakdown", "logs"].includes(viewName) ? viewName : "overview";
+    TuwState.view = valid;
+    hideTuwTooltip();
+    document.querySelectorAll("#tuwViewTabs [data-tuw-view]").forEach(btn => {
+      const active = btn.dataset.tuwView === valid;
+      btn.classList.toggle("active", active);
+      btn.setAttribute("aria-selected", String(active));
+    });
+    const panes = {
+      overview: document.getElementById("tuwViewOverview"),
+      breakdown: document.getElementById("tuwViewBreakdown"),
+      logs: document.getElementById("tuwViewLogs"),
+    };
+    Object.entries(panes).forEach(([k, el]) => {
+      if (el) el.classList.toggle("active", k === valid);
+    });
+    updateTuwEmptyStateVisibility();
+    const scroller = document.getElementById("tuwMainScroll");
+    if (scroller) scroller.scrollTop = 0;
+    if (valid === "overview" && TuwState.summary) {
+      requestAnimationFrame(() => {
+        renderTuwTrendChart(TuwState.summary?.series || [], TuwState.summary?.granularity || "day");
+        renderTuwHeatmap(TuwState.summary?.heatmap || []);
+      });
+    }
+    if (valid === "logs" && fetchLogsIfNeeded && TuwState.eventsDirty) {
+      loadTuwEvents();
+    }
+  }
+
+  function updateTuwEmptyStateVisibility() {
+    const sum = TuwState.summary;
+    const reqs = Number(sum?.totals?.requests || 0);
+    const hasFilter = TuwState.slot !== "all" || TuwState.protocol !== "all" || Boolean(TuwState.model);
+    const showEmpty = Boolean(sum) && reqs === 0 && TuwState.view !== "logs";
+    const emptyEl = document.getElementById("tuwEmptyState");
+    const ovEl = document.getElementById("tuwViewOverview");
+    const bdEl = document.getElementById("tuwViewBreakdown");
+    if (emptyEl) emptyEl.classList.toggle("show", showEmpty);
+    if (ovEl) ovEl.style.display = (TuwState.view === "overview" && !showEmpty) ? "flex" : "none";
+    if (bdEl) bdEl.style.display = (TuwState.view === "breakdown" && !showEmpty) ? "flex" : "none";
+    const resetBtn = document.getElementById("btnTuwEmptyReset");
+    if (resetBtn) resetBtn.style.display = hasFilter ? "inline-flex" : "none";
+    const titleEl = document.getElementById("tuwEmptyTitle");
+    if (titleEl) {
+      const rangeLabels = { round: "本轮", today: "今日", "7d": "近 7 天", "30d": "近 30 天", all: "全部历史" };
+      const rName = rangeLabels[TuwState.range] || TuwState.range;
+      titleEl.textContent = hasFilter
+        ? `当前筛选条件下（${rName}）暂无匹配的推理记录`
+        : `${rName}暂无推理用量记录`;
+    }
+  }
+
+  function renderTuwKpis(totals) {
+    const t = totals || {};
+    const totalTok = Number(t.total_tokens || 0);
+    const inTok = Number(t.input_tokens || 0);
+    const outTok = Number(t.output_tokens || 0);
+    const crTok = Number(t.cache_read_tokens || 0);
+    const ccTok = Number(t.cache_creation_tokens || 0);
+    const reqs = Number(t.requests || 0);
+    const hitReqs = Number(t.cache_hit_requests || 0);
+    const errCnt = Number(t.error_count || 0);
+
+    const setTxt = (id, v) => { const el = document.getElementById(id); if (el) el.textContent = v; };
+    setTxt("tuwKpiTotal", formatTokenCount(totalTok));
+    setTxt("tuwKpiReqBadge", `${reqs} 次${errCnt > 0 ? ` · ${errCnt} 错` : ""}`);
+    setTxt("tuwKpiTotalSub", `输入 ${formatTokenCount(inTok)} · 输出 ${formatTokenCount(outTok)}`);
+
+    const hitRate = t.cache_hit_rate !== undefined && t.cache_hit_rate !== null
+      ? Number(t.cache_hit_rate)
+      : computeCacheHitRate(crTok, inTok);
+    const hitValEl = document.getElementById("tuwKpiHitRate");
+    if (hitValEl) {
+      if (hitRate === null || !Number.isFinite(hitRate)) {
+        hitValEl.textContent = "--";
+        hitValEl.className = "tuw-kpi-val mono";
+      } else {
+        hitValEl.innerHTML = `${hitRate.toFixed(1)}<span class="tuw-kpi-unit">%</span>`;
+        hitValEl.className = "tuw-kpi-val mono" + (hitRate >= 50 ? " is-ok" : (hitRate < 25 ? " is-warn" : ""));
+      }
+    }
+    setTxt("tuwKpiHitReqBadge", reqs > 0 ? `${hitReqs}/${reqs} 命中` : "--");
+    setTxt("tuwKpiHitSub", `读 ${formatTokenCount(crTok)} · 写 ${formatTokenCount(ccTok)}`);
+
+    const savedMs = Number(t.saved_wait_ms || 0);
+    const savedTok = Number(t.saved_input_tokens || crTok || 0);
+    const savedEl = document.getElementById("tuwKpiSaved");
+    if (savedEl) {
+      if (savedMs > 0) {
+        const sStr = tuwFormatSavedDuration(savedMs);
+        const m = /^([\d.]+)(.*)$/.exec(sStr);
+        savedEl.innerHTML = m ? `${escapeHtml(m[1])}<span class="tuw-kpi-unit">${escapeHtml(m[2])}</span>` : escapeHtml(sStr);
+      } else {
+        savedEl.textContent = formatTokenCount(savedTok);
+      }
+    }
+    setTxt("tuwKpiSavedBadge", `免重算 ${formatTokenCount(savedTok)}`);
+    const hitTtft = Number(t.ttft_hit_p50_ms || t.ttft_hit_ms || 0);
+    const missTtft = Number(t.ttft_miss_p50_ms || t.ttft_miss_ms || 0);
+    const speedupStr = (hitTtft > 0 && missTtft > hitTtft) ? `（加速 ${(missTtft / hitTtft).toFixed(1)}×）` : "";
+    setTxt("tuwKpiSavedSub", savedMs > 0
+      ? `首字等待节省${speedupStr}`
+      : `前缀缓存累计跳过 ${formatTokenCount(savedTok)} 预填充`);
+
+    const p50 = Number(t.ttft_p50_ms || 0);
+    const p95 = Number(t.ttft_p95_ms || 0);
+    const ttftMain = p50 > 0 ? p50 : hitTtft;
+    const ttftEl = document.getElementById("tuwKpiTtftP50");
+    if (ttftEl) {
+      if (ttftMain > 0) {
+        const msStr = tuwFormatMs(ttftMain);
+        const m = /^([\d.]+)(.*)$/.exec(msStr);
+        ttftEl.innerHTML = m ? `${escapeHtml(m[1])}<span class="tuw-kpi-unit">${escapeHtml(m[2])}</span>` : escapeHtml(msStr);
+      } else {
+        ttftEl.textContent = "--";
+      }
+    }
+    setTxt("tuwKpiTtftP95Badge", p95 > 0 ? `P95 ${tuwFormatMs(p95)}` : "P95 --");
+    setTxt("tuwKpiTtftSub", `命中 ${tuwFormatMs(hitTtft)} · 冷启 ${tuwFormatMs(missTtft)}`);
+
+    // 第 5 栏：解码吞吐均值 + 单次峰值 peak_decode_tps + 并发窗口集群峰值 peak_cluster_tps
+    const avgTps = Number(t.avg_decode_tps || 0);
+    const peakSingle = Number(t.peak_decode_tps || 0);
+    const peakCluster = Number(t.peak_cluster_tps || 0);
+    const peakConc = Number(t.peak_cluster_concurrency || 0);
+    const peakTs = Number(t.peak_cluster_ts || 0);
+    const fallbacks = Number(t.fallback_retries || 0);
+
+    const tpsEl = document.getElementById("tuwKpiTps");
+    if (tpsEl) {
+      if (avgTps > 0) {
+        tpsEl.innerHTML = `${avgTps.toFixed(1)}<span class="tuw-kpi-unit">tok/s</span>`;
+      } else {
+        tpsEl.textContent = "--";
+      }
+    }
+    const peakBadge = document.getElementById("tuwKpiFallbackBadge");
+    if (peakBadge) {
+      if (peakCluster > 0) {
+        const concSuffix = peakConc > 1 ? ` (${peakConc}路)` : "";
+        peakBadge.textContent = `集群峰 ${peakCluster.toFixed(1)} t/s${concSuffix}`;
+        peakBadge.className = `tuw-kpi-tag ${peakConc > 1 ? "is-ok" : "is-accent"} mono`;
+        peakBadge.title = `集群并发峰值 ${peakCluster.toFixed(1)} tok/s（${peakConc} 路并发${peakTs > 0 ? ` · ${tuwFormatTs(peakTs)}` : ""}）${fallbacks > 0 ? `；降载重试 ${fallbacks} 次` : ""}`;
+      } else if (fallbacks > 0) {
+        peakBadge.textContent = `${fallbacks} 降载`;
+        peakBadge.className = "tuw-kpi-tag is-warn mono";
+      } else {
+        peakBadge.textContent = "集群峰 --";
+        peakBadge.className = "tuw-kpi-tag mono";
+      }
+    }
+    const perfSubEl = document.getElementById("tuwKpiPerfSub");
+    if (perfSubEl) {
+      const parts = [];
+      if (peakSingle > 0) parts.push(`单峰 ${peakSingle.toFixed(1)} t/s`);
+      if (peakCluster > 0) parts.push(`并发 ${peakConc > 1 ? `${peakConc}路` : "1路"}`);
+      if (fallbacks > 0) parts.push(`${fallbacks} 降载`);
+      if (!parts.length) {
+        const affRate = t.affinity_hit_rate !== null && t.affinity_hit_rate !== undefined
+          ? `${Number(t.affinity_hit_rate).toFixed(0)}%` : "--";
+        const cuRate = t.tokens_per_cu !== null && t.tokens_per_cu !== undefined && Number(t.tokens_per_cu) > 0
+          ? `${formatTokenCount(t.tokens_per_cu)}/CU` : "--";
+        parts.push(`亲和 ${affRate}`, `性价比 ${cuRate}`);
+      }
+      const txt = parts.join(" · ");
+      perfSubEl.textContent = txt;
+      perfSubEl.title = `单次请求峰值 ${peakSingle > 0 ? `${peakSingle.toFixed(1)} tok/s` : "--"} · 集群并发峰值 ${peakCluster > 0 ? `${peakCluster.toFixed(1)} tok/s (${peakConc}路)` : "--"}${fallbacks > 0 ? ` · 降载重试 ${fallbacks} 次` : ""}`;
+    }
+  }
+
+  function renderTuwLowCacheBanner(lowModels) {
+    const banner = document.getElementById("tuwLowCacheBanner");
+    const chips = document.getElementById("tuwLowCacheChips");
+    const sumEl = document.getElementById("tuwLowCacheSummary");
+    if (!banner || !chips) return;
+    const list = Array.isArray(lowModels) ? lowModels : [];
+    if (!list.length) {
+      banner.classList.remove("show");
+      chips.innerHTML = "";
+      return;
+    }
+    banner.classList.add("show");
+    if (sumEl) {
+      sumEl.textContent = `有 ${list.length} 个模型近期缓存命中率低于 30%，建议核查系统提示词稳定性`;
+    }
+    chips.innerHTML = list.slice(0, 6).map(m => {
+      const mid = String(m.model_id || "");
+      return `<button type="button" class="tuw-low-chip mono" data-tuw-pick-model="${escapeHtml(mid)}" title="点击下钻查看 ${escapeHtml(mid)}">${escapeHtml(mid)} · ${tuwFormatPct(m.cache_hit_rate)} →</button>`;
+    }).join("");
+    chips.querySelectorAll("[data-tuw-pick-model]").forEach(btn => {
+      btn.addEventListener("click", () => applyTuwModelDrilldown(btn.dataset.tuwPickModel || ""));
+    });
+  }
+
+  function renderTuwTrendChart(series, granularity) {
+    const wrap = document.getElementById("tuwTrendChartWrap");
+    if (!wrap) return;
+    const list = Array.isArray(series) ? series : [];
+    const legendEl = document.getElementById("tuwTrendLegend");
+    if (legendEl) {
+      if (TuwState.chartMode === "requests") {
+        legendEl.innerHTML = [
+          `<span class="tuw-legend-item"><span class="tuw-swatch" style="background:var(--tuw-c-input);"></span>请求次数</span>`,
+          `<span class="tuw-legend-item"><span class="tuw-swatch is-line" style="background:var(--tuw-c-line);"></span>缓存命中率 (%)</span>`,
+        ].join("");
+      } else {
+        legendEl.innerHTML = [
+          `<span class="tuw-legend-item"><span class="tuw-swatch" style="background:var(--tuw-c-read);"></span>缓存读取</span>`,
+          `<span class="tuw-legend-item"><span class="tuw-swatch" style="background:var(--tuw-c-write);"></span>缓存写入</span>`,
+          `<span class="tuw-legend-item"><span class="tuw-swatch" style="background:var(--tuw-c-input);"></span>常规输入</span>`,
+          `<span class="tuw-legend-item"><span class="tuw-swatch" style="background:var(--tuw-c-output);"></span>输出与思考</span>`,
+          `<span class="tuw-legend-item"><span class="tuw-swatch is-line" style="background:var(--tuw-c-line);"></span>缓存命中率 (%)</span>`,
+        ].join("");
+      }
+    }
+    if (!list.length) {
+      wrap.innerHTML = `<div class="tuw-chart-empty">当前范围尚无时间序列样本（粒度：${granularity === "hour" ? "按小时" : "按天"}）</div>`;
+      return;
+    }
+
+    const measuredW = Math.round(wrap.getBoundingClientRect().width || wrap.clientWidth || 0);
+    const W = Math.max(300, measuredW || 1100);
+    const isCompact = W < 520;
+    const H = isCompact ? 210 : 252;
+    const padL = isCompact ? 42 : 52;
+    const padR = isCompact ? 36 : 44;
+    const padT = 16;
+    const padB = 28;
+    const plotW = W - padL - padR;
+    const plotH = H - padT - padB;
+    const isReqMode = TuwState.chartMode === "requests";
+
+    let rawMax = 0;
+    list.forEach(item => {
+      const val = isReqMode ? Number(item.requests || 0) : Number(item.total_tokens || 0);
+      if (val > rawMax) rawMax = val;
+    });
+    if (rawMax <= 0) rawMax = 10;
+    const pow10 = Math.pow(10, Math.floor(Math.log10(rawMax)));
+    const niceMult = [1, 1.2, 1.5, 2, 2.5, 3, 4, 5, 6, 8, 10].find(m => m * pow10 >= rawMax) || 10;
+    const yMax = niceMult * pow10;
+
+    const n = list.length;
+    const stepX = plotW / Math.max(1, n);
+    const barW = Math.max(6, Math.min(28, stepX * 0.48));
+    const yOfPct = pct => padT + plotH - (Math.max(0, Math.min(100, pct)) / 100) * plotH;
+
+    const gridParts = [];
+    for (let i = 0; i <= 4; i++) {
+      const ratio = i / 4;
+      const y = padT + plotH * (1 - ratio);
+      const lv = yMax * ratio;
+      const lvStr = isReqMode ? String(Math.round(lv)) : formatTokenCount(lv);
+      gridParts.push(`<line class="tuw-svg-grid" x1="${padL}" y1="${y.toFixed(1)}" x2="${W - padR}" y2="${y.toFixed(1)}"/>`);
+      gridParts.push(`<text class="tuw-svg-axis-label" x="${padL - 8}" y="${(y + 3.5).toFixed(1)}" text-anchor="end">${escapeHtml(lvStr)}</text>`);
+      gridParts.push(`<text class="tuw-svg-axis-label" x="${W - padR + 8}" y="${(y + 3.5).toFixed(1)}" text-anchor="start">${Math.round(ratio * 100)}%</text>`);
+    }
+
+    const hoverBands = [];
+    const bars = [];
+    const ptRuns = [];
+    let curRun = [];
+    const dots = [];
+    const xLabels = [];
+    const hitCols = [];
+    const maxLabels = isCompact ? 5 : 11;
+    const labelStride = Math.max(1, Math.ceil(n / maxLabels));
+    const minLabelGap = isCompact ? 48 : 54;
+    let lastLabelX = -999;
+
+    list.forEach((item, idx) => {
+      const cx = padL + idx * stepX + stepX / 2;
+      const bx = cx - barW / 2;
+      const colX = padL + idx * stepX;
+
+      hoverBands.push(`<rect class="tuw-svg-hover-band" data-tuw-band="${idx}" x="${colX.toFixed(1)}" y="${padT}" width="${stepX.toFixed(1)}" height="${plotH}" rx="5"/>`);
+
+      if (isReqMode) {
+        const reqs = Number(item.requests || 0);
+        const h = Math.max(reqs > 0 ? 2 : 0, (reqs / yMax) * plotH);
+        const y = padT + plotH - h;
+        if (h > 0) {
+          bars.push(`<rect x="${bx.toFixed(1)}" y="${y.toFixed(1)}" width="${barW.toFixed(1)}" height="${h.toFixed(1)}" rx="4" fill="var(--tuw-c-input)" opacity="0.88"/>`);
+        }
+      } else {
+        const cr = Number(item.cache_read_tokens || 0);
+        const cc = Number(item.cache_creation_tokens || 0);
+        const fi = Number(item.fresh_input_tokens || 0);
+        const out = Number(item.output_tokens || 0);
+        const segs = [
+          { v: cr, color: "var(--tuw-c-read)" },
+          { v: cc, color: "var(--tuw-c-write)" },
+          { v: fi, color: "var(--tuw-c-input)" },
+          { v: out, color: "var(--tuw-c-output)" },
+        ].filter(s => s.v > 0);
+        let accY = padT + plotH;
+        segs.forEach((s, si) => {
+          const h = Math.max(1.2, (s.v / yMax) * plotH);
+          accY -= h;
+          const isTop = si === segs.length - 1;
+          bars.push(`<rect x="${bx.toFixed(1)}" y="${accY.toFixed(1)}" width="${barW.toFixed(1)}" height="${h.toFixed(1)}" rx="${isTop ? 4 : 0}" fill="${s.color}" opacity="0.9"/>`);
+        });
+      }
+
+      const rate = item.cache_hit_rate !== null && item.cache_hit_rate !== undefined && Number.isFinite(Number(item.cache_hit_rate))
+        ? Number(item.cache_hit_rate)
+        : null;
+      if (rate !== null) {
+        const py = yOfPct(rate);
+        curRun.push([cx, py]);
+        dots.push(`<circle cx="${cx.toFixed(1)}" cy="${py.toFixed(1)}" r="${n > 36 ? 2.4 : 3}" fill="var(--tuw-c-line)" stroke="var(--tuw-surface)" stroke-width="1.5"/>`);
+      } else if (curRun.length) {
+        ptRuns.push(curRun);
+        curRun = [];
+      }
+
+      const isLast = idx === n - 1;
+      if ((idx % labelStride === 0 || isLast) && (cx - lastLabelX >= minLabelGap || idx === 0)) {
+        const lbl = String(item.label || item.bucket || "");
+        xLabels.push(`<text class="tuw-svg-axis-label" x="${cx.toFixed(1)}" y="${H - 8}" text-anchor="middle">${escapeHtml(lbl)}</text>`);
+        lastLabelX = cx;
+      }
+
+      hitCols.push(`<rect class="tuw-svg-hit-col" data-tuw-idx="${idx}" x="${colX.toFixed(1)}" y="${padT}" width="${stepX.toFixed(1)}" height="${plotH}"/>`);
+    });
+    if (curRun.length) ptRuns.push(curRun);
+
+    const areaPaths = [];
+    const linePaths = [];
+    ptRuns.forEach(run => {
+      if (!run.length) return;
+      const d = tuwBuildSmoothPath(run);
+      linePaths.push(`<path d="${d}" fill="none" stroke="var(--tuw-c-line)" stroke-width="2" stroke-linecap="round"/>`);
+      if (run.length >= 2) {
+        const areaD = `${d} L${run[run.length - 1][0].toFixed(1)} ${(padT + plotH).toFixed(1)} L${run[0][0].toFixed(1)} ${(padT + plotH).toFixed(1)} Z`;
+        areaPaths.push(`<path d="${areaD}" fill="url(#tuwLineAreaGrad)"/>`);
+      }
+    });
+
+    const guideLine = `<line class="tuw-svg-guide" id="tuwTrendGuide" x1="0" y1="${padT}" x2="0" y2="${padT + plotH}"/>`;
+
+    wrap.innerHTML = `<svg class="tuw-trend-svg" viewBox="0 0 ${W} ${H}" width="${W}" height="${H}" role="img" aria-label="Token 消耗与前缀缓存命中趋势图">
+      <defs>
+        <linearGradient id="tuwLineAreaGrad" x1="0" y1="0" x2="0" y2="1">
+          <stop offset="0%" stop-color="var(--tuw-c-line)" stop-opacity="0.14"/>
+          <stop offset="100%" stop-color="var(--tuw-c-line)" stop-opacity="0.0"/>
+        </linearGradient>
+      </defs>
+      ${gridParts.join("")}
+      ${hoverBands.join("")}
+      ${areaPaths.join("")}
+      ${bars.join("")}
+      ${guideLine}
+      ${linePaths.join("")}
+      ${dots.join("")}
+      ${xLabels.join("")}
+      ${hitCols.join("")}
+    </svg>`;
+
+    const guideEl = wrap.querySelector("#tuwTrendGuide");
+    const clearHover = () => {
+      wrap.querySelectorAll(".tuw-svg-hover-band.active").forEach(b => b.classList.remove("active"));
+      if (guideEl) guideEl.classList.remove("active");
+      hideTuwTooltip();
+    };
+    wrap.onmouseleave = clearHover;
+    wrap.querySelectorAll(".tuw-svg-hit-col").forEach(col => {
+      const idx = Number(col.dataset.tuwIdx);
+      const item = list[idx];
+      if (!item) return;
+      const cx = padL + idx * stepX + stepX / 2;
+      const onMove = ev => {
+        wrap.querySelectorAll(".tuw-svg-hover-band.active").forEach(b => b.classList.remove("active"));
+        wrap.querySelector(`[data-tuw-band="${idx}"]`)?.classList.add("active");
+        if (guideEl) {
+          guideEl.setAttribute("x1", cx.toFixed(1));
+          guideEl.setAttribute("x2", cx.toFixed(1));
+          guideEl.classList.add("active");
+        }
+        const tipHtml = `
+          <div class="tuw-tt-title">${escapeHtml(item.bucket || item.label || "--")}</div>
+          <div class="tuw-tt-row"><span class="tuw-tt-k">总消耗</span><span class="tuw-tt-v">${formatTokenCount(item.total_tokens)}</span></div>
+          <div class="tuw-tt-row"><span class="tuw-tt-k"><span class="tuw-swatch" style="background:var(--tuw-c-read);"></span>缓存读取</span><span class="tuw-tt-v">${formatTokenCount(item.cache_read_tokens)}</span></div>
+          <div class="tuw-tt-row"><span class="tuw-tt-k"><span class="tuw-swatch" style="background:var(--tuw-c-write);"></span>缓存写入</span><span class="tuw-tt-v">${formatTokenCount(item.cache_creation_tokens)}</span></div>
+          <div class="tuw-tt-row"><span class="tuw-tt-k"><span class="tuw-swatch" style="background:var(--tuw-c-input);"></span>常规输入</span><span class="tuw-tt-v">${formatTokenCount(item.fresh_input_tokens)}</span></div>
+          <div class="tuw-tt-row"><span class="tuw-tt-k"><span class="tuw-swatch" style="background:var(--tuw-c-output);"></span>输出思考</span><span class="tuw-tt-v">${formatTokenCount(item.output_tokens)}</span></div>
+          <div class="tuw-tt-row" style="margin-top:5px;padding-top:5px;border-top:1px solid rgba(255,255,255,0.10);"><span class="tuw-tt-k">请求 / 命中率</span><span class="tuw-tt-v">${Number(item.requests || 0)} 次 · ${tuwFormatPct(item.cache_hit_rate)}</span></div>
+          <div class="tuw-tt-row"><span class="tuw-tt-k">均值 / 峰值速率</span><span class="tuw-tt-v">${tuwFormatTps(item.avg_decode_tps, "")} / ${tuwFormatTps(item.peak_decode_tps, " t/s")}</span></div>
+        `;
+        showTuwTooltip(ev.clientX, ev.clientY, tipHtml);
+      };
+      col.addEventListener("mouseenter", onMove);
+      col.addEventListener("mousemove", onMove);
+    });
+  }
+
+  function renderTuwDonutChart(byModel, totalTokens) {
+    const body = document.getElementById("tuwDonutBody");
+    const countBadge = document.getElementById("tuwDonutCountBadge");
+    if (!body) return;
+    const list = Array.isArray(byModel) ? byModel.filter(m => Number(m.total_tokens || 0) > 0) : [];
+    const grand = Number(totalTokens || 0) || list.reduce((acc, m) => acc + Number(m.total_tokens || 0), 0);
+    if (countBadge) countBadge.textContent = `${list.length} 个模型`;
+    if (!list.length || grand <= 0) {
+      body.innerHTML = `<div class="tuw-chart-empty" style="grid-column:1/-1;height:160px;">暂无模型消耗分布数据</div>`;
+      return;
+    }
+
+    const top = list.slice(0, 6).map((m, i) => ({
+      model_id: String(m.model_id || "未知模型"),
+      drillable: true,
+      tokens: Number(m.total_tokens || 0),
+      requests: Number(m.requests || 0),
+      hitRate: m.cache_hit_rate,
+      peakTps: m.peak_decode_tps,
+      color: TUW_DONUT_PALETTE[i % TUW_DONUT_PALETTE.length],
+    }));
+    if (list.length > 6) {
+      const rest = list.slice(6);
+      const restTok = rest.reduce((a, m) => a + Number(m.total_tokens || 0), 0);
+      const restReq = rest.reduce((a, m) => a + Number(m.requests || 0), 0);
+      const restCr = rest.reduce((a, m) => a + Number(m.cache_read_tokens || 0), 0);
+      const restIn = rest.reduce((a, m) => a + Number(m.input_tokens || 0), 0);
+      const restPeak = rest.reduce((mx, m) => Math.max(mx, Number(m.peak_decode_tps || 0)), 0);
+      top.push({
+        model_id: `其他 ${rest.length} 个模型`,
+        drillable: false,
+        tokens: restTok,
+        requests: restReq,
+        hitRate: computeCacheHitRate(restCr, restIn),
+        peakTps: restPeak > 0 ? restPeak : null,
+        color: TUW_DONUT_PALETTE[6],
+      });
+    }
+
+    const r = 58;
+    const cx = 75;
+    const cy = 75;
+    const circ = 2 * Math.PI * r;
+    const gap = top.length > 1 ? 3.2 : 0;
+    let offset = 0;
+    const segsSvg = top.map((item, idx) => {
+      const frac = item.tokens / grand;
+      const len = Math.max(3, frac * circ - gap);
+      const arc = `<circle class="tuw-donut-seg" data-tuw-didx="${idx}" cx="${cx}" cy="${cy}" r="${r}" fill="none" stroke="${item.color}" stroke-width="12" stroke-dasharray="${len.toFixed(2)} ${(circ - len).toFixed(2)}" stroke-dashoffset="${(-offset).toFixed(2)}" stroke-linecap="butt"/>`;
+      offset += frac * circ;
+      return arc;
+    }).join("");
+
+    const legendHtml = top.map((item, idx) => {
+      const pct = ((item.tokens / grand) * 100).toFixed(1);
+      const isSelected = item.drillable && TuwState.model === item.model_id;
+      const hr = item.hitRate !== null && item.hitRate !== undefined && Number.isFinite(Number(item.hitRate)) ? Number(item.hitRate) : null;
+      const hitColor = hr === null ? "var(--tuw-muted)" : (hr >= 60 ? "var(--tuw-c-read-text)" : (hr < 30 ? "var(--tuw-c-danger-text)" : "var(--tuw-muted)"));
+      return `<button type="button" class="tuw-donut-row${isSelected ? " is-active" : ""}" data-tuw-didx="${idx}" title="${item.drillable ? `点击按 ${escapeHtml(item.model_id)} 下钻筛选` : escapeHtml(item.model_id)}">
+        <div class="tuw-donut-row-top">
+          <span class="tuw-donut-name"><span class="tuw-swatch" style="background:${item.color};"></span><span class="tuw-donut-name-text mono">${escapeHtml(item.model_id)}</span></span>
+          <span class="tuw-donut-pct mono">${pct}%</span>
+        </div>
+        <div class="tuw-donut-bar-track"><div class="tuw-donut-bar-fill" style="width:${pct}%;background:${item.color};"></div></div>
+        <div class="tuw-donut-meta mono">
+          <span>${item.requests} 次${Number(item.peakTps || 0) > 0 ? ` · 峰 ${Number(item.peakTps).toFixed(1)} t/s` : ""}</span>
+          <span style="color:${hitColor};">${hr !== null ? `缓存命中 ${hr.toFixed(1)}%` : formatTokenCount(item.tokens)}</span>
+        </div>
+      </button>`;
+    }).join("");
+
+    body.innerHTML = `
+      <div class="tuw-donut-svg-box">
+        <svg class="tuw-donut-svg" viewBox="0 0 150 150" role="img" aria-label="模型消耗环形分布图">
+          <circle cx="${cx}" cy="${cy}" r="${r}" fill="none" stroke="var(--tuw-track)" stroke-width="12"/>
+          <g transform="rotate(-90 ${cx} ${cy})">${segsSvg}</g>
+        </svg>
+        <div class="tuw-donut-center">
+          <div class="tuw-donut-center-val mono" id="tuwDonutCenterVal">${formatTokenCount(grand)}</div>
+          <div class="tuw-donut-center-sub" id="tuwDonutCenterSub">${list.length} 个模型</div>
+        </div>
+      </div>
+      <div class="tuw-donut-legend">${legendHtml}</div>
+    `;
+
+    const cv = body.querySelector("#tuwDonutCenterVal");
+    const cs = body.querySelector("#tuwDonutCenterSub");
+    const applyHover = hi => {
+      body.querySelectorAll(".tuw-donut-seg").forEach(seg => {
+        const si = Number(seg.dataset.tuwDidx);
+        seg.style.opacity = (hi < 0 || si === hi) ? "1" : "0.28";
+        seg.setAttribute("stroke-width", si === hi ? "15" : "12");
+      });
+      body.querySelectorAll(".tuw-donut-row").forEach(row => {
+        row.classList.toggle("is-hover", Number(row.dataset.tuwDidx) === hi);
+      });
+      if (cv && cs) {
+        if (hi < 0 || !top[hi]) {
+          cv.textContent = formatTokenCount(grand);
+          cs.textContent = `${list.length} 个模型`;
+        } else {
+          const item = top[hi];
+          cv.textContent = `${((item.tokens / grand) * 100).toFixed(1)}%`;
+          cs.textContent = item.hitRate !== null && item.hitRate !== undefined
+            ? `命中 ${Number(item.hitRate).toFixed(1)}%`
+            : formatTokenCount(item.tokens);
+        }
+      }
+    };
+
+    body.querySelectorAll("[data-tuw-didx]").forEach(el => {
+      const idx = Number(el.dataset.tuwDidx);
+      const item = top[idx];
+      if (!item) return;
+      el.addEventListener("mouseenter", () => applyHover(idx));
+      el.addEventListener("mouseleave", () => applyHover(-1));
+      el.addEventListener("click", () => {
+        if (!item.drillable) return;
+        applyTuwModelDrilldown(TuwState.model === item.model_id ? "" : item.model_id);
+      });
+    });
+  }
+
+  function renderTuwHeatmap(heatmap) {
+    const wrap = document.getElementById("tuwHeatmapWrap");
+    const peakMeta = document.getElementById("tuwHeatPeakMeta");
+    if (!wrap) return;
+    const raw = Array.isArray(heatmap) ? heatmap : [];
+    if (!raw.length) {
+      if (peakMeta) peakMeta.textContent = "活跃 0 天";
+      wrap.innerHTML = `<div class="tuw-chart-empty" style="height:146px;">暂无近半年活跃数据</div>`;
+      return;
+    }
+
+    const cells = raw.slice(-182);
+    const cols = [];
+    let curCol = new Array(7).fill(null);
+    cells.forEach((cell, idx) => {
+      const wd = Number.isInteger(cell.weekday) ? ((cell.weekday % 7) + 7) % 7 : (idx % 7);
+      if (idx > 0 && wd === 0) {
+        cols.push(curCol);
+        curCol = new Array(7).fill(null);
+      }
+      curCol[wd] = cell;
+    });
+    if (curCol.some(Boolean)) cols.push(curCol);
+
+    // 按容器实宽 1:1 像素计算：锁定精致方格尺寸（12–16px）与恒定 10.5px 轴字号，根治 viewBox 拉伸失真和撑高行高
+    const measuredW = Math.round(wrap.getBoundingClientRect().width || wrap.clientWidth || 0);
+    const padL = 22;
+    const padR = 2;
+    const padT = 18;
+    const padB = 2;
+    const nCols = Math.max(1, cols.length);
+    const targetAvail = Math.max(390, (measuredW || 620) - padL - padR);
+    const colStep = Math.max(15, Math.min(23, Math.floor(targetAvail / nCols)));
+    const cellSize = Math.max(11, Math.min(16, colStep - 4));
+    const rowGap = Math.max(3, Math.min(5, Math.round((colStep - cellSize) * 0.8)));
+    const rowStep = cellSize + rowGap;
+    const gridW = (nCols - 1) * colStep + cellSize;
+    const svgW = padL + gridW + padR;
+    const svgH = padT + 6 * rowStep + cellSize + padB;
+    const heatVars = ["var(--tuw-heat-0)", "var(--tuw-heat-1)", "var(--tuw-heat-2)", "var(--tuw-heat-3)", "var(--tuw-heat-4)"];
+
+    const monthLabels = [];
+    let lastMonth = "";
+    let lastMonthX = -999;
+    const rects = [];
+    let activeDays = 0;
+    let totalHeatTokens = 0;
+    let maxDayTokens = 0;
+
+    cols.forEach((col, cIdx) => {
+      const x = padL + cIdx * colStep;
+      const firstValid = col.find(Boolean);
+      if (firstValid && firstValid.day_str) {
+        const m = String(firstValid.day_str).slice(5, 7);
+        if (m && m !== lastMonth && (x - lastMonthX >= 36 || lastMonthX < 0)) {
+          lastMonth = m;
+          lastMonthX = x;
+          monthLabels.push(`<text class="tuw-svg-axis-label" x="${x}" y="12">${Number(m)}月</text>`);
+        }
+      }
+      col.forEach((cell, rIdx) => {
+        if (!cell) return;
+        const y = padT + rIdx * rowStep;
+        const lv = Math.max(0, Math.min(4, Number(cell.level || 0)));
+        const dayTok = Number(cell.total_tokens || 0);
+        if (Number(cell.requests || 0) > 0 || dayTok > 0) {
+          activeDays += 1;
+          totalHeatTokens += dayTok;
+          if (dayTok > maxDayTokens) maxDayTokens = dayTok;
+        }
+        rects.push(`<rect class="tuw-heat-cell" data-tuw-hday="${escapeHtml(cell.day_str || "")}" x="${x}" y="${y}" width="${cellSize}" height="${cellSize}" rx="3.2" fill="${heatVars[lv]}"/>`);
+      });
+    });
+
+    if (peakMeta) {
+      peakMeta.textContent = `活跃 ${activeDays} 天${maxDayTokens > 0 ? ` · 日峰 ${formatTokenCount(maxDayTokens)}` : ""}`;
+    }
+
+    const dayLabels = [
+      { r: 0, text: "一" },
+      { r: 2, text: "三" },
+      { r: 4, text: "五" },
+    ].map(d => `<text class="tuw-svg-axis-label" x="${padL - 7}" y="${padT + d.r * rowStep + Math.round(cellSize * 0.78)}" text-anchor="end">${d.text}</text>`).join("");
+
+    wrap.innerHTML = `
+      <div class="tuw-heat-scroll" id="tuwHeatScroll">
+        <svg class="tuw-heat-svg" viewBox="0 0 ${svgW} ${svgH}" width="${svgW}" height="${svgH}" role="img" aria-label="近半年活跃日历热力图">
+          ${monthLabels.join("")}
+          ${dayLabels}
+          ${rects.join("")}
+        </svg>
+      </div>
+      <div class="tuw-heat-footer">
+        <span>近 ${cells.length} 天累计 <strong class="mono" style="color:var(--tuw-fg);">${formatTokenCount(totalHeatTokens)}</strong> Token</span>
+        <span class="tuw-heat-scale" aria-label="热力图图例">
+          <span>少</span>
+          ${heatVars.map(c => `<span class="tuw-heat-box" style="background:${c};"></span>`).join("")}
+          <span>多</span>
+        </span>
+      </div>
+    `;
+    const heatScroll = wrap.querySelector("#tuwHeatScroll");
+    if (heatScroll && heatScroll.scrollWidth > heatScroll.clientWidth) {
+      heatScroll.scrollLeft = heatScroll.scrollWidth;
+    }
+
+    const byDay = new Map();
+    cells.forEach(c => { if (c && c.day_str) byDay.set(String(c.day_str), c); });
+    wrap.onmouseleave = hideTuwTooltip;
+    wrap.querySelectorAll(".tuw-heat-cell").forEach(rect => {
+      const info = byDay.get(rect.dataset.tuwHday || "");
+      if (!info) return;
+      const onMove = ev => {
+        const html = `
+          <div class="tuw-tt-title">${escapeHtml(info.day_str)}</div>
+          <div class="tuw-tt-row"><span class="tuw-tt-k">当日 Token</span><span class="tuw-tt-v">${formatTokenCount(info.total_tokens)}</span></div>
+          <div class="tuw-tt-row"><span class="tuw-tt-k">请求次数</span><span class="tuw-tt-v">${Number(info.requests || 0)} 次</span></div>
+          <div class="tuw-tt-row"><span class="tuw-tt-k">缓存读取</span><span class="tuw-tt-v">${formatTokenCount(info.cache_read_tokens)}</span></div>
+          <div class="tuw-tt-row"><span class="tuw-tt-k">缓存命中率</span><span class="tuw-tt-v">${tuwFormatPct(info.cache_hit_rate)}</span></div>
+        `;
+        showTuwTooltip(ev.clientX, ev.clientY, html);
+      };
+      rect.addEventListener("mouseenter", onMove);
+      rect.addEventListener("mousemove", onMove);
+    });
+  }
+
+  function renderTuwBottomCards(totals) {
+    const t = totals || {};
+    const mixBody = document.getElementById("tuwMixBody");
+    const mixSub = document.getElementById("tuwMixSub");
+    if (mixBody) {
+      const cr = Number(t.cache_read_tokens || 0);
+      const cc = Number(t.cache_creation_tokens || 0);
+      const fi = Number(t.fresh_input_tokens || Math.max(0, Number(t.input_tokens || 0) - cr - cc));
+      const rea = Number(t.reasoning_tokens || 0);
+      const outPlain = Math.max(0, Number(t.output_tokens || 0) - rea);
+      const sum = cr + cc + fi + outPlain + rea;
+      if (mixSub) {
+        const hr = t.cache_hit_rate !== null && t.cache_hit_rate !== undefined ? Number(t.cache_hit_rate) : null;
+        mixSub.textContent = hr !== null
+          ? `缓存读取占总输入 ${hr.toFixed(1)}%，显著降低重复 Prefill 算力`
+          : "包含前缀缓存读/写、常规输入及深度思考输出占比";
+      }
+      const segs = [
+        { label: "缓存读取", val: cr, color: "var(--tuw-c-read)" },
+        { label: "缓存写入", val: cc, color: "var(--tuw-c-write)" },
+        { label: "常规输入", val: fi, color: "var(--tuw-c-input)" },
+        { label: "常规输出", val: outPlain, color: "var(--tuw-c-output)" },
+        { label: "思考推理", val: rea, color: "var(--tuw-c-reason)" },
+      ];
+      const barHtml = sum > 0
+        ? segs.filter(s => s.val > 0).map(s => `<div class="tuw-seg-part" style="flex:${s.val} 0 0;background:${s.color};" title="${s.label}: ${formatTokenCount(s.val)}"></div>`).join("")
+        : "";
+      const listHtml = segs.map(s => {
+        const pct = sum > 0 ? `${((s.val / sum) * 100).toFixed(1)}%` : "0.0%";
+        return `<div class="tuw-mix-item">
+          <span class="tuw-mix-k"><span class="tuw-swatch" style="background:${s.color};"></span>${s.label}</span>
+          <span class="tuw-mix-v mono">${formatTokenCount(s.val)} <span style="color:var(--tuw-dim);font-weight:500;">(${pct})</span></span>
+        </div>`;
+      }).join("");
+      mixBody.innerHTML = `<div class="tuw-seg-bar">${barHtml}</div><div class="tuw-mix-list" style="margin-top:12px;">${listHtml}</div>`;
+    }
+
+    const ttftBody = document.getElementById("tuwTtftCompareBody");
+    const speedupBadge = document.getElementById("tuwSpeedupBadge");
+    if (ttftBody) {
+      const hitMs = Number(t.ttft_hit_p50_ms || t.ttft_hit_ms || 0);
+      const missMs = Number(t.ttft_miss_p50_ms || t.ttft_miss_ms || 0);
+      const durP50 = Number(t.duration_p50_ms || 0);
+      const durP95 = Number(t.duration_p95_ms || 0);
+      const maxMs = Math.max(hitMs, missMs, 1);
+      const affRate = t.affinity_hit_rate !== null && t.affinity_hit_rate !== undefined
+        ? `${Number(t.affinity_hit_rate).toFixed(0)}%` : "--";
+      const cuRate = t.tokens_per_cu !== null && t.tokens_per_cu !== undefined && Number(t.tokens_per_cu) > 0
+        ? `${formatTokenCount(t.tokens_per_cu)}/CU` : "--";
+
+      if (speedupBadge) {
+        if (hitMs > 0 && missMs > hitMs) {
+          speedupBadge.textContent = `加速 ${(missMs / hitMs).toFixed(1)}×`;
+          speedupBadge.className = "tuw-badge ok mono";
+        } else if (hitMs > 0 && missMs > 0) {
+          speedupBadge.textContent = `差值 ${tuwFormatMs(Math.abs(missMs - hitMs))}`;
+          speedupBadge.className = "tuw-badge mono";
+        } else {
+          speedupBadge.textContent = "等待双向样本";
+          speedupBadge.className = "tuw-badge mono";
+        }
+      }
+      ttftBody.innerHTML = `
+        <div class="tuw-ttft-rows">
+          <div class="tuw-ttft-row">
+            <div class="tuw-ttft-head">
+              <span style="font-weight:600;color:var(--tuw-c-read-text);">缓存命中 TTFT</span>
+              <span class="mono" style="font-weight:650;">${tuwFormatMs(hitMs)}</span>
+            </div>
+            <div class="tuw-ttft-track"><div class="tuw-ttft-fill" style="width:${hitMs > 0 ? Math.max(4, (hitMs / maxMs) * 100).toFixed(1) : 0}%;background:var(--tuw-c-read);"></div></div>
+          </div>
+          <div class="tuw-ttft-row">
+            <div class="tuw-ttft-head">
+              <span style="font-weight:600;color:var(--tuw-c-warn-text);">冷启未命中 TTFT</span>
+              <span class="mono" style="font-weight:650;">${tuwFormatMs(missMs)}</span>
+            </div>
+            <div class="tuw-ttft-track"><div class="tuw-ttft-fill" style="width:${missMs > 0 ? Math.max(4, (missMs / maxMs) * 100).toFixed(1) : 0}%;background:var(--tuw-c-line);"></div></div>
+          </div>
+          <div class="tuw-ttft-meta" style="padding-top:6px;border-top:1px solid var(--tuw-divider);">
+            <span>总耗时 P50 ${tuwFormatMs(durP50)} · P95 ${tuwFormatMs(durP95)}</span>
+            <span>会话亲和 ${affRate} · 性价比 ${cuRate}</span>
+          </div>
+        </div>
+      `;
+    }
+  }
+
+  function renderTuwBreakdown(summary) {
+    const models = Array.isArray(summary?.by_model) ? summary.by_model : [];
+    const slots = Array.isArray(summary?.by_slot) ? summary.by_slot : [];
+    const protos = Array.isArray(summary?.by_protocol) ? summary.by_protocol : [];
+
+    const mBadge = document.getElementById("tuwModelCountBadge");
+    if (mBadge) mBadge.textContent = `${models.length} 个模型`;
+
+    const tbody = document.getElementById("tuwModelTbody");
+    if (tbody) {
+      if (!models.length) {
+        tbody.innerHTML = `<tr><td colspan="9" style="text-align:center;color:var(--tuw-dim);padding:26px;">暂无模型维度统计</td></tr>`;
+      } else {
+        tbody.innerHTML = models.map(m => {
+          const mid = String(m.model_id || "");
+          const protosArr = Array.isArray(m.protocols) ? m.protocols : [m.protocol || "chat"];
+          const protoHtml = protosArr.map(p => {
+            const pi = tuwProtoInfo(p);
+            return `<span class="tuw-badge ${pi.badge}">${escapeHtml(pi.short)}</span>`;
+          }).join(" ");
+          const hit = m.cache_hit_rate;
+          const hitPct = hit !== null && hit !== undefined && Number.isFinite(Number(hit)) ? Number(hit) : null;
+          const fb = Number(m.fallback_retries || 0);
+          const errs = Number(m.error_count || 0);
+          const isCur = TuwState.model === mid;
+          const avgTps = Number(m.avg_decode_tps || 0);
+          const peakTps = Number(m.peak_decode_tps || 0);
+          return `<tr class="tuw-log-row${isCur ? " is-selected" : ""}" data-tuw-model-row="${escapeHtml(mid)}">
+            <td data-label="模型 / 引擎">
+              <div class="tuw-cell-main mono tuw-model-cell" title="${escapeHtml(mid)}">${escapeHtml(mid || "未知模型")}</div>
+              <div class="tuw-cell-sub">${escapeHtml(m.engine || "默认引擎")}</div>
+            </td>
+            <td data-label="协议"><div style="display:flex;gap:4px;flex-wrap:wrap;">${protoHtml}</div></td>
+            <td class="is-right mono" data-label="请求数">${Number(m.requests || 0)}</td>
+            <td class="is-right mono" data-label="总 Token">
+              <div class="tuw-cell-main">${formatTokenCount(m.total_tokens)}</div>
+              <div class="tuw-cell-sub" style="justify-content:flex-end;">缓存读 ${formatTokenCount(m.cache_read_tokens)}</div>
+            </td>
+            <td class="is-right" data-label="缓存命中率">
+              <div class="tuw-hit-bar-wrap">
+                <span class="tuw-hit-track"><span class="tuw-hit-fill" style="width:${hitPct !== null ? hitPct.toFixed(1) : 0}%;background:${tuwHitColor(hitPct)};"></span></span>
+                <span class="mono" style="color:${hitPct !== null && hitPct < 30 ? "var(--tuw-c-danger-text)" : "inherit"};">${tuwFormatPct(hitPct)}</span>
+              </div>
+            </td>
+            <td class="is-right mono" data-label="均值 / 峰值速率">
+              <div class="tuw-cell-main">${avgTps > 0 ? `${avgTps.toFixed(1)} t/s` : "--"}</div>
+              <div class="tuw-cell-sub" style="justify-content:flex-end;">峰 ${peakTps > 0 ? `${peakTps.toFixed(1)} t/s` : "--"}</div>
+            </td>
+            <td class="is-right mono" data-label="命中 TTFT">${tuwFormatMs(m.ttft_hit_ms)}</td>
+            <td class="is-right mono" data-label="异常 / 降载">
+              ${fb > 0 ? `<span class="tuw-badge warn">${fb} 降载</span>` : ""}
+              ${errs > 0 ? `<span class="tuw-badge danger">${errs} 错</span>` : ""}
+              ${fb === 0 && errs === 0 ? `<span style="color:var(--tuw-dim);">0</span>` : ""}
+            </td>
+            <td class="is-right" data-label="操作">
+              <button type="button" class="btn" data-tuw-model-logs="${escapeHtml(mid)}">看日志 →</button>
+            </td>
+          </tr>`;
+        }).join("");
+        const jumpLogs = mid => {
+          TuwState.model = mid;
+          TuwState.logOffset = 0;
+          TuwState.eventsDirty = true;
+          syncTuwFilterControlsUi();
+          setTuwView("logs", { fetchLogsIfNeeded: false });
+          Promise.all([loadTuwSummary(), loadTuwEvents()]);
+        };
+        tbody.querySelectorAll("[data-tuw-model-logs]").forEach(btn => {
+          btn.addEventListener("click", ev => {
+            ev.stopPropagation();
+            jumpLogs(btn.dataset.tuwModelLogs || "");
+          });
+        });
+        tbody.querySelectorAll("[data-tuw-model-row]").forEach(tr => {
+          tr.addEventListener("click", () => jumpLogs(tr.dataset.tuwModelRow || ""));
+        });
+      }
+    }
+
+    const slotGrid = document.getElementById("tuwSlotGrid");
+    if (slotGrid) {
+      if (!slots.length) {
+        slotGrid.innerHTML = `<div style="color:var(--tuw-dim);font-size:12.5px;padding:18px 4px;">暂无机器槽位分布数据</div>`;
+      } else {
+        slotGrid.innerHTML = slots.map(s => {
+          const sid = String(s.slot_id || 0);
+          const active = TuwState.slot === sid;
+          const inFlight = Number(s.in_flight || 0);
+          const hitPct = s.cache_hit_rate !== null && s.cache_hit_rate !== undefined && Number.isFinite(Number(s.cache_hit_rate))
+            ? Number(s.cache_hit_rate) : 0;
+          const avgTps = Number(s.avg_decode_tps || 0);
+          const peakTps = Number(s.peak_decode_tps || 0);
+          return `<button type="button" class="tuw-slot-card${active ? " is-active" : ""}" data-tuw-pick-slot="${escapeHtml(sid)}">
+            <div class="tuw-slot-head">
+              <span class="tuw-slot-title">机器 #${escapeHtml(sid)}</span>
+              ${inFlight > 0 ? `<span class="tuw-badge ok mono">并发 ${inFlight}</span>` : `<span class="tuw-badge mono">${Number(s.requests || 0)} 请求</span>`}
+            </div>
+            <div class="tuw-slot-metrics">
+              <div class="tuw-slot-kv"><span>总 Token</span><strong class="mono">${formatTokenCount(s.total_tokens)}</strong></div>
+              <div class="tuw-slot-kv"><span>缓存命中率</span><strong class="mono" style="color:${hitPct >= 60 ? "var(--tuw-c-read-text)" : "var(--tuw-fg)"};">${tuwFormatPct(s.cache_hit_rate)}</strong></div>
+              <div class="tuw-slot-kv"><span>会话亲和</span><strong class="mono">${tuwFormatPct(s.affinity_hit_rate)}</strong></div>
+              <div class="tuw-slot-kv">
+                <span>均值 / 峰值速率</span>
+                <strong class="mono">${avgTps > 0 ? `${avgTps.toFixed(1)} t/s` : "--"}</strong>
+                <span class="tuw-slot-kv-sub mono">峰 ${peakTps > 0 ? `${peakTps.toFixed(1)} t/s` : "--"}</span>
+              </div>
+            </div>
+            <div class="tuw-ttft-track"><div class="tuw-ttft-fill" style="width:${Math.max(2, hitPct).toFixed(1)}%;background:${tuwHitColor(s.cache_hit_rate)};"></div></div>
+          </button>`;
+        }).join("");
+        slotGrid.querySelectorAll("[data-tuw-pick-slot]").forEach(btn => {
+          btn.addEventListener("click", () => {
+            const sid = btn.dataset.tuwPickSlot || "all";
+            TuwState.slot = TuwState.slot === sid ? "all" : sid;
+            TuwState.logOffset = 0;
+            TuwState.eventsDirty = true;
+            syncTuwFilterControlsUi();
+            refreshTuwData();
+          });
+        });
+      }
+    }
+
+    const protoList = document.getElementById("tuwProtoList");
+    if (protoList) {
+      const grand = protos.reduce((acc, p) => acc + Number(p.total_tokens || 0), 0) || 1;
+      if (!protos.length) {
+        protoList.innerHTML = `<div style="color:var(--tuw-dim);font-size:12.5px;padding:18px 4px;">暂无接口协议分布数据</div>`;
+      } else {
+        protoList.innerHTML = protos.map(p => {
+          const pk = String(p.protocol || "other");
+          const pi = tuwProtoInfo(pk);
+          const pct = Math.max(0, Math.min(100, (Number(p.total_tokens || 0) / grand) * 100));
+          const active = TuwState.protocol === pk;
+          return `<button type="button" class="tuw-proto-row${active ? " is-active" : ""}" data-tuw-pick-proto="${escapeHtml(pk)}">
+            <div class="tuw-proto-head">
+              <span style="display:inline-flex;align-items:center;gap:6px;font-weight:600;"><span class="tuw-badge ${pi.badge}">${escapeHtml(pi.short)}</span>${escapeHtml(pi.label)}</span>
+              <span class="mono" style="font-weight:650;">${pct.toFixed(1)}%</span>
+            </div>
+            <div class="tuw-ttft-track"><div class="tuw-ttft-fill" style="width:${Math.max(2, pct).toFixed(1)}%;background:${pi.color};"></div></div>
+            <div class="tuw-proto-sub mono">
+              <span>${Number(p.requests || 0)} 次 · ${formatTokenCount(p.total_tokens)}</span>
+              <span>命中 ${tuwFormatPct(p.cache_hit_rate)}</span>
+            </div>
+          </button>`;
+        }).join("");
+        protoList.querySelectorAll("[data-tuw-pick-proto]").forEach(btn => {
+          btn.addEventListener("click", () => {
+            const pk = btn.dataset.tuwPickProto || "all";
+            TuwState.protocol = TuwState.protocol === pk ? "all" : pk;
+            TuwState.logOffset = 0;
+            TuwState.eventsDirty = true;
+            syncTuwFilterControlsUi();
+            refreshTuwData();
+          });
+        });
+      }
+    }
+  }
+
+  function renderTuwSummary(summary) {
+    TuwState.summary = summary;
+    const totals = summary?.totals || {};
+    const storage = summary?.storage || {};
+    const remote = summary?.remote_sync || {};
+
+    const tabCnt = document.getElementById("tuwLogsTabCount");
+    if (tabCnt) tabCnt.textContent = formatTokenCount(Number(totals.requests || 0));
+
+    const metaEl = document.getElementById("tuwStorageMeta");
+    if (metaEl) {
+      const evCnt = Number(storage.events_count || 0);
+      const rollCnt = Number(storage.rollups_count || 0);
+      const dbSz = tuwFormatBytes(storage.db_size_bytes || 0);
+      metaEl.textContent = `${evCnt} 条明细 · ${rollCnt} 条日汇总 · ${dbSz}`;
+    }
+
+    const alertEl = document.getElementById("tuwRemoteAlert");
+    const alertTxt = document.getElementById("tuwRemoteAlertText");
+    if (alertEl && alertTxt) {
+      const degraded = Boolean(remote.degraded);
+      alertEl.classList.toggle("show", degraded);
+      if (degraded) {
+        alertTxt.textContent = remote.message || "远端公网同步暂有降级，当前展示本地网关实时数据。";
+      }
+    }
+
+    const inFlight = Number(totals.in_flight || 0);
+    if (remote.degraded) {
+      tuwSetLiveBadge("warn", "部分降级");
+    } else if (inFlight > 0) {
+      tuwSetLiveBadge("live", `${inFlight} 进行中`);
+    } else {
+      tuwSetLiveBadge("live", "已同步");
+    }
+
+    updateTuwEmptyStateVisibility();
+    renderTuwKpis(totals);
+    renderTuwLowCacheBanner(summary?.low_cache_models || []);
+    renderTuwTrendChart(summary?.series || [], summary?.granularity || "day");
+    renderTuwDonutChart(summary?.by_model || [], totals.total_tokens || 0);
+    renderTuwHeatmap(summary?.heatmap || []);
+    renderTuwBottomCards(totals);
+    renderTuwBreakdown(summary);
+  }
+
+  function renderTuwEventsTable(data) {
+    const events = Array.isArray(data?.events) ? data.events : [];
+    const total = Number(data?.total || 0);
+    TuwState.events = events;
+    TuwState.logTotal = total;
+    TuwState.eventsDirty = false;
+
+    const tabCnt = document.getElementById("tuwLogsTabCount");
+    if (tabCnt && !TuwState.logQuery && TuwState.logStatus === "all") {
+      tabCnt.textContent = formatTokenCount(total);
+    }
+
+    const tbody = document.getElementById("tuwLogTbody");
+    if (tbody) {
+      if (!events.length) {
+        tbody.innerHTML = `<tr><td colspan="8" style="text-align:center;color:var(--tuw-dim);padding:34px 16px;">当前筛选条件下暂无请求日志记录</td></tr>`;
+      } else {
+        tbody.innerHTML = events.map(ev => {
+          const pi = tuwProtoInfo(ev.protocol);
+          const flags = Array.isArray(ev.flags) ? ev.flags : [];
+          const flagBadges = flags.slice(0, 2).map(f => {
+            const fm = TUW_FLAG_META[f] || { label: f, cls: "" };
+            return `<span class="tuw-badge ${fm.cls}">${escapeHtml(fm.label)}</span>`;
+          }).join("");
+          const aff = TUW_AFFINITY_META[ev.affinity_state] || TUW_AFFINITY_META.none;
+          const status = Number(ev.status_code || 200);
+          const ok = status >= 200 && status < 400;
+          const hit = ev.cache_hit_rate !== null && ev.cache_hit_rate !== undefined ? Number(ev.cache_hit_rate) : null;
+          const tot = Math.max(1, Number(ev.total_tokens || 0));
+          const cr = Number(ev.cache_read_tokens || 0);
+          const cc = Number(ev.cache_creation_tokens || 0);
+          const fi = Number(ev.fresh_input_tokens || 0);
+          const out = Number(ev.output_tokens || 0);
+          const srcText = ev.source === "remote_sync" || ev.source === "remote_delta" ? "公网同步" : "本地网关";
+          const slotTxt = Number(ev.slot_id || 0) > 0 ? `机器 #${ev.slot_id}` : "未绑定";
+          const selected = TuwState.selectedEventId === ev.id;
+          return `<tr class="tuw-log-row${selected ? " is-selected" : ""}" data-tuw-ev-id="${ev.id}" tabindex="0">
+            <td data-label="时间">
+              <div class="tuw-cell-main mono" style="font-size:12px;">${escapeHtml(tuwFormatTs(ev.ts))}</div>
+              <div class="tuw-cell-sub mono">#${ev.id}</div>
+            </td>
+            <td data-label="模型 / 协议">
+              <div class="tuw-cell-main mono tuw-model-cell" title="${escapeHtml(ev.model_id || "")}">${escapeHtml(ev.model_id || "未知模型")}</div>
+              <div class="tuw-cell-sub">
+                <span class="tuw-badge ${pi.badge}">${escapeHtml(pi.short)}</span>
+                ${ev.engine ? `<span>${escapeHtml(ev.engine)}</span>` : ""}
+                ${flagBadges}
+              </div>
+            </td>
+            <td data-label="机器 / 来源">
+              <div class="tuw-cell-main">${escapeHtml(slotTxt)}</div>
+              <div class="tuw-cell-sub">
+                <span>${escapeHtml(srcText)}</span>
+                ${ev.affinity_state && ev.affinity_state !== "none" ? `<span class="tuw-badge ${aff.cls}">${escapeHtml(aff.label)}</span>` : ""}
+              </div>
+            </td>
+            <td class="is-right" data-label="Token 构成">
+              <div class="tuw-cell-main mono">${formatTokenCount(ev.total_tokens)}</div>
+              <div class="tuw-cell-sub mono" style="justify-content:flex-end;">入 ${formatTokenCount(ev.input_tokens)} · 出 ${formatTokenCount(ev.output_tokens)}</div>
+              <div class="tuw-mini-bar" aria-hidden="true">
+                ${cr > 0 ? `<span style="width:${(cr / tot * 100).toFixed(1)}%;background:var(--tuw-c-read);"></span>` : ""}
+                ${cc > 0 ? `<span style="width:${(cc / tot * 100).toFixed(1)}%;background:var(--tuw-c-write);"></span>` : ""}
+                ${fi > 0 ? `<span style="width:${(fi / tot * 100).toFixed(1)}%;background:var(--tuw-c-input);"></span>` : ""}
+                ${out > 0 ? `<span style="width:${(out / tot * 100).toFixed(1)}%;background:var(--tuw-c-output);"></span>` : ""}
+              </div>
+            </td>
+            <td class="is-right" data-label="命中率">
+              <div class="tuw-hit-bar-wrap">
+                <span class="tuw-hit-track"><span class="tuw-hit-fill" style="width:${hit !== null ? hit.toFixed(1) : 0}%;background:${tuwHitColor(hit)};"></span></span>
+                <span class="mono">${tuwFormatPct(hit)}</span>
+              </div>
+              <div class="tuw-cell-sub mono" style="justify-content:flex-end;">读 ${formatTokenCount(cr)}</div>
+            </td>
+            <td class="is-right mono" data-label="首字 / 总耗时">
+              <div class="tuw-cell-main">${tuwFormatMs(ev.ttft_ms)}</div>
+              <div class="tuw-cell-sub" style="justify-content:flex-end;">总 ${tuwFormatMs(ev.duration_ms)}</div>
+            </td>
+            <td class="is-right mono" data-label="解码速率">${Number(ev.decode_tps || 0) > 0 ? `${Number(ev.decode_tps).toFixed(1)} t/s` : "--"}</td>
+            <td class="is-right" data-label="状态">
+              <span class="tuw-badge ${ok ? "ok" : "danger"} mono">${status}</span>
+            </td>
+          </tr>`;
+        }).join("");
+
+        tbody.querySelectorAll("tr.tuw-log-row").forEach(tr => {
+          const evId = Number(tr.dataset.tuwEvId);
+          const openRow = () => {
+            const evObj = TuwState.events.find(item => item.id === evId);
+            if (evObj) openTuwLogDetailDrawer(evObj);
+          };
+          tr.addEventListener("click", openRow);
+          tr.addEventListener("keydown", e => {
+            if (e.key === "Enter" || e.key === " ") {
+              e.preventDefault();
+              openRow();
+            }
+          });
+        });
+      }
+    }
+
+    const pager = document.getElementById("tuwPager");
+    if (pager) {
+      const start = total > 0 ? TuwState.logOffset + 1 : 0;
+      const end = Math.min(total, TuwState.logOffset + events.length);
+      const curPage = Math.floor(TuwState.logOffset / TuwState.logLimit) + 1;
+      const totalPages = Math.max(1, Math.ceil(total / TuwState.logLimit));
+      pager.innerHTML = `
+        <span class="mono">共 ${total} 条记录${total > 0 ? ` · 当前第 ${start}–${end} 条` : ""}</span>
+        <div class="tuw-pager-btns">
+          <button type="button" class="btn" id="btnTuwPagePrev" ${TuwState.logOffset <= 0 ? "disabled" : ""}>上一页</button>
+          <span class="mono" style="padding:0 6px;">${curPage} / ${totalPages}</span>
+          <button type="button" class="btn" id="btnTuwPageNext" ${TuwState.logOffset + TuwState.logLimit >= total ? "disabled" : ""}>下一页</button>
+        </div>
+      `;
+      document.getElementById("btnTuwPagePrev")?.addEventListener("click", () => {
+        if (TuwState.logOffset <= 0) return;
+        TuwState.logOffset = Math.max(0, TuwState.logOffset - TuwState.logLimit);
+        loadTuwEvents();
+      });
+      document.getElementById("btnTuwPageNext")?.addEventListener("click", () => {
+        if (TuwState.logOffset + TuwState.logLimit >= TuwState.logTotal) return;
+        TuwState.logOffset += TuwState.logLimit;
+        loadTuwEvents();
+      });
+    }
+  }
+
+  function openTuwLogDetailDrawer(ev) {
+    if (!ev) return;
+    TuwState.selectedEventId = ev.id;
+    document.querySelectorAll("#tuwLogTbody tr.tuw-log-row").forEach(tr => {
+      tr.classList.toggle("is-selected", Number(tr.dataset.tuwEvId) === ev.id);
+    });
+
+    const titleEl = document.getElementById("tuwDrawerTitle");
+    const badgesEl = document.getElementById("tuwDrawerBadges");
+    const bodyEl = document.getElementById("tuwDrawerBody");
+    const pi = tuwProtoInfo(ev.protocol);
+    const status = Number(ev.status_code || 200);
+    const ok = status >= 200 && status < 400;
+    const aff = TUW_AFFINITY_META[ev.affinity_state] || TUW_AFFINITY_META.none;
+
+    if (titleEl) titleEl.textContent = ev.model_id || "未知模型";
+    if (badgesEl) {
+      badgesEl.innerHTML = [
+        `<span class="tuw-badge ${ok ? "ok" : "danger"} mono">HTTP ${status}</span>`,
+        `<span class="tuw-badge ${pi.badge}">${escapeHtml(pi.label)}</span>`,
+        ev.engine ? `<span class="tuw-badge">${escapeHtml(ev.engine)}</span>` : "",
+      ].join("");
+    }
+
+    const cr = Number(ev.cache_read_tokens || 0);
+    const cc = Number(ev.cache_creation_tokens || 0);
+    const fi = Number(ev.fresh_input_tokens || 0);
+    const rea = Number(ev.reasoning_tokens || 0);
+    const outPlain = Math.max(0, Number(ev.output_tokens || 0) - rea);
+    const tokSum = Math.max(1, cr + cc + fi + outPlain + rea);
+    const tokSegs = [
+      { label: "缓存读取", val: cr, color: "var(--tuw-c-read)" },
+      { label: "缓存写入", val: cc, color: "var(--tuw-c-write)" },
+      { label: "常规未命中输入", val: fi, color: "var(--tuw-c-input)" },
+      { label: "常规输出", val: outPlain, color: "var(--tuw-c-output)" },
+      { label: "思考推理", val: rea, color: "var(--tuw-c-reason)" },
+    ];
+    const tokBarHtml = tokSegs.filter(s => s.val > 0)
+      .map(s => `<div class="tuw-seg-part" style="flex:${s.val} 0 0;background:${s.color};"></div>`).join("");
+
+    const ttft = Math.max(0, Number(ev.ttft_ms || 0));
+    const dur = Math.max(0, Number(ev.duration_ms || 0));
+    const decode = Math.max(0, Number(ev.decode_ms !== undefined ? ev.decode_ms : Math.max(0, dur - ttft)));
+    const wfTotal = Math.max(1, ttft + decode);
+    const ttftPct = Math.round((ttft / wfTotal) * 100);
+    const decodePct = Math.max(0, 100 - ttftPct);
+
+    const flags = Array.isArray(ev.flags) ? ev.flags : [];
+    const flagsHtml = flags.length
+      ? flags.map(f => {
+        const fm = TUW_FLAG_META[f] || { label: f, cls: "", desc: "网关记录的请求状态标记" };
+        return `<div style="display:flex;align-items:flex-start;gap:8px;font-size:12px;">
+          <span class="tuw-badge ${fm.cls}" style="flex-shrink:0;">${escapeHtml(fm.label)}</span>
+          <span style="color:var(--tuw-muted);line-height:1.45;">${escapeHtml(fm.desc)}</span>
+        </div>`;
+      }).join("")
+      : `<div style="font-size:12px;color:var(--tuw-dim);">无异常或特殊降载标记，正常完成。</div>`;
+
+    if (bodyEl) {
+      bodyEl.innerHTML = `
+        <div class="tuw-drawer-section">
+          <div class="tuw-drawer-sec-title">
+            <span>请求元信息</span>
+            <span class="mono">ID #${ev.id}</span>
+          </div>
+          <div class="tuw-meta-grid">
+            <div class="tuw-meta-kv"><span>记录时间</span><strong class="mono">${escapeHtml(tuwFormatTs(ev.ts))}</strong></div>
+            <div class="tuw-meta-kv"><span>机器槽位 / 会话</span><strong class="mono">${Number(ev.slot_id || 0) > 0 ? `#${ev.slot_id}` : "未绑定"}${ev.session_name ? ` · ${escapeHtml(ev.session_name)}` : ""}</strong></div>
+            <div class="tuw-meta-kv"><span>数据来源</span><strong>${ev.source === "remote_sync" || ev.source === "remote_delta" ? "远端公网同步" : "本地统一网关"}</strong></div>
+            <div class="tuw-meta-kv"><span>会话亲和状态</span><strong><span class="tuw-badge ${aff.cls}">${escapeHtml(aff.label)}</span></strong></div>
+            <div class="tuw-meta-kv"><span>所属账号</span><strong class="mono">${escapeHtml(ev.account_id || "default")}</strong></div>
+            <div class="tuw-meta-kv"><span>Run ID</span><strong class="mono">${escapeHtml(ev.run_id || "--")}</strong></div>
+          </div>
+        </div>
+
+        <div class="tuw-drawer-section">
+          <div class="tuw-drawer-sec-title">
+            <span>Token 5 段构成</span>
+            <span class="mono" style="color:var(--tuw-fg);">总计 ${Number(ev.total_tokens || 0).toLocaleString()} · 命中 ${tuwFormatPct(ev.cache_hit_rate)}</span>
+          </div>
+          <div class="tuw-seg-bar">${tokBarHtml}</div>
+          <div class="tuw-token-rows">
+            ${tokSegs.map(s => `<div class="tuw-token-row">
+              <span class="tuw-mix-k"><span class="tuw-swatch" style="background:${s.color};"></span>${s.label}</span>
+              <span class="mono" style="font-weight:600;">${s.val.toLocaleString()} <span style="color:var(--tuw-dim);font-weight:500;">(${((s.val / tokSum) * 100).toFixed(1)}%)</span></span>
+            </div>`).join("")}
+          </div>
+        </div>
+
+        <div class="tuw-drawer-section">
+          <div class="tuw-drawer-sec-title">
+            <span>耗时瀑布（TTFT vs Decode）</span>
+            <span class="mono" style="color:var(--tuw-fg);">${Number(ev.decode_tps || 0) > 0 ? `${Number(ev.decode_tps).toFixed(1)} tok/s` : "--"}</span>
+          </div>
+          <div class="tuw-wf-ruler mono">
+            <span>0s</span>
+            <span>TTFT ${tuwFormatMs(ttft)} (${ttftPct}%)</span>
+            <span>Decode ${tuwFormatMs(decode)} (${decodePct}%)</span>
+            <span>${tuwFormatMs(dur)}</span>
+          </div>
+          <div class="tuw-waterfall-bar">
+            <div class="tuw-wf-ttft" style="width:${ttft > 0 ? Math.max(4, ttftPct) : 0}%;"></div>
+            <div class="tuw-wf-decode" style="width:${decode > 0 ? Math.max(4, decodePct) : 0}%;"></div>
+          </div>
+          <div class="tuw-meta-grid" style="margin-top:4px;">
+            <div class="tuw-meta-kv"><span><span class="tuw-swatch" style="background:var(--tuw-c-line);margin-right:4px;"></span>首字等待（TTFT）</span><strong class="mono">${tuwFormatMs(ttft)}</strong></div>
+            <div class="tuw-meta-kv"><span><span class="tuw-swatch" style="background:var(--tuw-c-input);margin-right:4px;"></span>解码生成（Decode）</span><strong class="mono">${tuwFormatMs(decode)}</strong></div>
+            <div class="tuw-meta-kv"><span>端到端总耗时</span><strong class="mono">${tuwFormatMs(dur)}</strong></div>
+            <div class="tuw-meta-kv"><span>单次解码速率</span><strong class="mono">${Number(ev.decode_tps || 0) > 0 ? `${Number(ev.decode_tps).toFixed(2)} tok/s` : "--"}</strong></div>
+          </div>
+        </div>
+
+        <div class="tuw-drawer-section">
+          <div class="tuw-drawer-sec-title"><span>诊断与隐私说明</span></div>
+          ${flagsHtml}
+          <div style="font-size:11.5px;color:var(--tuw-muted);line-height:1.5;margin-top:4px;">仅本地记录脱敏数值指标与路由特征（0600 权限），绝不保存任何提示词、回答正文与密钥。</div>
+          ${ev.model_id ? `<div style="margin-top:6px;"><button type="button" class="btn" id="btnTuwDrawerFilterModel">按此模型筛选</button></div>` : ""}
+        </div>
+      `;
+      document.getElementById("btnTuwDrawerFilterModel")?.addEventListener("click", () => {
+        closeTuwLogDetailDrawer();
+        applyTuwModelDrilldown(ev.model_id);
+      });
+    }
+
+    document.getElementById("tuwDrawerScrim")?.classList.add("open");
+    document.getElementById("tuwLogDetailDrawer")?.classList.add("open");
+  }
+
+  async function loadTuwSummary() {
+    const seq = ++TuwState.summarySeq;
+    TuwState.loadingSummary = true;
+    const refreshBtn = document.getElementById("btnTuwRefresh");
+    if (refreshBtn) refreshBtn.disabled = true;
+    tuwSetLiveBadge("loading", "同步中…");
+    try {
+      const qs = buildTuwCommonQueryParams({ granularity: TuwState.granularity });
+      const res = await apiRequest(`/api/usage/summary?${qs}`);
+      if (seq !== TuwState.summarySeq) return;
+      renderTuwSummary(res);
+    } catch (err) {
+      if (seq !== TuwState.summarySeq) return;
+      tuwSetLiveBadge("warn", "加载失败");
+      const alertEl = document.getElementById("tuwRemoteAlert");
+      const alertTxt = document.getElementById("tuwRemoteAlertText");
+      if (alertEl && alertTxt) {
+        alertTxt.textContent = `用量汇总加载失败：${err.message}`;
+        alertEl.classList.add("show");
+      }
+      showToast(`读取用量统计失败：${err.message}`);
+    } finally {
+      if (seq === TuwState.summarySeq) {
+        TuwState.loadingSummary = false;
+        if (refreshBtn) refreshBtn.disabled = false;
+      }
+    }
+  }
+
+  async function loadTuwEvents() {
+    const seq = ++TuwState.eventsSeq;
+    TuwState.loadingEvents = true;
+    try {
+      const qs = buildTuwCommonQueryParams({
+        q: TuwState.logQuery,
+        status: TuwState.logStatus,
+        sort: TuwState.logSort,
+        limit: TuwState.logLimit,
+        offset: TuwState.logOffset,
+      });
+      const res = await apiRequest(`/api/usage/events?${qs}`);
+      if (seq !== TuwState.eventsSeq) return;
+      renderTuwEventsTable(res);
+    } catch (err) {
+      if (seq !== TuwState.eventsSeq) return;
+      const tbody = document.getElementById("tuwLogTbody");
+      if (tbody) {
+        tbody.innerHTML = `<tr><td colspan="8" style="text-align:center;color:var(--tuw-c-danger-text);padding:26px;">加载请求日志失败：${escapeHtml(err.message)}</td></tr>`;
+      }
+      showToast(`读取请求日志失败：${err.message}`);
+    } finally {
+      if (seq === TuwState.eventsSeq) TuwState.loadingEvents = false;
+    }
+  }
+
+  function refreshTuwData() {
+    hideTuwTooltip();
+    TuwState.eventsDirty = true;
+    if (TuwState.view === "logs") {
+      return Promise.all([loadTuwSummary(), loadTuwEvents()]);
+    }
+    return loadTuwSummary();
+  }
+
+  function applyTuwModelDrilldown(modelId) {
+    TuwState.model = String(modelId || "").trim();
+    TuwState.logOffset = 0;
+    TuwState.eventsDirty = true;
+    syncTuwFilterControlsUi();
+    refreshTuwData();
+  }
+
+  async function previewTuwPrune() {
+    const statsEl = document.getElementById("tuwPruneStats");
+    if (statsEl) statsEl.textContent = "正在预演待清理记录…";
+    const keepRollups = Boolean(document.getElementById("tuwPruneKeepRollups")?.checked);
+    try {
+      const res = await apiRequest("/api/usage/prune", {
+        method: "POST",
+        body: JSON.stringify({ mode: TuwState.pruneMode, dry_run: true, keep_rollups: keepRollups }),
+      });
+      if (statsEl) {
+        statsEl.textContent = res.msg || `预演完成：预计清理 ${Number(res.matched || 0)} 条明细`;
+      }
+    } catch (err) {
+      if (statsEl) statsEl.textContent = `预演失败：${err.message}`;
+    }
+  }
+
+  async function exportTuwFile(fmt) {
+    const format = fmt === "csv" ? "csv" : "json";
+    try {
+      const qs = buildTuwCommonQueryParams({ format });
+      const resp = await apiFetchRaw(`/api/usage/export?${qs}`);
+      if (!resp.ok) {
+        let msg = `HTTP ${resp.status}`;
+        try {
+          const j = await resp.json();
+          if (j?.msg) msg = j.msg;
+        } catch (_) {}
+        throw new Error(msg);
+      }
+      const blob = await resp.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `colab-token-usage-${TuwState.range}-${new Date().toISOString().slice(0, 10)}.${format}`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      showToast(`已导出脱敏 ${format.toUpperCase()} 用量报告`);
+    } catch (err) {
+      showToast(`导出失败：${err.message}`);
+    }
+  }
+
+  function openTokenUsageWorkbench(opts = {}) {
+    closeTopMoreMenu();
+    if (opts && typeof opts === "object") {
+      if (opts.range) TuwState.range = String(opts.range);
+      if (opts.slot !== undefined) TuwState.slot = String(opts.slot || "all");
+      if (opts.protocol !== undefined) TuwState.protocol = String(opts.protocol || "all");
+      if (opts.model !== undefined) TuwState.model = String(opts.model || "");
+      if (opts.view) TuwState.view = String(opts.view);
+    }
+    TuwState.logOffset = 0;
+    TuwState.eventsDirty = true;
+    document.getElementById("tuwPruneBar")?.classList.remove("open");
+    document.getElementById("btnTuwTogglePrune")?.classList.remove("tuw-btn-active");
+    closeTuwLogDetailDrawer();
+    syncTuwFilterControlsUi();
+    setTuwView(TuwState.view, { fetchLogsIfNeeded: false });
+    openModal("tokenUsageWorkbenchModal");
+    refreshTuwData();
+  }
+  window.openTokenUsageWorkbench = openTokenUsageWorkbench;
+
+  document.getElementById("btnOpenTokenUsage")?.addEventListener("click", () => openTokenUsageWorkbench());
+  document.getElementById("btnMobileMenuUsage")?.addEventListener("click", () => openTokenUsageWorkbench());
+  document.getElementById("btnTuwToggleTheme")?.addEventListener("click", () => {
+    const next = document.documentElement.getAttribute("data-theme") === "dark" ? "light" : "dark";
+    if (typeof applyTheme === "function") {
+      applyTheme(next, true);
+    } else {
+      document.documentElement.setAttribute("data-theme", next);
+    }
+    syncTuwThemeBtn();
+  });
+
+  document.querySelectorAll("#tuwViewTabs [data-tuw-view]").forEach(btn => {
+    btn.addEventListener("click", () => setTuwView(btn.dataset.tuwView || "overview"));
+  });
+
+  document.querySelectorAll("#tuwRangeSeg [data-tuw-range]").forEach(btn => {
+    btn.addEventListener("click", () => {
+      TuwState.range = btn.dataset.tuwRange || "all";
+      TuwState.logOffset = 0;
+      syncTuwFilterControlsUi();
+      refreshTuwData();
+    });
+  });
+
+  document.getElementById("tuwFltSlot")?.addEventListener("change", ev => {
+    TuwState.slot = ev.currentTarget.value || "all";
+    TuwState.logOffset = 0;
+    refreshTuwData();
+  });
+
+  document.getElementById("tuwFltProto")?.addEventListener("change", ev => {
+    TuwState.protocol = ev.currentTarget.value || "all";
+    TuwState.logOffset = 0;
+    refreshTuwData();
+  });
+
+  document.getElementById("btnTuwClearModel")?.addEventListener("click", () => applyTuwModelDrilldown(""));
+
+  document.querySelectorAll("#tuwGranSeg [data-tuw-gran]").forEach(btn => {
+    btn.addEventListener("click", () => {
+      TuwState.granularity = btn.dataset.tuwGran || "auto";
+      syncTuwFilterControlsUi();
+      loadTuwSummary();
+    });
+  });
+
+  document.querySelectorAll("#tuwChartModeSeg [data-tuw-chart-mode]").forEach(btn => {
+    btn.addEventListener("click", () => {
+      TuwState.chartMode = btn.dataset.tuwChartMode || "tokens";
+      syncTuwFilterControlsUi();
+      if (TuwState.summary) {
+        renderTuwTrendChart(TuwState.summary.series || [], TuwState.summary.granularity || "day");
+      }
+    });
+  });
+
+  document.getElementById("btnTuwRefresh")?.addEventListener("click", () => refreshTuwData());
+  document.getElementById("btnTuwRetrySync")?.addEventListener("click", () => refreshTuwData());
+  document.getElementById("btnTuwExportJson")?.addEventListener("click", () => exportTuwFile("json"));
+  document.getElementById("btnTuwExportCsv")?.addEventListener("click", () => exportTuwFile("csv"));
+
+  document.getElementById("btnTuwEmptyAll")?.addEventListener("click", () => {
+    TuwState.range = "all";
+    TuwState.logOffset = 0;
+    syncTuwFilterControlsUi();
+    refreshTuwData();
+  });
+  document.getElementById("btnTuwEmpty30d")?.addEventListener("click", () => {
+    TuwState.range = "30d";
+    TuwState.logOffset = 0;
+    syncTuwFilterControlsUi();
+    refreshTuwData();
+  });
+  document.getElementById("btnTuwEmptyReset")?.addEventListener("click", () => {
+    TuwState.slot = "all";
+    TuwState.protocol = "all";
+    TuwState.model = "";
+    TuwState.logOffset = 0;
+    syncTuwFilterControlsUi();
+    refreshTuwData();
+  });
+
+  document.getElementById("btnTuwTogglePrune")?.addEventListener("click", () => {
+    const bar = document.getElementById("tuwPruneBar");
+    const willOpen = Boolean(bar && !bar.classList.contains("open"));
+    bar?.classList.toggle("open", willOpen);
+    document.getElementById("btnTuwTogglePrune")?.classList.toggle("tuw-btn-active", willOpen);
+    if (willOpen) previewTuwPrune();
+  });
+  document.getElementById("btnTuwCancelPrune")?.addEventListener("click", () => {
+    document.getElementById("tuwPruneBar")?.classList.remove("open");
+    document.getElementById("btnTuwTogglePrune")?.classList.remove("tuw-btn-active");
+  });
+  document.querySelectorAll("#tuwPruneBar [data-tuw-prune-mode]").forEach(btn => {
+    btn.addEventListener("click", () => {
+      TuwState.pruneMode = btn.dataset.tuwPruneMode || "expired";
+      document.querySelectorAll("#tuwPruneBar [data-tuw-prune-mode]").forEach(b => b.classList.toggle("active", b === btn));
+      previewTuwPrune();
+    });
+  });
+  document.getElementById("tuwPruneKeepRollups")?.addEventListener("change", () => previewTuwPrune());
+  document.getElementById("btnTuwExecPrune")?.addEventListener("click", async ev => {
+    const btn = ev.currentTarget;
+    btn.disabled = true;
+    const keepRollups = Boolean(document.getElementById("tuwPruneKeepRollups")?.checked);
+    try {
+      const res = await apiRequest("/api/usage/prune", {
+        method: "POST",
+        body: JSON.stringify({ mode: TuwState.pruneMode, dry_run: false, keep_rollups: keepRollups }),
+      });
+      document.getElementById("tuwPruneBar")?.classList.remove("open");
+      document.getElementById("btnTuwTogglePrune")?.classList.remove("tuw-btn-active");
+      showToast(res.msg || `已清理 ${Number(res.deleted || 0)} 条明细记录`);
+      TuwState.logOffset = 0;
+      await refreshTuwData();
+    } catch (err) {
+      showToast(`执行清理失败：${err.message}`);
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  document.getElementById("tuwLogSearch")?.addEventListener("input", ev => {
+    const val = ev.currentTarget.value.trim();
+    clearTimeout(TuwState.searchTimer);
+    TuwState.searchTimer = setTimeout(() => {
+      TuwState.logQuery = val;
+      TuwState.logOffset = 0;
+      loadTuwEvents();
+    }, 260);
+  });
+
+  document.querySelectorAll("#tuwLogStatusSeg [data-tuw-status]").forEach(btn => {
+    btn.addEventListener("click", () => {
+      TuwState.logStatus = btn.dataset.tuwStatus || "all";
+      TuwState.logOffset = 0;
+      syncTuwFilterControlsUi();
+      loadTuwEvents();
+    });
+  });
+
+  document.getElementById("tuwLogSort")?.addEventListener("change", ev => {
+    TuwState.logSort = ev.currentTarget.value || "ts_desc";
+    TuwState.logOffset = 0;
+    syncTuwSortHeaders();
+    loadTuwEvents();
+  });
+
+  document.querySelectorAll("#tuwLogTable th[data-tuw-sort-col]").forEach(th => {
+    th.addEventListener("click", () => {
+      const col = th.dataset.tuwSortCol;
+      if (!col) return;
+      const [curCol, curDir] = String(TuwState.logSort || "ts_desc").split("_");
+      const nextDir = (curCol === col && curDir === "desc") ? "asc" : "desc";
+      TuwState.logSort = `${col}_${nextDir}`;
+      TuwState.logOffset = 0;
+      const sel = document.getElementById("tuwLogSort");
+      if (sel) sel.value = TuwState.logSort;
+      syncTuwSortHeaders();
+      loadTuwEvents();
+    });
+  });
+
+  document.getElementById("btnTuwCloseDrawer")?.addEventListener("click", closeTuwLogDetailDrawer);
+  document.getElementById("tuwDrawerScrim")?.addEventListener("click", closeTuwLogDetailDrawer);
+  document.getElementById("tuwMainScroll")?.addEventListener("scroll", hideTuwTooltip, { passive: true });
+  window.addEventListener("resize", () => {
+    const modal = document.getElementById("tokenUsageWorkbenchModal");
+    if (!modal?.classList.contains("open") || TuwState.view !== "overview" || !TuwState.summary) return;
+    clearTimeout(TuwState.resizeTimer);
+    TuwState.resizeTimer = setTimeout(() => {
+      renderTuwTrendChart(TuwState.summary?.series || [], TuwState.summary?.granularity || "day");
+      renderTuwHeatmap(TuwState.summary?.heatmap || []);
+    }, 100);
+  });
 });
 </script>
 </body>

@@ -798,6 +798,19 @@ class CuGuardAndStandaloneSlotTest(unittest.TestCase):
         self.assertIn("min-width: min(210px, calc(100vw - 24px));", html)
         self.assertIn("lostpointercapture", html)
 
+        # 冗余按钮清理与死 CSS 反向守卫：确保已删 DOM ID 与废弃样式零残留
+        for stale_token in (
+            'id="btnOpenStatusOrb"',
+            'id="btnMobileMenuOrb"',
+            ".btn-orb-top",
+            ".top-icon-btn",
+            ".top-icon-label",
+            ".hero-actions",
+        ):
+            self.assertNotIn(stale_token, html, f"web/index.html 仍残留已废弃标识/样式: {stale_token}")
+        self.assertIn('id="orbToggleState"', html)
+        self.assertRegex(html, r'getElementById\("btnTopStatusOrb"\)\.onclick\s*=\s*\(\)\s*=>\s*\{\s*closeTopMoreMenu\(\);')
+
         proc = subprocess.run(
             ["node", "-e", _FRONTEND_CAPSULE_AND_CLOCK_JS, str(ROOT / "web" / "index.html")],
             capture_output=True,
@@ -840,6 +853,14 @@ class CuGuardAndStandaloneSlotTest(unittest.TestCase):
         # 7) 活跃态停机结束后 orbPinned 归零，不诈尸弹回待命预览态
         self.assertFalse(res["afterStopMounted"])
         self.assertFalse(res["afterStopPinned"])
+
+        # 8) 灵动岛收纳进更多菜单后：点击自动关菜单并重置 aria-expanded，状态胶囊同步，关闭焦点回退到 #btnTopMore
+        self.assertFalse(res["menuOpenAfterOrbClick"])
+        self.assertEqual(res["topMoreAriaAfterOrbClick"], "false")
+        self.assertEqual(res["orbStateOpen"], "已展开")
+        self.assertEqual(res["orbStateIdle"], "待命")
+        self.assertEqual(res["orbStateActive"], "活跃")
+        self.assertEqual(res["focusAfterCloseMenuClosed"], "btnTopMore")
 
 
 _FRONTEND_SELFTEST_CURL_SANDBOX_JS = r"""
@@ -966,6 +987,7 @@ function makeEl(id) {
     textContent: "",
     innerHTML: "",
     value: "",
+    options: [],
     checked: false,
     disabled: false,
     title: "",
@@ -1109,6 +1131,7 @@ function makeEl(id) {
     textContent: "",
     innerHTML: "",
     value: "",
+    options: [],
     checked: false,
     disabled: false,
     title: "",
@@ -1386,15 +1409,18 @@ const scripts = [...html.matchAll(/<script[^>]*>([\s\S]*?)<\/script>/g)].map(m =
 const elems = new Map();
 let cardHeight = 44;
 let cardWidth = 500;
+let lastFocusedId = "";
 function makeEl(id) {
   if (elems.has(id)) return elems.get(id);
   const classes = new Set();
+  const attrs = new Map();
   const labelSpan = id === "btnTopStatusOrb" ? { textContent: "灵动岛" } : null;
   const el = {
     id,
     textContent: "",
     innerHTML: "",
     value: "",
+    options: [],
     checked: false,
     disabled: false,
     title: "",
@@ -1406,13 +1432,13 @@ function makeEl(id) {
       toggle: (c, f) => (f === undefined ? (classes.has(c) ? classes.delete(c) : classes.add(c)) : (f ? classes.add(c) : classes.delete(c))),
       contains: c => classes.has(c),
     },
-    setAttribute: () => {},
-    getAttribute: () => "",
+    setAttribute: (k, v) => attrs.set(k, String(v)),
+    getAttribute: k => (attrs.has(k) ? attrs.get(k) : ""),
     addEventListener: () => {},
     querySelectorAll: () => [],
-    querySelector: sel => (sel === "span" ? labelSpan : null),
+    querySelector: sel => ((sel === ".menu-label" || sel === "span") ? labelSpan : null),
     getBoundingClientRect: () => ({ width: cardWidth, height: cardHeight, left: 0, top: 0 }),
-    focus: () => {},
+    focus: () => { lastFocusedId = id; },
     contains: () => false,
   };
   elems.set(id, el);
@@ -1459,8 +1485,19 @@ const App = vm.runInContext("App", sandbox);
 const modal = makeEl("statusOrbModal");
 const card = makeEl("statusOrbCard");
 const topBtn = makeEl("btnTopStatusOrb");
+const topMoreMenu = makeEl("topMoreMenu");
+const btnTopMore = makeEl("btnTopMore");
+const orbToggleState = makeEl("orbToggleState");
 
-// 1) 纯待命预览态：点开同步顶栏，关闭后直接取消固定并卸载，不再自动弹回
+// 0) 打开任意弹窗（openModal）时自动通过 closeTopMoreMenu() 关闭更多菜单并重置 aria-expanded="false"
+topMoreMenu.classList.add("open");
+btnTopMore.setAttribute("aria-expanded", "true");
+sandbox.openModal("diagModal");
+const menuOpenAfterOrbClick = topMoreMenu.classList.contains("open");
+const topMoreAriaAfterOrbClick = btnTopMore.getAttribute("aria-expanded");
+sandbox.closeModal("diagModal");
+
+// 1) 纯待命预览态：点开同步顶栏与状态胶囊，关闭后直接取消固定并卸载，且焦点回退到可见 #btnTopMore
 Object.assign(App, {
   online: true, stopping: false, running: false, acquiring: false,
   hasMachine: false, hasOrphan: false, machineItems: [], activeMachineItems: [],
@@ -1468,16 +1505,23 @@ Object.assign(App, {
   orbPinned: true, orbReopenSec: 60, orbCustomPos: null,
 });
 sandbox.openStatusOrb();
-const idleOpenTopTxt = topBtn.querySelector("span").textContent;
+const idleOpenTopTxt = topBtn.querySelector(".menu-label").textContent;
+const orbStateOpen = orbToggleState.textContent;
+topMoreMenu.classList.remove("open");
+sandbox.document.activeElement = modal;
+modal.contains = el => el === modal;
+lastFocusedId = "";
 sandbox.closeStatusOrb(true);
+const focusAfterCloseMenuClosed = lastFocusedId;
 const idleAfterCloseMounted = modal.classList.contains("mounted");
 const idleAfterClosePinned = App.orbPinned;
-const idleAfterCloseTopTxt = topBtn.querySelector("span").textContent;
+const idleAfterCloseTopTxt = topBtn.querySelector(".menu-label").textContent;
+const orbStateIdle = orbToggleState.textContent;
 App.orbDismissedAt = Date.now() - 120000;
 sandbox.checkOrbAutoExpandTick();
 const idleAutoReopened = App.orbOpen;
 
-// 2) 有活跃机器态：关闭胶囊立即同步顶栏为「灵动岛 ●」，且展开→缩回保留右下角锚点不漂移
+// 2) 有活跃机器态：关闭胶囊立即同步顶栏为「灵动岛 ●」与「活跃」胶囊，且展开→缩回保留右下角锚点不漂移
 Object.assign(App, {
   hasMachine: true,
   managedMachineNames: ["l4-ninfer"],
@@ -1496,7 +1540,8 @@ const openAnchorY = App.orbCustomPos.y;
 cardWidth = 500;
 cardHeight = 44;
 sandbox.closeStatusOrb(true);
-const activeAfterCloseTopTxt = topBtn.querySelector("span").textContent;
+const activeAfterCloseTopTxt = topBtn.querySelector(".menu-label").textContent;
+const orbStateActive = orbToggleState.textContent;
 const collapsedRestoredTop = card.style.top;
 
 // 3) 独立槽位部署态与上线态时钟隔离（旧残留 46214s 不串入）
@@ -1577,6 +1622,12 @@ console.log(JSON.stringify({
   deployingHeadline: cmdState.headline,
   afterStopMounted,
   afterStopPinned,
+  menuOpenAfterOrbClick,
+  topMoreAriaAfterOrbClick,
+  orbStateOpen,
+  orbStateIdle,
+  orbStateActive,
+  focusAfterCloseMenuClosed,
 }));
 """
 

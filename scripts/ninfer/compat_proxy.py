@@ -28,10 +28,12 @@ import http.server
 import json
 import os
 import re
+import secrets
 import socket
 import socketserver
 import sys
 import threading
+import time
 import urllib.parse
 from pathlib import Path
 
@@ -40,6 +42,7 @@ DEFAULT_LISTEN_PORT = 18080
 DEFAULT_UPSTREAM_HOST = "127.0.0.1"
 DEFAULT_UPSTREAM_PORT = 18081
 DEFAULT_SPEC_PATH = "/content/deploy-spec.json"
+DEFAULT_USAGE_COUNTERS_PATH = "/content/logs/usage-counters.json"
 DEFAULT_TIMEOUT_SEC = 600.0
 DEFAULT_CLIENT_READ_TIMEOUT_SEC = 30.0
 DEFAULT_MAX_CONCURRENT_REQUESTS = 64
@@ -48,6 +51,21 @@ DEFAULT_MEDIA_MAX_BODY_BYTES = 64 * 1024 * 1024
 MAX_UPSTREAM_JSON_BYTES = 4 * 1024 * 1024
 MAX_CHUNK_LINE_BYTES = 8192
 MAX_TRAILER_LINES = 64
+USAGE_SNIFFER_MAX_LINE_BYTES = 1024 * 1024
+USAGE_SNIFFER_MAX_BODY_BYTES = 2 * 1024 * 1024
+USAGE_FLUSH_INTERVAL_SEC = 5.0
+USAGE_FLUSH_BATCH_SIZE = 5
+USAGE_MAX_TRACKED_MODELS = 64
+GATEWAY_TRACKED_HEADER = "x-colab-gateway-tracked"
+FALLBACK_RETRY_HEADER = "X-Colab-Fallback-Retry"
+_LOOPBACK_CLIENT_IPS = frozenset({"127.0.0.1", "::1", "::ffff:127.0.0.1"})
+_USAGE_TRIGGER_MARKERS = (
+    b'"usage"',
+    b'"timings"',
+    b'"message_start"',
+    b'"message_delta"',
+    b'"response.completed"',
+)
 _HEX_CHUNK_SIZE_RE = re.compile(rb"^[0-9a-fA-F]{1,16}$")
 
 IMAGE_OMITTED_TEXT = "[早期历史截图已自动省略以适配引擎视觉预算]"
@@ -2307,6 +2325,421 @@ def _looks_like_json_bytes(raw: bytes, content_type: str) -> bool:
     return False
 
 
+def _safe_nonneg_int(val) -> int:
+    if isinstance(val, bool) or val is None:
+        return 0
+    try:
+        n = int(val)
+        return n if n > 0 else 0
+    except (TypeError, ValueError):
+        return 0
+
+
+def _sanitize_usage_model_id(model_id) -> str:
+    raw = str(model_id or "").strip()
+    if not raw:
+        return "unknown"
+    cleaned = redact_sensitive(raw, max_chars=160)
+    return cleaned or "unknown"
+
+
+def _empty_usage_bucket() -> dict:
+    return {
+        "requests": 0,
+        "errors": 0,
+        "input_tokens": 0,
+        "cache_read_tokens": 0,
+        "cache_creation_tokens": 0,
+        "output_tokens": 0,
+        "reasoning_tokens": 0,
+        "cache_hit_requests": 0,
+        "fallback_retries": 0,
+    }
+
+
+class RemoteUsageTracker:
+    """远端用量累计器：线程安全、带随机 boot_id，0600 原子节流落盘，异常静默降级绝不阻塞转发。"""
+
+    def __init__(
+        self,
+        counters_path: str = DEFAULT_USAGE_COUNTERS_PATH,
+        flush_interval_sec: float = USAGE_FLUSH_INTERVAL_SEC,
+        flush_batch_size: int = USAGE_FLUSH_BATCH_SIZE,
+    ):
+        self.boot_id = secrets.token_hex(8)
+        self.counters_path = str(counters_path) if counters_path is not None else ""
+        self.flush_interval_sec = max(0.1, float(flush_interval_sec or USAGE_FLUSH_INTERVAL_SEC))
+        self.flush_batch_size = max(1, int(flush_batch_size or USAGE_FLUSH_BATCH_SIZE))
+        self._lock = threading.Lock()
+        self._totals = _empty_usage_bucket()
+        self._by_model = {}
+        self._updated_at = int(time.time())
+        self._dirty_count = 0
+        self._last_flush_monotonic = time.monotonic()
+
+    def _snapshot_locked(self) -> dict:
+        return {
+            "boot_id": self.boot_id,
+            "requests": self._totals["requests"],
+            "errors": self._totals["errors"],
+            "input_tokens": self._totals["input_tokens"],
+            "cache_read_tokens": self._totals["cache_read_tokens"],
+            "cache_creation_tokens": self._totals["cache_creation_tokens"],
+            "output_tokens": self._totals["output_tokens"],
+            "reasoning_tokens": self._totals["reasoning_tokens"],
+            "cache_hit_requests": self._totals["cache_hit_requests"],
+            "fallback_retries": self._totals["fallback_retries"],
+            "updated_at": self._updated_at,
+            "by_model": {k: dict(v) for k, v in self._by_model.items()},
+        }
+
+    def _flush_locked(self, now_mono: float) -> bool:
+        path_str = str(self.counters_path or "").strip()
+        if not path_str:
+            self._dirty_count = 0
+            self._last_flush_monotonic = now_mono
+            return False
+        target = Path(path_str)
+        tmp_path = None
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            payload = json.dumps(self._snapshot_locked(), ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+            tmp_path = target.parent / f".{target.name}.tmp.{os.getpid()}.{threading.get_ident()}"
+            fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            try:
+                os.write(fd, payload)
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+            os.chmod(str(tmp_path), 0o600)
+            os.replace(str(tmp_path), str(target))
+            self._dirty_count = 0
+            self._last_flush_monotonic = now_mono
+            return True
+        except OSError:
+            if tmp_path is not None:
+                try:
+                    tmp_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            self._last_flush_monotonic = now_mono
+            return False
+
+    def record(self, model_id: str = "", status_code: int = 200, usage=None, fallback_retry: bool = False):
+        mkey = _sanitize_usage_model_id(model_id)
+        is_error = (status_code >= 400) or (status_code <= 0)
+        inp = _safe_nonneg_int(usage.get("input_tokens")) if isinstance(usage, dict) else 0
+        cr = _safe_nonneg_int(usage.get("cache_read_tokens")) if isinstance(usage, dict) else 0
+        cc = _safe_nonneg_int(usage.get("cache_creation_tokens")) if isinstance(usage, dict) else 0
+        out = _safe_nonneg_int(usage.get("output_tokens")) if isinstance(usage, dict) else 0
+        rsn = _safe_nonneg_int(usage.get("reasoning_tokens")) if isinstance(usage, dict) else 0
+        cache_hit = 1 if cr > 0 else 0
+        retry_inc = 1 if fallback_retry else 0
+        err_inc = 1 if is_error else 0
+
+        with self._lock:
+            self._totals["requests"] += 1
+            self._totals["errors"] += err_inc
+            self._totals["input_tokens"] += inp
+            self._totals["cache_read_tokens"] += cr
+            self._totals["cache_creation_tokens"] += cc
+            self._totals["output_tokens"] += out
+            self._totals["reasoning_tokens"] += rsn
+            self._totals["cache_hit_requests"] += cache_hit
+            self._totals["fallback_retries"] += retry_inc
+
+            if mkey not in self._by_model:
+                if len(self._by_model) >= USAGE_MAX_TRACKED_MODELS:
+                    mkey = "_other"
+                if mkey not in self._by_model:
+                    self._by_model[mkey] = _empty_usage_bucket()
+            mb = self._by_model[mkey]
+            mb["requests"] += 1
+            mb["errors"] += err_inc
+            mb["input_tokens"] += inp
+            mb["cache_read_tokens"] += cr
+            mb["cache_creation_tokens"] += cc
+            mb["output_tokens"] += out
+            mb["reasoning_tokens"] += rsn
+            mb["cache_hit_requests"] += cache_hit
+            mb["fallback_retries"] += retry_inc
+
+            self._updated_at = int(time.time())
+            self._dirty_count += 1
+            now_mono = time.monotonic()
+            if (
+                self._dirty_count >= self.flush_batch_size
+                or (now_mono - self._last_flush_monotonic) >= self.flush_interval_sec
+            ):
+                self._flush_locked(now_mono)
+
+    def snapshot(self) -> dict:
+        with self._lock:
+            return self._snapshot_locked()
+
+    def flush(self, force: bool = False) -> bool:
+        with self._lock:
+            if self._dirty_count <= 0:
+                return False
+            if force or self._dirty_count >= self.flush_batch_size or (
+                (time.monotonic() - self._last_flush_monotonic) >= self.flush_interval_sec
+            ):
+                return self._flush_locked(time.monotonic())
+            return False
+
+
+class _UsageStreamSniffer:
+    """轻量旁路用量嗅探器：单行 1 MiB 上限、关键字预检，绝不阻塞透传、绝不留存 prompt/content 原文。"""
+
+    def __init__(self, protocol: str = "chat", is_sse: bool = False):
+        self.protocol = protocol
+        self.is_sse = bool(is_sse)
+        self._line_buf = bytearray()
+        self._line_overflow = False
+        self._body_buf = bytearray()
+        self._body_overflow = False
+
+        self._seen_anthropic = False
+        self._anth_raw_input = 0
+        self._anth_cache_read = 0
+        self._anth_cache_create = 0
+        self._anth_output = 0
+        self._anth_reasoning = 0
+
+        self._input_tokens = 0
+        self._cache_read_tokens = 0
+        self._cache_creation_tokens = 0
+        self._output_tokens = 0
+        self._reasoning_tokens = 0
+        self._has_usage = False
+
+        self._has_timings = False
+        self._timings_prompt_n = 0
+        self._timings_cache_n = 0
+        self._timings_predicted_n = 0
+        self._detected_model = ""
+
+    def feed_chunk(self, chunk: bytes):
+        if not chunk:
+            return
+        if self.is_sse:
+            start = 0
+            total_len = len(chunk)
+            while start < total_len:
+                nl = chunk.find(b"\n", start)
+                if nl == -1:
+                    part = chunk[start:]
+                    if not self._line_overflow:
+                        if len(self._line_buf) + len(part) > USAGE_SNIFFER_MAX_LINE_BYTES:
+                            self._line_buf.clear()
+                            self._line_overflow = True
+                        else:
+                            self._line_buf.extend(part)
+                    break
+                part = chunk[start:nl]
+                start = nl + 1
+                if self._line_overflow:
+                    self._line_overflow = False
+                    continue
+                if self._line_buf:
+                    if len(self._line_buf) + len(part) > USAGE_SNIFFER_MAX_LINE_BYTES:
+                        self._line_buf.clear()
+                        continue
+                    self._line_buf.extend(part)
+                    line = bytes(self._line_buf)
+                    self._line_buf.clear()
+                else:
+                    if len(part) > USAGE_SNIFFER_MAX_LINE_BYTES:
+                        continue
+                    line = part
+                self._inspect_sse_line(line)
+            return
+
+        if self._body_overflow:
+            return
+        if len(self._body_buf) + len(chunk) > USAGE_SNIFFER_MAX_BODY_BYTES:
+            self._body_buf.clear()
+            self._body_overflow = True
+            return
+        self._body_buf.extend(chunk)
+
+    def _inspect_sse_line(self, line: bytes):
+        if line.endswith(b"\r"):
+            line = line[:-1]
+        stripped = line.lstrip()
+        if not stripped.startswith(b"data:"):
+            return
+        payload_bytes = stripped[5:].strip()
+        if not payload_bytes or payload_bytes == b"[DONE]":
+            return
+        if not any(marker in payload_bytes for marker in _USAGE_TRIGGER_MARKERS):
+            return
+        try:
+            obj = json.loads(payload_bytes.decode("utf-8"))
+        except Exception:
+            return
+        if isinstance(obj, dict):
+            self._consume_json_obj(obj)
+
+    def _apply_anthropic_usage(self, u: dict):
+        if "input_tokens" in u:
+            self._anth_raw_input = max(self._anth_raw_input, _safe_nonneg_int(u.get("input_tokens")))
+        if "cache_read_input_tokens" in u:
+            self._anth_cache_read = max(self._anth_cache_read, _safe_nonneg_int(u.get("cache_read_input_tokens")))
+        if "cache_creation_input_tokens" in u:
+            self._anth_cache_create = max(self._anth_cache_create, _safe_nonneg_int(u.get("cache_creation_input_tokens")))
+        if "output_tokens" in u:
+            self._anth_output = max(self._anth_output, _safe_nonneg_int(u.get("output_tokens")))
+        out_details = u.get("output_tokens_details") if isinstance(u.get("output_tokens_details"), dict) else {}
+        rsn = _safe_nonneg_int(u.get("thinking_tokens")) or _safe_nonneg_int(u.get("reasoning_tokens")) or _safe_nonneg_int(out_details.get("reasoning_tokens"))
+        if rsn > 0:
+            self._anth_reasoning = max(self._anth_reasoning, rsn)
+        self._seen_anthropic = True
+        self._has_usage = True
+
+    def _apply_openai_usage(self, u: dict):
+        prompt_details = u.get("prompt_tokens_details") if isinstance(u.get("prompt_tokens_details"), dict) else {}
+        input_details = u.get("input_tokens_details") if isinstance(u.get("input_tokens_details"), dict) else {}
+        comp_details = u.get("completion_tokens_details") if isinstance(u.get("completion_tokens_details"), dict) else {}
+        out_details = u.get("output_tokens_details") if isinstance(u.get("output_tokens_details"), dict) else {}
+
+        inp = _safe_nonneg_int(u.get("prompt_tokens"))
+        if inp == 0:
+            inp = _safe_nonneg_int(u.get("input_tokens"))
+
+        cr = (
+            _safe_nonneg_int(prompt_details.get("cached_tokens"))
+            or _safe_nonneg_int(input_details.get("cached_tokens"))
+            or _safe_nonneg_int(u.get("cached_tokens"))
+            or _safe_nonneg_int(u.get("cache_read_tokens"))
+        )
+        cc = (
+            _safe_nonneg_int(prompt_details.get("cache_creation_tokens"))
+            or _safe_nonneg_int(input_details.get("cache_creation_tokens"))
+            or _safe_nonneg_int(u.get("cache_creation_tokens"))
+        )
+        out = _safe_nonneg_int(u.get("completion_tokens"))
+        if out == 0:
+            out = _safe_nonneg_int(u.get("output_tokens"))
+        rsn = (
+            _safe_nonneg_int(comp_details.get("reasoning_tokens"))
+            or _safe_nonneg_int(out_details.get("reasoning_tokens"))
+            or _safe_nonneg_int(u.get("reasoning_tokens"))
+        )
+
+        if inp < cr:
+            inp = cr
+        if inp > 0:
+            self._input_tokens = max(self._input_tokens, inp)
+        if cr > 0:
+            self._cache_read_tokens = max(self._cache_read_tokens, cr)
+        if cc > 0:
+            self._cache_creation_tokens = max(self._cache_creation_tokens, cc)
+        if out > 0:
+            self._output_tokens = max(self._output_tokens, out)
+        if rsn > 0:
+            self._reasoning_tokens = max(self._reasoning_tokens, rsn)
+        self._has_usage = True
+
+    def _consume_json_obj(self, obj: dict):
+        if not self._detected_model:
+            m = obj.get("model")
+            if isinstance(m, str) and m.strip():
+                self._detected_model = m.strip()
+            elif isinstance(obj.get("message"), dict) and isinstance(obj["message"].get("model"), str):
+                self._detected_model = obj["message"]["model"].strip()
+            elif isinstance(obj.get("response"), dict) and isinstance(obj["response"].get("model"), str):
+                self._detected_model = obj["response"]["model"].strip()
+
+        timings = obj.get("timings")
+        if isinstance(timings, dict):
+            self._timings_prompt_n = max(self._timings_prompt_n, _safe_nonneg_int(timings.get("prompt_n")))
+            self._timings_cache_n = max(self._timings_cache_n, _safe_nonneg_int(timings.get("cache_n")))
+            self._timings_predicted_n = max(self._timings_predicted_n, _safe_nonneg_int(timings.get("predicted_n")))
+            self._has_timings = True
+
+        ev_type = str(obj.get("type") or "")
+        if ev_type == "message_start" and isinstance(obj.get("message"), dict):
+            u = obj["message"].get("usage")
+            if isinstance(u, dict):
+                self._apply_anthropic_usage(u)
+            return
+        if ev_type == "message_delta":
+            u = obj.get("usage")
+            if isinstance(u, dict):
+                self._apply_anthropic_usage(u)
+            return
+        if ev_type in ("response.completed", "response.done", "response.incomplete") and isinstance(obj.get("response"), dict):
+            u = obj["response"].get("usage")
+            if isinstance(u, dict):
+                self._apply_openai_usage(u)
+            return
+
+        u = obj.get("usage")
+        if isinstance(u, dict):
+            if (
+                self.protocol == "messages"
+                or "cache_read_input_tokens" in u
+                or "cache_creation_input_tokens" in u
+            ):
+                self._apply_anthropic_usage(u)
+            else:
+                self._apply_openai_usage(u)
+
+    def finalize(self):
+        if self.is_sse:
+            if self._line_buf and not self._line_overflow:
+                self._inspect_sse_line(bytes(self._line_buf))
+            self._line_buf.clear()
+        else:
+            if self._body_buf and not self._body_overflow:
+                raw = bytes(self._body_buf)
+                self._body_buf.clear()
+                if any(marker in raw for marker in _USAGE_TRIGGER_MARKERS):
+                    try:
+                        obj = json.loads(raw.decode("utf-8"))
+                    except Exception:
+                        obj = None
+                    if isinstance(obj, dict):
+                        self._consume_json_obj(obj)
+            else:
+                self._body_buf.clear()
+
+        if self._seen_anthropic:
+            inp = self._anth_raw_input + self._anth_cache_read + self._anth_cache_create
+            cr = self._anth_cache_read
+            cc = self._anth_cache_create
+            out = self._anth_output
+            rsn = self._anth_reasoning
+        else:
+            inp = self._input_tokens
+            cr = self._cache_read_tokens
+            cc = self._cache_creation_tokens
+            out = self._output_tokens
+            rsn = self._reasoning_tokens
+
+        if self._has_timings:
+            if cr == 0 and self._timings_cache_n > 0:
+                cr = self._timings_cache_n
+            if inp == 0 and (self._timings_prompt_n > 0 or self._timings_cache_n > 0):
+                inp = self._timings_prompt_n + self._timings_cache_n
+            if inp < cr:
+                inp = cr
+            if out == 0 and self._timings_predicted_n > 0:
+                out = self._timings_predicted_n
+            self._has_usage = True
+
+        if not self._has_usage:
+            return None, self._detected_model
+        return {
+            "input_tokens": inp,
+            "cache_read_tokens": cr,
+            "cache_creation_tokens": cc,
+            "output_tokens": out,
+            "reasoning_tokens": rsn,
+        }, self._detected_model
+
+
 class CompatProxyServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
     daemon_threads = True
     allow_reuse_address = True
@@ -2322,6 +2755,7 @@ class CompatProxyServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
         fallback_retry=None,
         client_read_timeout_sec=None,
         max_concurrent_requests: int = DEFAULT_MAX_CONCURRENT_REQUESTS,
+        usage_counters_path=None,
     ):
         self.upstream_host = upstream_host
         self.upstream_port = int(upstream_port)
@@ -2335,7 +2769,30 @@ class CompatProxyServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
             else DEFAULT_CLIENT_READ_TIMEOUT_SEC
         )
         self.concurrency_sem = threading.BoundedSemaphore(max(4, int(max_concurrent_requests or DEFAULT_MAX_CONCURRENT_REQUESTS)))
+        resolved_counters_path = (
+            usage_counters_path
+            if usage_counters_path is not None
+            else (os.environ.get("COLAB_COMPAT_USAGE_COUNTERS_PATH") or DEFAULT_USAGE_COUNTERS_PATH)
+        )
+        self.usage_tracker = RemoteUsageTracker(counters_path=resolved_counters_path)
+        self.boot_id = self.usage_tracker.boot_id
         super().__init__(server_address, CompatProxyHandler)
+
+    @property
+    def usage_counters_path(self) -> str:
+        return self.usage_tracker.counters_path
+
+    @usage_counters_path.setter
+    def usage_counters_path(self, value: str):
+        self.usage_tracker.counters_path = str(value) if value is not None else ""
+
+    def server_close(self):
+        try:
+            if hasattr(self, "usage_tracker") and self.usage_tracker is not None:
+                self.usage_tracker.flush(force=True)
+        except Exception:
+            pass
+        super().server_close()
 
     def effective_timeout(self) -> float:
         return float(self.timeout_sec) if self.timeout_sec is not None else get_timeout_sec()
@@ -2371,10 +2828,13 @@ class CompatProxyHandler(http.server.BaseHTTPRequestHandler):
         sys.stderr.write(f"[compat_proxy] {self.address_string()} {redact_sensitive(msg, 200)}\n")
         sys.stderr.flush()
 
-    def _send_json(self, status: int, obj: dict):
+    def _send_json(self, status: int, obj: dict, extra_headers=None):
         body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
+        if extra_headers:
+            for k, v in extra_headers:
+                self.send_header(k, v)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Connection", "close")
         self.end_headers()
@@ -2402,7 +2862,7 @@ class CompatProxyHandler(http.server.BaseHTTPRequestHandler):
         out = {}
         for k, v in self.headers.items():
             kl = k.lower()
-            if kl in _HOP_BY_HOP_HEADERS:
+            if kl in _HOP_BY_HOP_HEADERS or kl == GATEWAY_TRACKED_HEADER:
                 continue
             if force_identity and kl == "accept-encoding":
                 continue
@@ -2468,8 +2928,19 @@ class CompatProxyHandler(http.server.BaseHTTPRequestHandler):
                 pass
             raise
 
-    def _stream_upstream_response(self, conn: http.client.HTTPConnection, resp: http.client.HTTPResponse):
+    def _stream_upstream_response(
+        self,
+        conn: http.client.HTTPConnection,
+        resp: http.client.HTTPResponse,
+        *,
+        fallback_retry_used: bool = False,
+        track_usage: bool = False,
+        usage_protocol: str = "chat",
+        usage_model: str = "",
+    ):
         """零缓冲流式透传上游响应（兼容 SSE、分块与定长响应；204/304/1xx 严格无体）。"""
+        sniffer = None
+        aborted = False
         try:
             content_type = resp.getheader("Content-Type") or ""
             is_sse = "text/event-stream" in content_type.lower()
@@ -2483,11 +2954,16 @@ class CompatProxyHandler(http.server.BaseHTTPRequestHandler):
             )
 
             self.send_response(resp.status)
+            retry_header_low = FALLBACK_RETRY_HEADER.lower()
             for k, v in resp.getheaders():
                 kl = k.lower()
                 if kl in _HOP_BY_HOP_HEADERS:
                     continue
+                if fallback_retry_used and kl == retry_header_low:
+                    continue
                 self.send_header(k, v)
+            if fallback_retry_used:
+                self.send_header(FALLBACK_RETRY_HEADER, "1")
 
             if use_chunked_out:
                 self.send_header("Transfer-Encoding", "chunked")
@@ -2499,6 +2975,9 @@ class CompatProxyHandler(http.server.BaseHTTPRequestHandler):
 
             if self.command == "HEAD" or no_body_status:
                 return
+
+            if track_usage:
+                sniffer = _UsageStreamSniffer(protocol=usage_protocol, is_sse=is_sse)
 
             read_size = 4096 if (is_sse or resp.chunked) else 65536
             while True:
@@ -2512,18 +2991,73 @@ class CompatProxyHandler(http.server.BaseHTTPRequestHandler):
                 else:
                     self.wfile.write(chunk)
                 self.wfile.flush()
+                if sniffer is not None:
+                    try:
+                        sniffer.feed_chunk(chunk)
+                    except Exception:
+                        pass
 
             if use_chunked_out:
                 self.wfile.write(b"0\r\n\r\n")
                 self.wfile.flush()
         except (BrokenPipeError, ConnectionResetError, http.client.IncompleteRead, OSError):
             # 流式传输中途客户端断开或上游 EOF 断流时安全退出，不打印堆栈泄漏上下文
+            aborted = True
             self.close_connection = True
         finally:
             try:
                 conn.close()
             except Exception:
                 pass
+            if track_usage and hasattr(self.server, "usage_tracker") and self.server.usage_tracker is not None:
+                try:
+                    usage_dict, detected_model = sniffer.finalize() if sniffer is not None else (None, "")
+                    final_model = usage_model or detected_model
+                    final_status = 499 if aborted else int(resp.status)
+                    self.server.usage_tracker.record(
+                        model_id=final_model,
+                        status_code=final_status,
+                        usage=usage_dict,
+                        fallback_retry=fallback_retry_used,
+                    )
+                except Exception:
+                    pass
+
+    def _handle_usage_stats(self):
+        client_ip = (self.client_address[0] if self.client_address else "") or ""
+        if client_ip not in _LOOPBACK_CLIENT_IPS:
+            self._send_json(403, {"error": "forbidden: loopback only"})
+            return
+        # 拒绝经 FRP/反代穿透进来的公网请求（含代理转发头或非回环 Host 头）
+        for fwd_hdr in ("X-Forwarded-For", "X-Real-IP", "Forwarded", "CF-Connecting-IP"):
+            if (self.headers.get(fwd_hdr) or "").strip():
+                self._send_json(403, {"error": "forbidden: direct loopback only"})
+                return
+        host_hdr = (self.headers.get("Host") or "").strip().lower()
+        if host_hdr:
+            host_only = host_hdr[1:].split("]", 1)[0] if host_hdr.startswith("[") else host_hdr.split(":", 1)[0]
+            if host_only not in ("127.0.0.1", "localhost", "::1"):
+                self._send_json(403, {"error": "forbidden: loopback host required"})
+                return
+        if self.command not in ("GET", "HEAD"):
+            self._send_json(405, {"error": "method not allowed"})
+            return
+        tracker = getattr(self.server, "usage_tracker", None)
+        snapshot = tracker.snapshot() if tracker is not None else {
+            "boot_id": "",
+            "requests": 0,
+            "errors": 0,
+            "input_tokens": 0,
+            "cache_read_tokens": 0,
+            "cache_creation_tokens": 0,
+            "output_tokens": 0,
+            "reasoning_tokens": 0,
+            "cache_hit_requests": 0,
+            "fallback_retries": 0,
+            "updated_at": int(time.time()),
+            "by_model": {},
+        }
+        self._send_json(200, snapshot)
 
     def _handle_health(self):
         spec = load_deploy_spec(self.server.spec_path)
@@ -2626,6 +3160,7 @@ class CompatProxyHandler(http.server.BaseHTTPRequestHandler):
                     pass
 
     def _handle_llm_post(self):
+        gateway_tracked = (self.headers.get("X-Colab-Gateway-Tracked") or "").strip() == "1"
         try:
             raw_body = self._read_request_body()
         except PayloadTooLargeError as exc:
@@ -2672,12 +3207,39 @@ class CompatProxyHandler(http.server.BaseHTTPRequestHandler):
 
         timeout = self.server.effective_timeout()
         clean_req_path = urllib.parse.urlsplit(self.path or "").path.rstrip("/")
+        if anthropic:
+            usage_protocol = "messages"
+        elif clean_req_path == "/v1/responses" or clean_req_path.startswith("/v1/responses/"):
+            usage_protocol = "responses"
+        else:
+            usage_protocol = "chat"
+        should_track_remote = (not gateway_tracked) and (clean_req_path != "/v1/messages/count_tokens")
+        req_model = str(
+            (sanitized_payload.get("model") if isinstance(sanitized_payload, dict) else "")
+            or (parsed_payload.get("model") if isinstance(parsed_payload, dict) else "")
+            or spec.get("model_id")
+            or ""
+        ).strip()
+
+        def _record_nonstream_error(err_status: int, retry_used: bool):
+            if should_track_remote and hasattr(self.server, "usage_tracker") and self.server.usage_tracker is not None:
+                try:
+                    self.server.usage_tracker.record(
+                        model_id=req_model,
+                        status_code=err_status,
+                        usage=None,
+                        fallback_retry=retry_used,
+                    )
+                except Exception:
+                    pass
+
         # 仅对真正生成端点 /v1/messages 开启失败降载重试；/v1/messages/count_tokens 属于只读计数，绝不裁剪消息避免返回虚假偏小 token 数
         allow_retry = (
             clean_req_path == "/v1/messages"
             and self.server.effective_fallback_retry()
             and isinstance(sanitized_payload, dict)
         )
+        fallback_retry_used = False
 
         current_payload = sanitized_payload
         for attempt in (0, 1):
@@ -2685,7 +3247,9 @@ class CompatProxyHandler(http.server.BaseHTTPRequestHandler):
             try:
                 conn, resp = self._open_upstream("POST", self.path, headers, send_body, timeout=timeout)
             except Exception as exc:
-                self._send_json(502, _build_bad_gateway_payload(self.path, str(exc)))
+                _record_nonstream_error(502, fallback_retry_used)
+                extra_h = [(FALLBACK_RETRY_HEADER, "1")] if fallback_retry_used else None
+                self._send_json(502, _build_bad_gateway_payload(self.path, str(exc)), extra_headers=extra_h)
                 return
 
             status = resp.status
@@ -2699,7 +3263,9 @@ class CompatProxyHandler(http.server.BaseHTTPRequestHandler):
                         conn.close()
                     except Exception:
                         pass
-                    self._send_json(502, _build_bad_gateway_payload(self.path, str(exc)))
+                    _record_nonstream_error(502, fallback_retry_used)
+                    extra_h = [(FALLBACK_RETRY_HEADER, "1")] if fallback_retry_used else None
+                    self._send_json(502, _build_bad_gateway_payload(self.path, str(exc)), extra_headers=extra_h)
                     return
                 finally:
                     try:
@@ -2718,7 +3284,9 @@ class CompatProxyHandler(http.server.BaseHTTPRequestHandler):
                         f"{skeleton} upstream={redact_sensitive(err_text, 200)}\n"
                     )
                     sys.stderr.flush()
-                    self._send_raw(400, ctype or "application/json; charset=utf-8", err_body)
+                    _record_nonstream_error(400, fallback_retry_used)
+                    extra_h = [(FALLBACK_RETRY_HEADER, "1")] if fallback_retry_used else None
+                    self._send_raw(400, ctype or "application/json; charset=utf-8", err_body, extra_headers=extra_h)
                     return
 
                 if attempt == 0 and allow_retry:
@@ -2727,6 +3295,7 @@ class CompatProxyHandler(http.server.BaseHTTPRequestHandler):
                     else:
                         retry_payload, changed = strip_old_thinking_for_fallback(sanitized_payload)
                     if changed:
+                        fallback_retry_used = True
                         safe_path = redact_sensitive(urllib.parse.urlsplit(self.path or "").path, max_chars=120)
                         sys.stderr.write(
                             f"[compat_proxy] fallback retry (kind={err_info['kind']}) on {safe_path}\n"
@@ -2736,8 +3305,10 @@ class CompatProxyHandler(http.server.BaseHTTPRequestHandler):
                         send_body = json.dumps(retry_payload, ensure_ascii=False).encode("utf-8")
                         continue
 
+                _record_nonstream_error(400, fallback_retry_used)
+                extra_h = [(FALLBACK_RETRY_HEADER, "1")] if fallback_retry_used else None
                 normalized = normalize_error_payload(self.path, err_info, spec_max_context=spec_max_ctx)
-                self._send_json(400, normalized)
+                self._send_json(400, normalized, extra_headers=extra_h)
                 return
 
             if status == 502:
@@ -2750,14 +3321,23 @@ class CompatProxyHandler(http.server.BaseHTTPRequestHandler):
                         conn.close()
                     except Exception:
                         pass
+                _record_nonstream_error(502, fallback_retry_used)
+                extra_h = [(FALLBACK_RETRY_HEADER, "1")] if fallback_retry_used else None
                 if _looks_like_json_bytes(bad_body, ctype):
-                    self._send_raw(502, ctype or "application/json; charset=utf-8", bad_body)
+                    self._send_raw(502, ctype or "application/json; charset=utf-8", bad_body, extra_headers=extra_h)
                 else:
-                    self._send_json(502, _build_bad_gateway_payload(self.path, "upstream returned non-JSON 502"))
+                    self._send_json(502, _build_bad_gateway_payload(self.path, "upstream returned non-JSON 502"), extra_headers=extra_h)
                 return
 
             # 2xx 及其他状态码：零缓冲流式透传（conn 交由 _stream_upstream_response 关闭）
-            self._stream_upstream_response(conn, resp)
+            self._stream_upstream_response(
+                conn,
+                resp,
+                fallback_retry_used=fallback_retry_used,
+                track_usage=should_track_remote,
+                usage_protocol=usage_protocol,
+                usage_model=req_model,
+            )
             return
 
     def _handle_passthrough(self):
@@ -2814,6 +3394,9 @@ class CompatProxyHandler(http.server.BaseHTTPRequestHandler):
             return
         try:
             clean_path = urllib.parse.urlsplit(self.path or "").path
+            if clean_path == "/_compat/usage-stats":
+                self._handle_usage_stats()
+                return
             if self.command in ("GET", "HEAD") and clean_path == "/health":
                 self._handle_health()
                 return
@@ -2857,6 +3440,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--upstream-host", default=DEFAULT_UPSTREAM_HOST)
     parser.add_argument("--upstream-port", type=int, default=DEFAULT_UPSTREAM_PORT)
     parser.add_argument("--spec", default=DEFAULT_SPEC_PATH)
+    parser.add_argument("--usage-counters-path", default=None)
     return parser
 
 
@@ -2867,6 +3451,7 @@ def main(argv=None):
         upstream_host=args.upstream_host,
         upstream_port=args.upstream_port,
         spec_path=args.spec,
+        usage_counters_path=args.usage_counters_path,
     )
     sys.stderr.write(
         f"[compat_proxy] listening on {args.listen_host}:{args.listen_port} -> "

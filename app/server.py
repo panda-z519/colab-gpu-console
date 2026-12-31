@@ -45,6 +45,7 @@ import gateway  # noqa: E402
 import github_star  # noqa: E402
 import model_catalog  # noqa: E402
 import timing_history  # noqa: E402
+import token_usage  # noqa: E402
 import updater  # noqa: E402
 
 MAX_MACHINES = account_pool.MAX_MACHINES
@@ -628,6 +629,8 @@ DEFAULT_CONFIG = {
         "maxRecords": timing_history.DEFAULT_MAX_RECORDS,
         "autoPrune": True,
     },
+    "injectStreamUsage": True,
+    "stripInjectedUsage": True,
     "browserNotify": False,
     "webhookUrl": "",
     "autoUpdate": False,
@@ -848,6 +851,8 @@ def normalize_config(raw):
         "minRemainingCu": clamp_float(src.get("minRemainingCu", 0.0), 0.0, 10000.0, 0.0),
         "accountPolicies": acct_policies,
         "historyRetention": timing_history.normalize_retention_config(src.get("historyRetention")),
+        "injectStreamUsage": bool(src.get("injectStreamUsage", True)),
+        "stripInjectedUsage": bool(src.get("stripInjectedUsage", True)),
         "browserNotify": bool(src.get("browserNotify", False)),
         "webhookUrl": webhook,
         "autoUpdate": bool(src.get("autoUpdate", False)),
@@ -1386,6 +1391,8 @@ def build_gateway_routes():
                 "slot_id": sid,
                 "label": str(s.get("label") or f"机器 #{sid}"),
                 "session": str(s.get("session") or ""),
+                "run_id": str(s.get("run_id") or ""),
+                "account_id": account_pool.normalize_account_id(s.get("account_id")),
                 "gpu": str(s.get("gpu") or s.get("preferred_gpu") or ""),
                 "model_id": mid or mname,
                 "model_name": mname or mid,
@@ -1420,6 +1427,8 @@ def build_gateway_routes():
                     "slot_id": sid,
                     "label": str(s.get("label") or f"机器 #{sid}"),
                     "session": str(s.get("session") or ""),
+                    "run_id": str(s.get("run_id") or ""),
+                    "account_id": account_pool.normalize_account_id(s.get("account_id")),
                     "gpu": str(s.get("gpu") or s.get("preferred_gpu") or ""),
                     "model_id": mid or mname,
                     "model_name": mname or mid,
@@ -2048,16 +2057,268 @@ def _resolve_local_llm_port():
     return int(resolve_endpoint_info().get("local_port") or 18080)
 
 
+_REMOTE_USAGE_SYNC_LOCK = threading.Lock()
+_REMOTE_USAGE_SEEN_B64 = {}
+
+
+def _resolve_gateway_usage_options():
+    """读取 OpenAI 流式透明统计注入与尾块剥离策略。"""
+    try:
+        cfg = load_config()
+    except Exception:
+        cfg = DEFAULT_CONFIG
+    return {
+        "inject_stream_usage": bool(cfg.get("injectStreamUsage", True)),
+        "strip_injected_usage": bool(cfg.get("stripInjectedUsage", True)),
+    }
+
+
+def _build_token_usage_retention_cfg(cfg):
+    """构造 Token 用量专用保留策略：仅透传 retentionDays/autoPrune，避免被抢占历史的 maxRecords(1000) 压低默认 5000 上限。"""
+    hist_ret = timing_history.normalize_retention_config((cfg or {}).get("historyRetention"))
+    return {
+        "retentionDays": hist_ret["retentionDays"],
+        "maxEvents": token_usage.DEFAULT_MAX_EVENTS,
+        "autoPrune": hist_ret["autoPrune"],
+    }
+
+
+def _resolve_slot_meta_for_session(session_name, account_id="default"):
+    """按 (account_id, session_name) 匹配活跃槽位元数据，补齐 slot_id / run_id / engine / model_id。"""
+    sess = str(session_name or "").strip()
+    aid = account_pool.normalize_account_id(account_id)
+    if not sess:
+        return {}
+    for sid in range(1, MAX_MACHINES + 1):
+        st_path = PRIVATE_DIR / f"slot-{sid}.status.json"
+        if not st_path.is_file():
+            continue
+        try:
+            s = json.loads(st_path.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if not isinstance(s, dict):
+            continue
+        s_sess = str(s.get("session") or "").strip()
+        s_aid = account_pool.normalize_account_id(s.get("account_id"))
+        if s_sess == sess and s_aid == aid:
+            return {
+                "slot_id": sid,
+                "run_id": str(s.get("run_id") or "").strip(),
+                "engine": str(s.get("engine") or "").strip(),
+                "model_id": str(s.get("model_id") or s.get("model_name") or "").strip(),
+                "account_id": aid,
+                "session_name": sess,
+            }
+    if SLOTS_FILE.is_file():
+        try:
+            raw = json.loads(SLOTS_FILE.read_text(encoding="utf-8"))
+            for s in (raw.get("slots") or []):
+                if not isinstance(s, dict):
+                    continue
+                s_sess = str(s.get("session") or "").strip()
+                s_aid = account_pool.normalize_account_id(s.get("account_id"))
+                if s_sess == sess and s_aid == aid:
+                    return {
+                        "slot_id": clamp_int(s.get("slot_id"), 1, MAX_MACHINES, 0),
+                        "run_id": str(s.get("run_id") or "").strip(),
+                        "engine": str(s.get("engine") or "").strip(),
+                        "model_id": str(s.get("model_id") or s.get("model_name") or "").strip(),
+                        "account_id": aid,
+                        "session_name": sess,
+                    }
+        except Exception:
+            pass
+    return {"account_id": aid, "session_name": sess}
+
+
+def _record_gateway_usage_event(event):
+    """安全将本地统一网关采集到的单笔脱敏用量写入 SQLite，绝不抛出异常阻断请求转发。"""
+    try:
+        cfg = load_config()
+        ret_cfg = _build_token_usage_retention_cfg(cfg)
+        token_usage.record_usage_event(
+            event,
+            db_path=timing_history.get_db_path(PRIVATE_DIR),
+            retention_cfg=ret_cfg,
+        )
+    except Exception:
+        pass
+
+
+def _sync_remote_usage_from_keepalive_detail(detail, session_name, account_id="default", slot_meta=None):
+    """从保活状态尾段解析 usage_b64=... 并按 boot_id 单调差值入账（仅补录 VPS+FRP 未经本地网关的流量）。"""
+    if not detail or not session_name:
+        return None
+    m_u = re.search(r"\busage_b64=([A-Za-z0-9_-]{8,16384}={0,2})(?![A-Za-z0-9_=-])", str(detail))
+    if not m_u:
+        return None
+    b64_tok = m_u.group(1)
+    aid = account_pool.normalize_account_id(account_id)
+    sync_key = account_pool.account_scoped_key(aid, session_name)
+    with _REMOTE_USAGE_SYNC_LOCK:
+        if _REMOTE_USAGE_SEEN_B64.get(sync_key) == b64_tok:
+            return None
+        if len(_REMOTE_USAGE_SEEN_B64) >= 64:
+            _REMOTE_USAGE_SEEN_B64.clear()
+        _REMOTE_USAGE_SEEN_B64[sync_key] = b64_tok
+    try:
+        raw_tok = b64_tok.rstrip("=")
+        padded = raw_tok + ("=" * ((4 - len(raw_tok) % 4) % 4))
+        raw_bytes = base64.urlsafe_b64decode(padded.encode("ascii"))
+        if len(raw_bytes) > 32768:
+            return None
+        snap = json.loads(raw_bytes.decode("utf-8"))
+        if not isinstance(snap, dict):
+            return None
+        boot_id = str(snap.get("boot_id") or "").strip()
+        if not boot_id:
+            return None
+        meta = dict(slot_meta) if isinstance(slot_meta, dict) else _resolve_slot_meta_for_session(session_name, account_id=aid)
+        meta.setdefault("session_name", session_name)
+        meta.setdefault("account_id", aid)
+        return token_usage.apply_remote_usage_snapshot(
+            sync_key=sync_key,
+            boot_id=boot_id,
+            snapshot=snap,
+            meta=meta,
+            db_path=timing_history.get_db_path(PRIVATE_DIR),
+        )
+    except Exception as exc:
+        token_usage.record_remote_sync_error(
+            sync_key,
+            f"远端心跳用量快照解析失败：{redact_secrets(str(exc))[:120]}",
+            db_path=timing_history.get_db_path(PRIVATE_DIR),
+        )
+        return None
+
+
+def _collect_active_usage_run_ids(cluster_info=None):
+    """收集当前活跃运行中的槽位 run_id 列表，用于「本轮」口径聚合。"""
+    rids = []
+    if isinstance(cluster_info, dict):
+        for s in (cluster_info.get("slots") or []):
+            if not isinstance(s, dict):
+                continue
+            rid = str(s.get("run_id") or "").strip()
+            st = str(s.get("state") or "").strip().lower()
+            if rid and st in ("online", "deploying", "acquiring", "running"):
+                if rid not in rids:
+                    rids.append(rid)
+    if not rids:
+        for sid in range(1, MAX_MACHINES + 1):
+            st_path = PRIVATE_DIR / f"slot-{sid}.status.json"
+            if not st_path.is_file():
+                continue
+            try:
+                s = json.loads(st_path.read_text(encoding="utf-8"))
+                if isinstance(s, dict):
+                    rid = str(s.get("run_id") or "").strip()
+                    st = str(s.get("state") or "").strip().lower()
+                    if rid and st in ("online", "deploying", "acquiring", "running") and rid not in rids:
+                        rids.append(rid)
+            except Exception:
+                pass
+    return rids
+
+
+def _resolve_current_round_cu(round_usage=None):
+    if isinstance(round_usage, dict) and round_usage.get("available") and round_usage.get("consumed_cu") is not None:
+        try:
+            val = float(round_usage["consumed_cu"])
+            if val > 0:
+                return val
+        except (TypeError, ValueError):
+            pass
+    return None
+
+
+def build_token_usage_status_snapshot(cluster_info=None, round_usage=None):
+    """构建 /api/status 返回的轻量 token_usage 实时摘要（合并 SQLite 本轮统计与网关内存并发）。"""
+    active_rids = _collect_active_usage_run_ids(cluster_info)
+    round_cu = _resolve_current_round_cu(round_usage)
+    db_path = timing_history.get_db_path(PRIVATE_DIR)
+    try:
+        summary = token_usage.query_usage_summary(
+            range_key="round",
+            active_run_ids=active_rids if active_rids else None,
+            round_cu=round_cu,
+            db_path=db_path,
+        )
+    except Exception:
+        summary = {
+            "totals": {},
+            "by_slot": [],
+            "remote_sync": {"degraded": False, "message": "", "last_sync_at": 0},
+        }
+    totals = dict(summary.get("totals") or {})
+    by_slot_map = {}
+    for item in (summary.get("by_slot") or []):
+        if isinstance(item, dict) and item.get("slot_id") is not None:
+            sid_key = str(item["slot_id"])
+            entry = dict(item)
+            entry.setdefault("in_flight", 0)
+            by_slot_map[sid_key] = entry
+
+    in_flight_total = 0
+    with _MODEL_GATEWAY_LOCK:
+        gw = _MODEL_GATEWAY
+    if gw is not None and hasattr(gw, "snapshot_usage_summary"):
+        try:
+            live = gw.snapshot_usage_summary() or {}
+            in_flight_total = int(live.get("in_flight_total") or 0)
+            live_by_slot = live.get("by_slot") if isinstance(live.get("by_slot"), dict) else {}
+            for sid_k, lv in live_by_slot.items():
+                sk = str(sid_k)
+                if sk in by_slot_map:
+                    by_slot_map[sk]["in_flight"] = int((lv or {}).get("in_flight") or 0)
+                elif int((lv or {}).get("in_flight") or 0) > 0:
+                    by_slot_map[sk] = {
+                        "slot_id": int(sid_k) if str(sid_k).isdigit() else 0,
+                        "requests": int((lv or {}).get("requests") or 0),
+                        "total_tokens": int((lv or {}).get("total_tokens") or 0),
+                        "input_tokens": int((lv or {}).get("input_tokens") or 0),
+                        "cache_read_tokens": int((lv or {}).get("cache_read_tokens") or 0),
+                        "cache_creation_tokens": int((lv or {}).get("cache_creation_tokens") or 0),
+                        "output_tokens": int((lv or {}).get("output_tokens") or 0),
+                        "cache_hit_rate": (lv or {}).get("cache_hit_rate"),
+                        "avg_decode_tps": (lv or {}).get("avg_decode_tps"),
+                        "ttft_hit_ms": (lv or {}).get("ttft_hit_ms"),
+                        "affinity_hit_rate": (lv or {}).get("affinity_hit_rate"),
+                        "fallback_retries": int((lv or {}).get("fallback_retries") or 0),
+                        "in_flight": int((lv or {}).get("in_flight") or 0),
+                    }
+        except Exception:
+            pass
+
+    totals["in_flight"] = in_flight_total
+    remote_sync = summary.get("remote_sync") if isinstance(summary.get("remote_sync"), dict) else {}
+    return {
+        "available": True,
+        "active_run_ids": active_rids,
+        "round": totals,
+        "by_slot": by_slot_map,
+        "remote_sync": {
+            "degraded": bool(remote_sync.get("degraded", False)),
+            "message": str(remote_sync.get("message") or ""),
+            "last_sync_at": int(remote_sync.get("last_sync_at") or 0),
+        },
+    }
+
+
 def ensure_unified_gateway(force_start=False):
-    """在本地转发且配置了多台机器时确保统一模型路由网关运行在 LOCAL_FORWARD_PORT。"""
+    """在本地转发模式下确保统一模型路由网关运行在 LOCAL_FORWARD_PORT（单机/多机统一收口以采集实时 Token 与缓存统计）。"""
     global _MODEL_GATEWAY, _MODEL_GATEWAY_LAST_ERROR
     if not GATEWAY_AUTO_START:
         return False, "已通过环境变量禁用统一网关"
     ep = resolve_endpoint_info()
     if ep.get("access_mode") != "local_forward":
         return False, "VPS FRP 模式下由公网 FRP 负责转发"
+    # 兼容旧版单机传统调度（daily-window.sh 直接占用 18080 时不强抢端口）
+    if not force_start and get_running_process()[0]:
+        return False, "旧单机调度正在占用直连端口"
     cfg = load_config()
-    need = force_start or len(cfg.get("machines") or []) >= 2 or int(cfg.get("targetMachines") or 1) >= 2
+    need = force_start or len(cfg.get("machines") or []) >= 1 or int(cfg.get("targetMachines") or 1) >= 1
     if not need:
         return False, "单机直连模式"
     port = int(ep.get("local_port") or 18080)
@@ -2075,6 +2336,8 @@ def ensure_unified_gateway(force_start=False):
             bind_host=bind_host,
             port=port,
             api_token=api_token,
+            usage_recorder=_record_gateway_usage_event,
+            usage_options_provider=_resolve_gateway_usage_options,
         )
         ok, err = gw.start()
         if ok:
@@ -3023,6 +3286,8 @@ def parse_keepalive_info(active_sess, pid, cfg, account_id="default"):
             info["mode"] = "双保险真保活（内核+通道）"
     m_up = re.search(r"\buptime=(\d+)\b", detail)
     parsed_uptime_sec = int(m_up.group(1)) if m_up else 0
+    if kind == "ALIVE" and "usage_b64=" in detail:
+        _sync_remote_usage_from_keepalive_detail(detail, session_name, account_id=aid)
 
     cnt_match = re.search(r"第\s*(\d+)\s*次", detail)
     count = int(cnt_match.group(1)) if cnt_match else 0
@@ -10644,6 +10909,18 @@ class ConsoleHandler(http.server.BaseHTTPRequestHandler):
             self.handle_api_history_export(url.query)
             return
 
+        if path == "/api/usage/summary":
+            self.handle_api_usage_summary(url.query)
+            return
+
+        if path == "/api/usage/events":
+            self.handle_api_usage_events(url.query)
+            return
+
+        if path == "/api/usage/export":
+            self.handle_api_usage_export(url.query)
+            return
+
         if path == "/api/update/status":
             if is_dev_test_mode():
                 self.send_json({
@@ -10720,6 +10997,10 @@ class ConsoleHandler(http.server.BaseHTTPRequestHandler):
 
         if url.path == "/api/history/prune":
             self.handle_api_history_prune(data)
+            return
+
+        if url.path == "/api/usage/prune":
+            self.handle_api_usage_prune(data)
             return
 
         if url.path == "/api/config":
@@ -12324,6 +12605,182 @@ class ConsoleHandler(http.server.BaseHTTPRequestHandler):
             "msg": (f"预演完成：预计清理 {res['matched']} 条终态记录" if dry_run else f"清理完成：已删除 {res['deleted']} 条终态记录"),
         })
 
+    def _parse_usage_query_filters(self, query):
+        parsed = urllib.parse.parse_qs(query or "")
+        range_raw = str((parsed.get("range") or ["round"])[0] or "round").strip().lower()
+        if range_raw not in ("round", "today", "7d", "30d", "all"):
+            return None, f"无效的时间范围参数：{range_raw}"
+        slot_raw = str((parsed.get("slot") or ["all"])[0] or "all").strip().lower()
+        slot_val = None
+        if slot_raw not in ("", "all"):
+            try:
+                sid = int(slot_raw)
+                if not (1 <= sid <= MAX_MACHINES):
+                    raise ValueError("out of range")
+                slot_val = sid
+            except ValueError:
+                return None, f"无效的机器筛选参数：{slot_raw}"
+        proto_raw = str((parsed.get("protocol") or ["all"])[0] or "all").strip().lower()
+        if proto_raw not in ("", "all", "messages", "chat", "responses", "media", "other"):
+            return None, f"无效的协议筛选参数：{proto_raw}"
+        proto_val = None if proto_raw in ("", "all") else proto_raw
+        model_raw = str((parsed.get("model") or [""])[0] or "").strip()[:180]
+        fmt_raw = str((parsed.get("format") or ["json"])[0] or "json").strip().lower()
+        if fmt_raw not in ("json", "csv"):
+            return None, f"无效的导出格式：{fmt_raw}"
+        gran_raw = str((parsed.get("granularity") or ["auto"])[0] or "auto").strip().lower()
+        if gran_raw not in ("auto", "hour", "day"):
+            return None, f"无效的时间粒度参数：{gran_raw}"
+        status_raw = str((parsed.get("status") or ["all"])[0] or "all").strip().lower()
+        if status_raw not in ("all", "ok", "error", "cache_hit", "cache_miss", "fallback", "abort", "affinity_miss"):
+            return None, f"无效的状态筛选参数：{status_raw}"
+        sort_raw = str((parsed.get("sort") or ["ts_desc"])[0] or "ts_desc").strip().lower()
+        if sort_raw not in ("ts_desc", "ts_asc", "tokens_desc", "tokens_asc", "hit_desc", "hit_asc", "ttft_desc", "ttft_asc", "tps_desc", "tps_asc"):
+            return None, f"无效的排序参数：{sort_raw}"
+        q_raw = str((parsed.get("q") or [""])[0] or "").strip()[:120]
+        limit_raw = str((parsed.get("limit") or ["50"])[0] or "50").strip()
+        offset_raw = str((parsed.get("offset") or ["0"])[0] or "0").strip()
+        return {
+            "range": range_raw,
+            "slot_id": slot_val,
+            "model_id": model_raw or None,
+            "protocol": proto_val,
+            "format": fmt_raw,
+            "granularity": gran_raw,
+            "status": status_raw,
+            "sort": sort_raw,
+            "q": q_raw or None,
+            "limit": clamp_int(limit_raw, 1, 200, 50),
+            "offset": clamp_int(offset_raw, 0, 100000, 0),
+        }, ""
+
+    def _resolve_usage_round_context(self, range_key):
+        active_rids = _collect_active_usage_run_ids() if range_key == "round" else None
+        round_cu = None
+        if range_key == "round":
+            try:
+                rm = parse_meta()
+                ru = compute_round_usage(rm, get_colab_usage(force=False), running=bool(get_running_process()[0] or list_active_slot_workers()))
+                round_cu = _resolve_current_round_cu(ru)
+            except Exception:
+                round_cu = None
+        return (active_rids if active_rids else None), round_cu
+
+    def handle_api_usage_summary(self, query):
+        filters, err = self._parse_usage_query_filters(query)
+        if err:
+            self.send_json({"ok": False, "msg": err}, status=400)
+            return
+        active_rids, round_cu = self._resolve_usage_round_context(filters["range"])
+        try:
+            data = token_usage.query_usage_summary(
+                range_key=filters["range"],
+                slot_id=filters["slot_id"],
+                model_id=filters["model_id"],
+                protocol=filters["protocol"],
+                active_run_ids=active_rids,
+                round_cu=round_cu,
+                granularity=filters["granularity"],
+                db_path=timing_history.get_db_path(PRIVATE_DIR),
+            )
+            with _MODEL_GATEWAY_LOCK:
+                gw = _MODEL_GATEWAY
+            if gw is not None and hasattr(gw, "snapshot_usage_summary"):
+                try:
+                    live = gw.snapshot_usage_summary() or {}
+                    data.setdefault("totals", {})["in_flight"] = int(live.get("in_flight_total") or 0)
+                    live_by_slot = live.get("by_slot") if isinstance(live.get("by_slot"), dict) else {}
+                    for item in (data.get("by_slot") or []):
+                        if isinstance(item, dict):
+                            sk = str(item.get("slot_id") or "")
+                            item["in_flight"] = int((live_by_slot.get(sk) or {}).get("in_flight") or 0)
+                except Exception:
+                    pass
+            self.send_json({"ok": True, **data})
+        except Exception as exc:
+            self.send_json({"ok": False, "msg": f"Token 用量汇总读取失败：{redact_secrets(str(exc))[:160]}"}, status=503)
+
+    def handle_api_usage_events(self, query):
+        filters, err = self._parse_usage_query_filters(query)
+        if err:
+            self.send_json({"ok": False, "msg": err}, status=400)
+            return
+        active_rids, _ = self._resolve_usage_round_context(filters["range"])
+        try:
+            data = token_usage.query_usage_events(
+                range_key=filters["range"],
+                slot_id=filters["slot_id"],
+                model_id=filters["model_id"],
+                protocol=filters["protocol"],
+                active_run_ids=active_rids,
+                q=filters["q"],
+                status_filter=filters["status"],
+                sort_by=filters["sort"],
+                limit=filters["limit"],
+                offset=filters["offset"],
+                db_path=timing_history.get_db_path(PRIVATE_DIR),
+            )
+            self.send_json({"ok": True, **data})
+        except Exception as exc:
+            self.send_json({"ok": False, "msg": f"Token 请求流水读取失败：{redact_secrets(str(exc))[:160]}"}, status=503)
+
+    def handle_api_usage_export(self, query):
+        filters, err = self._parse_usage_query_filters(query)
+        if err:
+            self.send_json({"ok": False, "msg": err}, status=400)
+            return
+        active_rids, _ = self._resolve_usage_round_context(filters["range"])
+        try:
+            ctype, raw = token_usage.export_usage_data(
+                fmt=filters["format"],
+                range_key=filters["range"],
+                slot_id=filters["slot_id"],
+                model_id=filters["model_id"],
+                protocol=filters["protocol"],
+                active_run_ids=active_rids,
+                db_path=timing_history.get_db_path(PRIVATE_DIR),
+            )
+            ext = "csv" if filters["format"] == "csv" else "json"
+            self.send_response(200)
+            self.send_security_headers()
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Disposition", f'attachment; filename="colab-token-usage.{ext}"')
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+        except Exception as exc:
+            self.send_json({"ok": False, "msg": f"导出 Token 用量失败：{redact_secrets(str(exc))[:160]}"}, status=503)
+
+    def handle_api_usage_prune(self, data):
+        mode = str(data.get("mode") or "expired").strip().lower()
+        if mode not in ("expired", "all"):
+            self.send_json({"ok": False, "msg": f"不支持的用量清理模式：{mode}"}, status=400)
+            return
+        dry_run = self._parse_strict_bool(data.get("dry_run", True), default=True)
+        keep_rollups = self._parse_strict_bool(data.get("keep_rollups", True), default=True)
+        cfg = load_config()
+        ret_cfg = _build_token_usage_retention_cfg(cfg)
+        try:
+            res = token_usage.prune_usage_events(
+                mode=mode,
+                retention_cfg=ret_cfg,
+                dry_run=dry_run,
+                keep_rollups=keep_rollups,
+                db_path=timing_history.get_db_path(PRIVATE_DIR),
+            )
+        except Exception as exc:
+            self.send_json({"ok": False, "msg": f"清理 Token 明细失败：{redact_secrets(str(exc))[:160]}"}, status=503)
+            return
+        self.send_json({
+            **res,
+            "msg": (
+                f"预演完成：预计清理 {res['matched']} 条明细（约 {max(0, int(res.get('estimated_freed_bytes') or 0)) // 1024} KB）"
+                if dry_run
+                else f"清理完成：已删除 {res['deleted']} 条明细"
+            ),
+        })
+
     def handle_api_model_upgrade(self, data):
         cfg = load_config()
         drive = _build_drive_catalog(force=False, nonblocking=True)
@@ -12958,6 +13415,7 @@ class ConsoleHandler(http.server.BaseHTTPRequestHandler):
             "external": external,
             "usage": usage,
             "round_usage": round_usage,
+            "token_usage": build_token_usage_status_snapshot(cluster_info=cluster_info, round_usage=round_usage),
             "cu_guard": get_cu_guard_status(cfg, round_usage, usage, accounts_overview=accounts_overview),
             "public_health": public_health,
             "vps_tunnel": vps_tunnel,

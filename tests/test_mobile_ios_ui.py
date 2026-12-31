@@ -236,6 +236,46 @@ class MobileIosUiStaticContractsTest(unittest.TestCase):
         # 反例自检：若仍沿用 -4px 外扩与 5px gap，必然重叠
         self.assertGreater(4.0 * 2, gap_px)
 
+    def test_l1_topbar_split_screen_menu_close_and_cmd_top_responsive_guards(self):
+        """复审反回归守卫：769~1080px 分屏 Star 不双杀、openModal 统一收菜单、<=1040px 指挥条去竖线。"""
+        no_comments = re.sub(r"/\*[\s\S]*?\*/", "", self.css)
+        # 1) 769~1080px 隐藏顶栏 #githubStarSplit 时必须同步释放菜单内 .compact-menu-inline / .compact-menu-block
+        split_m = re.search(
+            r"@media\s*\(min-width:\s*769px\)\s*and\s*\(max-width:\s*1080px\)\s*\{([\s\S]*?)\n\}",
+            no_comments,
+        )
+        self.assertIsNotNone(split_m, "缺少 @media (min-width: 769px) and (max-width: 1080px) 分屏衔接块")
+        split_body = split_m.group(1)
+        self.assertIn("#githubStarSplit", split_body)
+        self.assertIn(".compact-menu-inline", split_body)
+        self.assertIn(".compact-menu-block", split_body)
+
+        # 2) 769~880px 极限分屏必须收敛顶栏图标按钮文字避免溢出
+        narrow_m = re.search(
+            r"@media\s*\(min-width:\s*769px\)\s*and\s*\(max-width:\s*880px\)\s*\{([\s\S]*?)\n\}",
+            no_comments,
+        )
+        self.assertIsNotNone(narrow_m, "缺少 @media (min-width: 769px) and (max-width: 880px) 极限分屏收敛块")
+        self.assertIn(".top-btn-txt", narrow_m.group(1))
+
+        # 3) <=1040px 指挥条必须切纵向并清除 #cmdExtraRow 右侧竖线
+        cmd_m = re.search(r"@media\s*\(max-width:\s*1040px\)\s*\{([\s\S]*?)\n\}", no_comments)
+        self.assertIsNotNone(cmd_m, "缺少 @media (max-width: 1040px) 指挥条纵向换行块")
+        cmd_body = cmd_m.group(1)
+        self.assertIn(".cmd-top", cmd_body)
+        self.assertIn("flex-direction: column", cmd_body)
+        self.assertIn("#cmdExtraRow", cmd_body)
+        self.assertIn("border-right: none", cmd_body)
+
+        # 4) openModal 必须统一调用 closeTopMoreMenu()，且不得残留绕过 closeTopMoreMenu 的手写 remove("open")
+        self.assertRegex(self.html, r"function\s+openModal\s*\([^)]*\)\s*\{\s*closeTopMoreMenu\(\);")
+        raw_removes = re.findall(r'topMoreMenu["\']\)\?\.classList\.remove\(["\']open["\']\)', self.html)
+        self.assertEqual(
+            len(raw_removes),
+            1,
+            f"仅允许 closeTopMoreMenu() 内部直接移除 topMoreMenu.open，实际命中 {len(raw_removes)} 处",
+        )
+
 
 class MobileIosUiSandboxExecutionTest(unittest.TestCase):
     def test_l2_mobile_tab_state_machine_scroll_resize_orb_and_escape_stack(self):

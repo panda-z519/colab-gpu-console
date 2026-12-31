@@ -818,7 +818,8 @@ class ServerDevModeAndPhase2IntegrationTests(unittest.TestCase):
             tmp_private = Path(td) / "priv"
             (tmp_private / "credentials").mkdir(parents=True)
             (tmp_private / "credentials" / "rclone.conf").write_text("[gdrive]\ntype = drive\n", encoding="utf-8")
-            with mock.patch.object(server, "PRIVATE_DIR", tmp_private):
+            with mock.patch.object(server, "PRIVATE_DIR", tmp_private), \
+                 mock.patch.object(server, "LOG_DIR", tmp_private / "logs"):
                 # 1) 机器 #1 关闭回传，机器 #2 开启回传且云盘空间不足 -> preflight 绝不可提前 break 放行
                 m1_mod = {
                     "id": "m1",

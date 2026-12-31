@@ -20,6 +20,7 @@ import http.server
 import hmac
 import importlib.util
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -30,6 +31,14 @@ import threading
 import time
 import urllib.parse
 import uuid
+
+try:
+    from . import token_usage as _token_usage
+except ImportError:
+    try:
+        import token_usage as _token_usage
+    except ImportError:
+        _token_usage = None
 
 
 def _parse_positive_float_env(name, default):
@@ -68,6 +77,8 @@ HOP_BY_HOP_HEADERS = frozenset({
     "host",
 })
 READY_ROUTE_STATES = frozenset({"online", "ready", ""})
+GATEWAY_TRACKED_HEADER = "X-Colab-Gateway-Tracked"
+FALLBACK_RETRY_HEADER = "X-Colab-Fallback-Retry"
 
 _VIDEO_TASK_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _RESERVED_VIDEO_PATH_SEGMENTS = frozenset({"generations", "sync"})
@@ -245,6 +256,103 @@ def rewrite_json_model_for_route(content_type, body, requested_model, route):
     if rewritten is payload:
         return body
     return json.dumps(rewritten, ensure_ascii=False).encode("utf-8")
+
+
+def maybe_inject_openai_stream_usage(path, content_type, body, inject_enabled=True):
+    """针对 POST /v1/chat/completions 的流式请求，在未显式设置 stream_options.include_usage 时透明注入。"""
+    if not inject_enabled or not body:
+        return body, False
+    p = (urllib.parse.urlsplit(str(path or "")).path or "").lower().rstrip("/")
+    if p != "/v1/chat/completions":
+        return body, False
+    ct_low = str(content_type or "").lower()
+    if "multipart/form-data" in ct_low:
+        return body, False
+    try:
+        payload = json.loads(body.decode("utf-8"))
+    except Exception:
+        return body, False
+    if not isinstance(payload, dict) or payload.get("stream") is not True:
+        return body, False
+    stream_opts = payload.get("stream_options")
+    if isinstance(stream_opts, dict) and "include_usage" in stream_opts:
+        return body, False
+    new_opts = dict(stream_opts) if isinstance(stream_opts, dict) else {}
+    new_opts["include_usage"] = True
+    payload["stream_options"] = new_opts
+    try:
+        return json.dumps(payload, ensure_ascii=False).encode("utf-8"), True
+    except Exception:
+        return body, False
+
+
+def _new_live_usage_bucket():
+    return {
+        "requests": 0,
+        "success_count": 0,
+        "error_count": 0,
+        "input_tokens": 0,
+        "cache_read_tokens": 0,
+        "cache_creation_tokens": 0,
+        "output_tokens": 0,
+        "reasoning_tokens": 0,
+        "cache_hit_requests": 0,
+        "ttft_hit_ms_sum": 0,
+        "ttft_hit_count": 0,
+        "ttft_miss_ms_sum": 0,
+        "ttft_miss_count": 0,
+        "tps_weighted_sum": 0.0,
+        "tps_weight_count": 0,
+        "affinity_hit_count": 0,
+        "affinity_miss_count": 0,
+        "fallback_retries": 0,
+    }
+
+
+def _finalize_live_usage_bucket(bucket, in_flight=0):
+    in_tok = int(bucket.get("input_tokens") or 0)
+    cr_tok = int(bucket.get("cache_read_tokens") or 0)
+    cc_tok = int(bucket.get("cache_creation_tokens") or 0)
+    out_tok = int(bucket.get("output_tokens") or 0)
+    rea_tok = int(bucket.get("reasoning_tokens") or 0)
+    aff_hit = int(bucket.get("affinity_hit_count") or 0)
+    aff_miss = int(bucket.get("affinity_miss_count") or 0)
+    aff_total = aff_hit + aff_miss
+
+    cache_hit_rate = round(min(cr_tok, in_tok) * 100.0 / in_tok, 1) if in_tok > 0 else None
+    aff_hit_rate = round(aff_hit * 100.0 / aff_total, 1) if aff_total > 0 else None
+
+    ttft_hit_cnt = int(bucket.get("ttft_hit_count") or 0)
+    ttft_miss_cnt = int(bucket.get("ttft_miss_count") or 0)
+    tps_w_cnt = int(bucket.get("tps_weight_count") or 0)
+    tps_w_sum = float(bucket.get("tps_weighted_sum") or 0.0)
+    avg_tps = None
+    if tps_w_cnt > 0 and math.isfinite(tps_w_sum):
+        val = tps_w_sum / tps_w_cnt
+        if math.isfinite(val):
+            avg_tps = round(max(0.0, val), 1)
+
+    return {
+        "requests": int(bucket.get("requests") or 0),
+        "success_count": int(bucket.get("success_count") or 0),
+        "error_count": int(bucket.get("error_count") or 0),
+        "total_tokens": in_tok + out_tok,
+        "input_tokens": in_tok,
+        "cache_read_tokens": cr_tok,
+        "cache_creation_tokens": cc_tok,
+        "output_tokens": out_tok,
+        "reasoning_tokens": rea_tok,
+        "cache_hit_requests": int(bucket.get("cache_hit_requests") or 0),
+        "cache_hit_rate": cache_hit_rate,
+        "avg_decode_tps": avg_tps,
+        "ttft_hit_ms": int(round(bucket["ttft_hit_ms_sum"] / ttft_hit_cnt)) if ttft_hit_cnt > 0 else None,
+        "ttft_miss_ms": int(round(bucket["ttft_miss_ms_sum"] / ttft_miss_cnt)) if ttft_miss_cnt > 0 else None,
+        "affinity_hit_count": aff_hit,
+        "affinity_miss_count": aff_miss,
+        "affinity_hit_rate": aff_hit_rate,
+        "fallback_retries": int(bucket.get("fallback_retries") or 0),
+        "in_flight": max(0, int(in_flight or 0)),
+    }
 
 
 def _get_header_ci(headers, name):
@@ -833,6 +941,8 @@ class UnifiedModelGateway:
         max_video_task_routes=MAX_VIDEO_TASK_ROUTES,
         session_route_ttl_sec=SESSION_ROUTE_TTL_SEC,
         max_session_routes=MAX_SESSION_ROUTES,
+        usage_recorder=None,
+        usage_options_provider=None,
     ):
         self._route_provider = route_provider
         self.bind_host = str(bind_host or "127.0.0.1")
@@ -847,9 +957,136 @@ class UnifiedModelGateway:
         self._session_routes = OrderedDict()
         self._session_route_ttl_sec = max(0.01, float(SESSION_ROUTE_TTL_SEC if session_route_ttl_sec is None else session_route_ttl_sec))
         self._max_session_routes = max(1, int(MAX_SESSION_ROUTES if max_session_routes is None else max_session_routes))
+        self._usage_recorder = usage_recorder
+        self._usage_options_provider = usage_options_provider
+        self._usage_lock = threading.Lock()
+        self._in_flight_by_slot = {}
+        self._usage_totals = _new_live_usage_bucket()
+        self._usage_by_slot = {}
         self._server = None
         self._thread = None
         self._last_error = ""
+
+    def _get_usage_options(self):
+        defaults = {"inject_stream_usage": True, "strip_injected_usage": True}
+        if not callable(self._usage_options_provider):
+            return defaults
+        try:
+            raw = self._usage_options_provider()
+        except Exception:
+            return defaults
+        if not isinstance(raw, dict):
+            return defaults
+        inj = raw.get("inject_stream_usage", raw.get("injectStreamUsage", True))
+        strip = raw.get("strip_injected_usage", raw.get("stripInjectedUsage", True))
+        return {
+            "inject_stream_usage": bool(inj),
+            "strip_injected_usage": bool(strip),
+        }
+
+    def _enter_in_flight(self, slot_id):
+        sid = int(slot_id or 0)
+        with self._usage_lock:
+            self._in_flight_by_slot[sid] = self._in_flight_by_slot.get(sid, 0) + 1
+
+    def _leave_in_flight(self, slot_id):
+        sid = int(slot_id or 0)
+        with self._usage_lock:
+            cur = self._in_flight_by_slot.get(sid, 0)
+            if cur <= 1:
+                self._in_flight_by_slot.pop(sid, None)
+            else:
+                self._in_flight_by_slot[sid] = cur - 1
+
+    def _accumulate_bucket_locked(self, bucket, event):
+        status = int(event.get("status_code") or 200)
+        in_tok = max(0, int(event.get("input_tokens") or 0))
+        cr_tok = max(0, int(event.get("cache_read_tokens") or 0))
+        cc_tok = max(0, int(event.get("cache_creation_tokens") or 0))
+        out_tok = max(0, int(event.get("output_tokens") or 0))
+        rea_tok = max(0, int(event.get("reasoning_tokens") or 0))
+        ttft_ms = max(0, int(event.get("ttft_ms") or 0))
+        try:
+            tps = float(event.get("decode_tps") or 0.0)
+        except (TypeError, ValueError):
+            tps = 0.0
+        if not math.isfinite(tps) or tps < 0.0:
+            tps = 0.0
+        aff = str(event.get("affinity_state") or "none").strip().lower()
+        flags = event.get("flags") or []
+
+        bucket["requests"] += 1
+        if 200 <= status < 400:
+            bucket["success_count"] += 1
+        else:
+            bucket["error_count"] += 1
+        bucket["input_tokens"] += in_tok
+        bucket["cache_read_tokens"] += cr_tok
+        bucket["cache_creation_tokens"] += cc_tok
+        bucket["output_tokens"] += out_tok
+        bucket["reasoning_tokens"] += rea_tok
+        if cr_tok > 0:
+            bucket["cache_hit_requests"] += 1
+        if ttft_ms > 0:
+            if cr_tok > 0:
+                bucket["ttft_hit_ms_sum"] += ttft_ms
+                bucket["ttft_hit_count"] += 1
+            else:
+                bucket["ttft_miss_ms_sum"] += ttft_ms
+                bucket["ttft_miss_count"] += 1
+        if tps > 0.0:
+            w = out_tok if out_tok > 0 else 1
+            bucket["tps_weighted_sum"] += tps * w
+            bucket["tps_weight_count"] += w
+        if aff == "hit":
+            bucket["affinity_hit_count"] += 1
+        elif aff == "miss":
+            bucket["affinity_miss_count"] += 1
+        if "fallback_retry" in flags:
+            bucket["fallback_retries"] += 1
+
+    def _record_live_usage(self, event):
+        sid = int(event.get("slot_id") or 0)
+        with self._usage_lock:
+            self._accumulate_bucket_locked(self._usage_totals, event)
+            slot_bucket = self._usage_by_slot.get(sid)
+            if slot_bucket is None:
+                slot_bucket = _new_live_usage_bucket()
+                self._usage_by_slot[sid] = slot_bucket
+            self._accumulate_bucket_locked(slot_bucket, event)
+
+    def _emit_usage_event(self, event):
+        self._record_live_usage(event)
+        recorder = self._usage_recorder
+        if callable(recorder):
+            try:
+                recorder(event)
+            except Exception:
+                pass
+
+    def snapshot_usage_summary(self):
+        """返回本进程内存实时累计的 Token 与并发汇总（零磁盘 I/O）。"""
+        with self._usage_lock:
+            in_flight_map = dict(self._in_flight_by_slot)
+            totals_copy = dict(self._usage_totals)
+            slots_copy = {sid: dict(b) for sid, b in self._usage_by_slot.items()}
+
+        in_flight_total = sum(max(0, int(v)) for v in in_flight_map.values())
+        all_sids = sorted(set(slots_copy.keys()) | set(in_flight_map.keys()))
+        by_slot = {}
+        for sid in all_sids:
+            if sid <= 0 and sid not in slots_copy:
+                continue
+            b = slots_copy.get(sid) or _new_live_usage_bucket()
+            item = _finalize_live_usage_bucket(b, in_flight=in_flight_map.get(sid, 0))
+            item["slot_id"] = sid
+            by_slot[str(sid)] = item
+
+        return {
+            "in_flight_total": in_flight_total,
+            "totals": _finalize_live_usage_bucket(totals_copy, in_flight=in_flight_total),
+            "by_slot": by_slot,
+        }
 
     def _prune_expired_session_routes_locked(self, now):
         expired = [sk for sk, entry in self._session_routes.items() if entry.get("expires_at", 0.0) <= now]
@@ -973,6 +1210,8 @@ class UnifiedModelGateway:
             clean.append({
                 "slot_id": int(item.get("slot_id") or 1),
                 "label": str(item.get("label") or f"机器 #{item.get('slot_id') or 1}"),
+                "run_id": str(item.get("run_id") or "").strip(),
+                "account_id": str(item.get("account_id") or "default").strip() or "default",
                 "session": str(item.get("session") or ""),
                 "gpu": str(item.get("gpu") or ""),
                 "model_id": model_id,
@@ -1041,11 +1280,11 @@ class UnifiedModelGateway:
                 }]
         return []
 
-    def select_route(self, requested_model, session_key="", estimated_tokens=0):
-        """按 model 字段匹配在线就绪槽位，支持后缀剥离、容量过滤、会话亲和与轮询均衡。"""
+    def select_route_with_meta(self, requested_model, session_key="", estimated_tokens=0):
+        """按 model 字段匹配在线就绪槽位，返回 (chosen, available, affinity_state)。"""
         routes = self._ready_routes()
         if not routes:
-            return None, []
+            return None, [], "none"
 
         req = strip_model_context_suffix(requested_model)
         req_low = req.lower()
@@ -1086,7 +1325,7 @@ class UnifiedModelGateway:
                 mid = r.get("model_id") or r.get("model_name")
                 if mid and mid not in avail:
                     avail.append(mid)
-            return None, avail
+            return None, avail, "none"
 
         # 容量过滤：若估算 token 为正，优先筛选可容纳的槽位；全部不足时挑容量最大组（绝不误返 404）
         try:
@@ -1110,6 +1349,7 @@ class UnifiedModelGateway:
         sk = _clean_session_key(session_key)
         aff_key = f"{rr_key}::{sk}" if sk else ""
         now = time.monotonic()
+        affinity_state = "none"
 
         with self._lock:
             if aff_key:
@@ -1125,7 +1365,9 @@ class UnifiedModelGateway:
                         ):
                             entry["expires_at"] = now + self._session_route_ttl_sec
                             self._session_routes.move_to_end(aff_key)
-                            return r, []
+                            return r, [], "hit"
+                    # 原绑定槽位已离线或不再满足容量要求，被迫漂移换槽
+                    affinity_state = "miss"
 
             idx = self._rr_counters.get(rr_key, 0)
             chosen = candidates[idx % len(candidates)]
@@ -1143,7 +1385,16 @@ class UnifiedModelGateway:
                 while len(self._session_routes) > self._max_session_routes:
                     self._session_routes.popitem(last=False)
 
-        return chosen, []
+        return chosen, [], affinity_state
+
+    def select_route(self, requested_model, session_key="", estimated_tokens=0):
+        """按 model 字段匹配在线就绪槽位，支持后缀剥离、容量过滤、会话亲和与轮询均衡。"""
+        chosen, avail, _ = self.select_route_with_meta(
+            requested_model,
+            session_key=session_key,
+            estimated_tokens=estimated_tokens,
+        )
+        return chosen, avail
 
     def snapshot_status(self, probe_health=False):
         routes = self.get_routes()
@@ -1257,11 +1508,15 @@ class UnifiedModelGateway:
                     capture_video_id=False,
                     delete_video_id=None,
                     content_type_override=None,
+                    affinity_state="none",
+                    injected_usage=False,
+                    track_usage=True,
+                    requested_model="",
                 ):
                     fwd_headers = {}
                     for k, v in self.headers.items():
                         low = k.lower()
-                        if low in HOP_BY_HOP_HEADERS or low == "content-length":
+                        if low in HOP_BY_HOP_HEADERS or low == "content-length" or low == GATEWAY_TRACKED_HEADER.lower():
                             continue
                         if capture_video_id and low == "accept-encoding":
                             continue
@@ -1272,10 +1527,25 @@ class UnifiedModelGateway:
                         fwd_headers["Content-Type"] = content_type_override
                     if capture_video_id:
                         fwd_headers["Accept-Encoding"] = "identity"
+                    fwd_headers[GATEWAY_TRACKED_HEADER] = "1"
                     fwd_headers["Host"] = f"{route['host']}:{route['port']}"
                     if body is not None:
                         fwd_headers["Content-Length"] = str(len(body))
                     fwd_headers["Connection"] = "close"
+
+                    slot_id = int(route.get("slot_id") or 0)
+                    start_mono = time.monotonic()
+                    protocol = _token_usage.detect_protocol(self.path) if _token_usage is not None else "chat"
+                    usage_opts = gateway._get_usage_options() if track_usage else {"strip_injected_usage": False}
+                    tap = None
+                    final_status = 502
+                    flags = []
+                    if injected_usage:
+                        flags.append("injected_usage")
+                    if affinity_state == "miss":
+                        flags.append("affinity_miss")
+                    if track_usage:
+                        gateway._enter_in_flight(slot_id)
 
                     conn = None
                     headers_sent = False
@@ -1287,6 +1557,7 @@ class UnifiedModelGateway:
                         conn = http.client.HTTPConnection(route["host"], route["port"], timeout=timeout)
                         conn.request(method, self.path, body=body, headers=fwd_headers)
                         up_resp = conn.getresponse()
+                        final_status = int(up_resp.status)
 
                         if delete_video_id and 200 <= up_resp.status < 300:
                             gateway.remove_video_task_route(delete_video_id)
@@ -1306,6 +1577,10 @@ class UnifiedModelGateway:
                                     up_cl = int(hv)
                                 except ValueError:
                                     up_cl = None
+                            elif low == FALLBACK_RETRY_HEADER.lower():
+                                if str(hv or "").strip().lower() in ("1", "true", "yes"):
+                                    if "fallback_retry" not in flags:
+                                        flags.append("fallback_retry")
 
                         is_json_ct = ("application/json" in up_ct) or ("+json" in up_ct)
                         reader = getattr(up_resp, "read1", None) or up_resp.read
@@ -1330,6 +1605,14 @@ class UnifiedModelGateway:
                                     break
                             if not exceeded:
                                 raw_json = bytes(buf)
+                                if track_usage and _token_usage is not None:
+                                    tap = _token_usage.UsageStreamTap(
+                                        protocol=protocol,
+                                        is_sse=False,
+                                        strip_injected_usage=False,
+                                        start_monotonic=start_mono,
+                                    )
+                                    tap.feed_chunk(raw_json)
                                 try:
                                     decode_bytes = raw_json
                                     if "gzip" in up_ce:
@@ -1360,16 +1643,31 @@ class UnifiedModelGateway:
                             buffered_prefix = bytes(buf)
 
                         no_body_status = up_resp.status in (204, 304) or (100 <= up_resp.status < 200)
+                        is_stream = "text/event-stream" in up_ct
+                        strip_usage = bool(
+                            track_usage
+                            and _token_usage is not None
+                            and injected_usage
+                            and is_stream
+                            and usage_opts.get("strip_injected_usage", True)
+                        )
+                        if track_usage and _token_usage is not None and not no_body_status:
+                            tap = _token_usage.UsageStreamTap(
+                                protocol=protocol,
+                                is_sse=is_stream,
+                                strip_injected_usage=strip_usage,
+                                start_monotonic=start_mono,
+                            )
+
                         self.send_response(up_resp.status, up_resp.reason)
-                        is_stream = False
                         has_content_len = False
                         for hk, hv in up_headers:
                             low = hk.lower()
                             if low in HOP_BY_HOP_HEADERS:
                                 continue
-                            if low == "content-type" and "text/event-stream" in hv.lower():
-                                is_stream = True
                             if low == "content-length":
+                                if strip_usage:
+                                    continue
                                 has_content_len = True
                             self.send_header(hk, hv)
                         use_chunked = (not has_content_len) and (not no_body_status)
@@ -1387,6 +1685,8 @@ class UnifiedModelGateway:
                             return
 
                         def _write_out(data):
+                            if not data:
+                                return
                             if use_chunked:
                                 self.wfile.write(f"{len(data):x}\r\n".encode("ascii"))
                                 self.wfile.write(data)
@@ -1396,7 +1696,8 @@ class UnifiedModelGateway:
                             self.wfile.flush()
 
                         if buffered_prefix:
-                            _write_out(buffered_prefix)
+                            out_pref = tap.feed_chunk(buffered_prefix) if tap is not None else buffered_prefix
+                            _write_out(out_pref)
 
                         is_media_binary = (
                             up_ct.startswith("video/")
@@ -1408,14 +1709,39 @@ class UnifiedModelGateway:
                             chunk = reader(chunk_size)
                             if not chunk:
                                 break
-                            _write_out(chunk)
+                            out_chunk = tap.feed_chunk(chunk) if tap is not None else chunk
+                            _write_out(out_chunk)
+                        if tap is not None:
+                            tail = tap.flush()
+                            if tail:
+                                _write_out(tail)
                         if use_chunked:
                             self.wfile.write(b"0\r\n\r\n")
                             self.wfile.flush()
-                    except (BrokenPipeError, ConnectionResetError):
+                    except (BrokenPipeError, ConnectionResetError) as exc:
                         self.close_connection = True
+                        if headers_sent:
+                            final_status = 499
+                            if "aborted" not in flags:
+                                flags.append("aborted")
+                        else:
+                            final_status = 502
+                            if "upstream_error" not in flags:
+                                flags.append("upstream_error")
+                            try:
+                                self._send_json({
+                                    "error": {
+                                        "message": f"转发到槽位 #{route['slot_id']}（{route['session'] or route['model_id']}）失败：{exc}",
+                                        "type": "upstream_error",
+                                    }
+                                }, status=502)
+                            except Exception:
+                                pass
                     except Exception as exc:
                         self.close_connection = True
+                        final_status = 502
+                        if "upstream_error" not in flags:
+                            flags.append("upstream_error")
                         if not headers_sent:
                             try:
                                 self._send_json({
@@ -1430,6 +1756,49 @@ class UnifiedModelGateway:
                         if conn:
                             try:
                                 conn.close()
+                            except Exception:
+                                pass
+                        if track_usage:
+                            gateway._leave_in_flight(slot_id)
+                            try:
+                                if tap is not None:
+                                    metrics = tap.finalize()
+                                else:
+                                    dur_ms = max(0, int(round((time.monotonic() - start_mono) * 1000.0)))
+                                    metrics = {
+                                        "input_tokens": 0,
+                                        "cache_read_tokens": 0,
+                                        "cache_creation_tokens": 0,
+                                        "output_tokens": 0,
+                                        "reasoning_tokens": 0,
+                                        "ttft_ms": 0,
+                                        "duration_ms": dur_ms,
+                                        "decode_tps": 0.0,
+                                        "has_usage": False,
+                                    }
+                                event = {
+                                    "ts": int(time.time()),
+                                    "run_id": route.get("run_id") or "",
+                                    "slot_id": slot_id,
+                                    "account_id": route.get("account_id") or "default",
+                                    "session_name": route.get("session") or "",
+                                    "model_id": route.get("model_id") or requested_model or "",
+                                    "engine": route.get("engine") or "",
+                                    "protocol": protocol,
+                                    "source": "gateway",
+                                    "status_code": final_status,
+                                    "input_tokens": metrics["input_tokens"],
+                                    "cache_read_tokens": metrics["cache_read_tokens"],
+                                    "cache_creation_tokens": metrics["cache_creation_tokens"],
+                                    "output_tokens": metrics["output_tokens"],
+                                    "reasoning_tokens": metrics["reasoning_tokens"],
+                                    "ttft_ms": metrics["ttft_ms"],
+                                    "duration_ms": metrics["duration_ms"],
+                                    "decode_tps": metrics["decode_tps"],
+                                    "affinity_state": affinity_state,
+                                    "flags": flags,
+                                }
+                                gateway._emit_usage_event(event)
                             except Exception:
                                 pass
 
@@ -1600,7 +1969,7 @@ class UnifiedModelGateway:
                             if not route:
                                 self._send_video_lookup_error(video_id, reason)
                                 return
-                            self._proxy_request("GET", route, body=None, timeout=UPSTREAM_MEDIA_TIMEOUT_SEC)
+                            self._proxy_request("GET", route, body=None, timeout=UPSTREAM_MEDIA_TIMEOUT_SEC, track_usage=False)
                             return
 
                         self._send_json({
@@ -1642,6 +2011,7 @@ class UnifiedModelGateway:
                             body=None,
                             timeout=UPSTREAM_MEDIA_TIMEOUT_SEC,
                             delete_video_id=video_id,
+                            track_usage=False,
                         )
                     finally:
                         gateway._concurrency_sem.release()
@@ -1706,7 +2076,7 @@ class UnifiedModelGateway:
                                 self.headers,
                             )
 
-                        route, available = gateway.select_route(
+                        route, available, affinity_state = gateway.select_route_with_meta(
                             requested_model,
                             session_key=session_key,
                             estimated_tokens=estimated_tokens,
@@ -1752,6 +2122,13 @@ class UnifiedModelGateway:
                                 forward_body,
                                 route,
                             )
+                        usage_opts = gateway._get_usage_options()
+                        forward_body, injected_usage = maybe_inject_openai_stream_usage(
+                            self.path,
+                            content_type_override or self.headers.get("Content-Type"),
+                            forward_body,
+                            inject_enabled=usage_opts.get("inject_stream_usage", True),
+                        )
                         self._proxy_request(
                             "POST",
                             route,
@@ -1759,6 +2136,10 @@ class UnifiedModelGateway:
                             timeout=upstream_timeout,
                             capture_video_id=_is_video_create_path(self.path),
                             content_type_override=content_type_override,
+                            affinity_state=affinity_state,
+                            injected_usage=injected_usage,
+                            track_usage=True,
+                            requested_model=requested_model,
                         )
                     finally:
                         gateway._concurrency_sem.release()
