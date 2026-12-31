@@ -56,7 +56,7 @@ import updater  # noqa: E402
 
 MAX_MACHINES = account_pool.MAX_MACHINES
 
-APP_VERSION = "6.10.1"
+APP_VERSION = "6.10.2"
 HOST = os.environ.get("COLAB_CONSOLE_HOST", "127.0.0.1")
 PORT = int(os.environ.get("COLAB_CONSOLE_PORT", "18888"))
 CONSOLE_AUTH_TOKEN = os.environ.get("COLAB_CONSOLE_AUTH_TOKEN", "").strip()
@@ -2251,8 +2251,10 @@ def _resolve_local_llm_port():
 
 
 _REMOTE_USAGE_SYNC_LOCK = threading.Lock()
+_REMOTE_USAGE_APPLY_LOCK = threading.RLock()
 _REMOTE_USAGE_SEEN_B64 = {}
 _REMOTE_USAGE_SEEN_ST = {}
+_REMOTE_USAGE_STATUS_FILE_SIG = {}
 _REMOTE_PROXY_UPGRADE_LOCK = threading.Lock()
 _REMOTE_PROXY_UPGRADE_COOLDOWN = {}
 _REMOTE_PROXY_UPGRADE_INFLIGHT = set()
@@ -3089,42 +3091,120 @@ def _sync_remote_usage_from_keepalive_detail(detail, session_name, account_id="d
         return None
 
     b64_tok = m_u.group(1)
-    with _REMOTE_USAGE_SYNC_LOCK:
-        _REMOTE_USAGE_SEEN_ST.pop(sync_key, None)
-        if _REMOTE_USAGE_SEEN_B64.get(sync_key) == b64_tok:
-            return None
-        if len(_REMOTE_USAGE_SEEN_B64) >= 64:
-            _REMOTE_USAGE_SEEN_B64.clear()
-        _REMOTE_USAGE_SEEN_B64[sync_key] = b64_tok
-    try:
-        raw_tok = b64_tok.rstrip("=")
-        padded = raw_tok + ("=" * ((4 - len(raw_tok) % 4) % 4))
-        raw_bytes = base64.urlsafe_b64decode(padded.encode("ascii"))
-        if len(raw_bytes) > 65536:
-            return None
-        snap = json.loads(raw_bytes.decode("utf-8"))
-        if not isinstance(snap, dict):
-            return None
-        boot_id = str(snap.get("boot_id") or "").strip()
-        if not boot_id:
-            return None
-        meta = dict(slot_meta) if isinstance(slot_meta, dict) else _resolve_slot_meta_for_session(session_name, account_id=aid)
-        meta.setdefault("session_name", session_name)
-        meta.setdefault("account_id", aid)
-        return token_usage.apply_remote_usage_snapshot(
-            sync_key=sync_key,
-            boot_id=boot_id,
-            snapshot=snap,
-            meta=meta,
-            db_path=timing_history.get_db_path(PRIVATE_DIR),
-        )
-    except Exception as exc:
-        token_usage.record_remote_sync_error(
-            sync_key,
-            f"远端心跳用量快照解析失败：{redact_secrets(str(exc))[:120]}",
-            db_path=timing_history.get_db_path(PRIVATE_DIR),
-        )
-        return None
+    # 串行化单笔 usage_b64 入账与去重缓存更新：
+    # 1) 杜绝并发 /api/usage/summary + /api/usage/events 命中未提交缓存而读到旧数据；
+    # 2) 仅在 apply_remote_usage_snapshot 返回 ok=True 后才缓存 b64_tok，失败时绝不永久吞心跳。
+    with _REMOTE_USAGE_APPLY_LOCK:
+        with _REMOTE_USAGE_SYNC_LOCK:
+            _REMOTE_USAGE_SEEN_ST.pop(sync_key, None)
+            if _REMOTE_USAGE_SEEN_B64.get(sync_key) == b64_tok:
+                return None
+        try:
+            raw_tok = b64_tok.rstrip("=")
+            padded = raw_tok + ("=" * ((4 - len(raw_tok) % 4) % 4))
+            raw_bytes = base64.urlsafe_b64decode(padded.encode("ascii"))
+            if len(raw_bytes) > 65536:
+                return None
+            snap = json.loads(raw_bytes.decode("utf-8"))
+            if not isinstance(snap, dict):
+                return None
+            boot_id = str(snap.get("boot_id") or "").strip()
+            if not boot_id:
+                return None
+            meta = dict(slot_meta) if isinstance(slot_meta, dict) else _resolve_slot_meta_for_session(session_name, account_id=aid)
+            meta.setdefault("session_name", session_name)
+            meta.setdefault("account_id", aid)
+            res = token_usage.apply_remote_usage_snapshot(
+                sync_key=sync_key,
+                boot_id=boot_id,
+                snapshot=snap,
+                meta=meta,
+                db_path=timing_history.get_db_path(PRIVATE_DIR),
+            )
+            if isinstance(res, dict) and res.get("ok") is True:
+                with _REMOTE_USAGE_SYNC_LOCK:
+                    if len(_REMOTE_USAGE_SEEN_B64) >= 64 and sync_key not in _REMOTE_USAGE_SEEN_B64:
+                        _REMOTE_USAGE_SEEN_B64.pop(next(iter(_REMOTE_USAGE_SEEN_B64)), None)
+                    _REMOTE_USAGE_SEEN_B64[sync_key] = b64_tok
+            return res
+        except Exception as exc:
+            err_txt = redact_secrets(str(exc))[:120]
+            token_usage.record_remote_sync_error(
+                sync_key,
+                f"远端心跳用量快照解析失败：{err_txt}",
+                db_path=timing_history.get_db_path(PRIVATE_DIR),
+            )
+            return {"ok": False, "applied": False, "error": err_txt}
+
+
+def _sync_all_keepalive_usage_snapshots():
+    """扫描 PRIVATE_DIR/keepalive-*.status 中最新 ALIVE 心跳并落库 usage_b64/usage_st。
+
+    解耦「仅首页轮询 /api/status 才入账」的同步盲区：AI 用量工作台读取与后台 15s 守护循环均可调用；
+    1) 先按 (st_ino, st_mtime_ns, st_size) 短接，未变更时不读 accounts.json、不读状态文件、不写库；
+    2) 在 _REMOTE_USAGE_APPLY_LOCK 内串行提交并仅在同步成功时更新文件签名，避免失败吞心跳与并发读未提交。
+    """
+    if not PRIVATE_DIR.is_dir():
+        return 0
+    synced = 0
+    with _REMOTE_USAGE_APPLY_LOCK:
+        try:
+            status_files = sorted(PRIVATE_DIR.glob("keepalive-*.status"))
+        except OSError:
+            return 0
+        for st_path in status_files:
+            name = st_path.name
+            if not (name.startswith("keepalive-") and name.endswith(".status")):
+                continue
+            ka_key = name[len("keepalive-"):-len(".status")]
+            if not ka_key:
+                continue
+            try:
+                st = st_path.stat()
+                sig = (int(st.st_ino), int(st.st_mtime_ns), int(st.st_size))
+            except OSError:
+                continue
+            cache_key = str(st_path)
+            with _REMOTE_USAGE_SYNC_LOCK:
+                if _REMOTE_USAGE_STATUS_FILE_SIG.get(cache_key) == sig:
+                    continue
+            aid_norm, sess_name = _split_keepalive_scoped_key(ka_key)
+            if not aid_norm or not sess_name:
+                continue
+            # 已删除非默认账号的残留 keepalive-<acct>--<sess>.status 若无对应活跃 PID，跳过以免误标为 default 账号
+            if (
+                "--" in ka_key
+                and aid_norm == account_pool.DEFAULT_ACCOUNT_ID
+                and sess_name == ka_key
+                and not (PRIVATE_DIR / f"keepalive-{ka_key}.pid").is_file()
+            ):
+                continue
+            try:
+                with st_path.open("r", encoding="utf-8", errors="replace") as fh:
+                    raw_txt = fh.read(65536).strip()
+            except OSError:
+                continue
+            can_cache_sig = True
+            m_head = re.match(
+                r"^ALIVE\s+\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}\s+(.*)$",
+                raw_txt,
+            )
+            if m_head:
+                detail = m_head.group(1).strip()
+                if "usage_b64=" in detail or "usage_st=" in detail:
+                    res = _sync_remote_usage_from_keepalive_detail(detail, sess_name, account_id=aid_norm)
+                    if isinstance(res, dict) and res.get("ok") is False:
+                        can_cache_sig = False
+                    elif isinstance(res, dict) and res.get("applied"):
+                        synced += 1
+            if can_cache_sig:
+                with _REMOTE_USAGE_SYNC_LOCK:
+                    prev_sig = _REMOTE_USAGE_STATUS_FILE_SIG.get(cache_key)
+                    if prev_sig is None or prev_sig[1] <= sig[1]:
+                        if len(_REMOTE_USAGE_STATUS_FILE_SIG) >= 64 and cache_key not in _REMOTE_USAGE_STATUS_FILE_SIG:
+                            _REMOTE_USAGE_STATUS_FILE_SIG.pop(next(iter(_REMOTE_USAGE_STATUS_FILE_SIG)), None)
+                        _REMOTE_USAGE_STATUS_FILE_SIG[cache_key] = sig
+    return synced
 
 
 def _collect_active_usage_run_ids(cluster_info=None):
@@ -8820,6 +8900,7 @@ def _auto_start_daemon():
                     disabled_cfg_sig = None
             maybe_enforce_cu_guard()
             maybe_reapply_gone_keepalive()
+            _sync_all_keepalive_usage_snapshots()
             now_mono = time.monotonic()
             if now_mono - last_rotate_mono >= 600.0:
                 last_rotate_mono = now_mono
@@ -14587,6 +14668,10 @@ class ConsoleHandler(http.server.BaseHTTPRequestHandler):
         if err:
             self.send_json({"ok": False, "msg": err}, status=400)
             return
+        try:
+            _sync_all_keepalive_usage_snapshots()
+        except Exception:
+            pass
         active_rids, round_cu = self._resolve_usage_round_context(filters["range"])
         try:
             data = token_usage.query_usage_summary(
@@ -14622,6 +14707,10 @@ class ConsoleHandler(http.server.BaseHTTPRequestHandler):
         if err:
             self.send_json({"ok": False, "msg": err}, status=400)
             return
+        try:
+            _sync_all_keepalive_usage_snapshots()
+        except Exception:
+            pass
         active_rids, _ = self._resolve_usage_round_context(filters["range"])
         try:
             data = token_usage.query_usage_events(
@@ -14646,6 +14735,10 @@ class ConsoleHandler(http.server.BaseHTTPRequestHandler):
         if err:
             self.send_json({"ok": False, "msg": err}, status=400)
             return
+        try:
+            _sync_all_keepalive_usage_snapshots()
+        except Exception:
+            pass
         active_rids, _ = self._resolve_usage_round_context(filters["range"])
         try:
             ctype, raw = token_usage.export_usage_data(

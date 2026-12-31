@@ -194,6 +194,10 @@ button:focus-visible, input:focus-visible, select:focus-visible, [tabindex]:focu
   border-bottom: 1px solid var(--border);
   box-shadow: 0 4px 16px -12px rgba(15, 23, 42, 0.22);
 }
+.sticky-dock.is-menu-open,
+.sticky-dock:has(.top-more-menu.open) {
+  z-index: 72;
+}
 
 header.topbar {
   max-width: 1240px;
@@ -1383,6 +1387,8 @@ body.log-expanded .terminal-body {
 .modal-title { font-size: 15px; font-weight: 750; display: flex; align-items: center; gap: 8px; }
 .modal-tabs {
   display: flex;
+  align-items: center;
+  flex-shrink: 0;
   gap: 4px;
   padding: 0 16px;
   border-bottom: 1px solid var(--border);
@@ -9214,6 +9220,20 @@ main.container {
   color: var(--tuw-fg);
   line-height: 1.35;
 }
+.tuw-td-val {
+  display: block;
+  min-width: 0;
+}
+.tuw-td-val.is-row {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+.tuw-table td.is-right > .tuw-td-val.is-row {
+  justify-content: flex-end;
+}
 .tuw-cell-sub {
   font-size: 11px;
   color: var(--tuw-muted);
@@ -10112,12 +10132,52 @@ main.container {
     font-size: 13px;
     color: var(--ios-label-2);
   }
+  .cmd-actions {
+    flex-direction: column;
+    align-items: stretch;
+    max-width: none;
+    width: 100%;
+  }
   .cmd-actions-row {
-    gap: 9px;
+    gap: 8px;
+    width: 100%;
+  }
+  #cmdPrimaryRow {
+    order: 1;
+    flex-wrap: wrap;
+    align-items: stretch;
+    justify-content: stretch;
+  }
+  #cmdPrimaryRow > .btn {
+    flex: 1 1 160px;
+    min-width: 0;
+    order: 1;
+  }
+  #cmdPrimaryRow .cmd-more-wrap {
+    width: auto;
+    flex: 0 0 auto;
+    order: 2;
+  }
+  #cmdPrimaryRow .cmd-more-wrap > .btn {
+    width: auto;
+    padding: 0 14px;
+    white-space: nowrap;
+  }
+  #cmdPrimaryRow .cmd-more-pop {
+    left: auto;
+    right: 0;
+    min-width: 176px;
+  }
+  #cmdExtraRow {
+    order: 2;
+    border-right: none;
+    padding-right: 0;
+    margin-right: 0;
+    justify-content: stretch;
   }
   .cmd-actions-row .btn {
     min-height: 44px;
-    font-size: 15px;
+    font-size: 14.5px;
   }
   .stats {
     display: grid;
@@ -10300,18 +10360,25 @@ main.container {
     color: var(--ios-accent-text);
   }
   .filter-pills {
-    flex-wrap: wrap;
-    overflow-x: visible;
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+    scrollbar-width: none;
     gap: 6px;
+    padding-bottom: 2px;
+  }
+  .filter-pills::-webkit-scrollbar {
+    display: none;
   }
   .filter-pill {
-    min-height: 36px;
+    flex-shrink: 0;
+    min-height: 34px;
     padding: 0 12px;
     border-radius: 999px;
     border: none;
     background: var(--ios-tile-bg);
     color: var(--ios-label-2);
-    font-size: 13px;
+    font-size: 12.5px;
     font-weight: 600;
   }
   .filter-pill.active {
@@ -10798,6 +10865,26 @@ main.container {
     border-bottom: 0.5px solid var(--ios-sep);
     padding: 8px 16px 12px;
   }
+  #settingsModal .modal-tabs {
+    display: flex;
+    align-items: center;
+    flex-shrink: 0;
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+    scrollbar-width: none;
+    gap: 6px;
+    padding: 9px 12px;
+  }
+  #settingsModal .modal-tabs::-webkit-scrollbar {
+    display: none;
+  }
+  #settingsModal .modal-tab-btn {
+    flex: 0 0 auto;
+    padding: 6px 11px;
+    font-size: 12px;
+    white-space: nowrap;
+  }
   .modal-title {
     font-size: 17px;
     font-weight: 650;
@@ -10966,22 +11053,47 @@ main.container {
     gap: 6px;
   }
   .tuw-top-left {
+    justify-content: flex-start;
+    gap: 8px;
+    min-width: 0;
+  }
+  .tuw-title-wrap {
+    flex: 1 1 auto;
+    min-width: 0;
     justify-content: space-between;
+    gap: 6px;
   }
   .tuw-v-sep {
     display: none;
   }
   .tuw-title {
-    font-size: 13.5px;
+    font-size: 14px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
   .tuw-top-actions {
     justify-content: flex-start;
+    flex-wrap: nowrap;
     overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+    scrollbar-width: none;
+    gap: 6px;
     padding-bottom: 4px;
+  }
+  .tuw-top-actions::-webkit-scrollbar {
+    display: none;
+  }
+  .tuw-top-actions .btn {
+    flex-shrink: 0;
+    height: 28px;
+    min-height: 28px;
+    padding: 0 9px;
+    font-size: 11.5px;
   }
   .tuw-view-tabs {
     width: 100%;
-    height: 40px;
+    height: 38px;
     display: grid;
     grid-template-columns: repeat(3, minmax(0, 1fr));
   }
@@ -10992,10 +11104,11 @@ main.container {
   }
   .tuw-toolbar-inner {
     padding: 8px 12px;
-    gap: 8px;
+    gap: 6px;
   }
   .tuw-filter-left {
     width: 100%;
+    gap: 7px;
   }
   .tuw-filter-left .segmented {
     width: 100%;
@@ -11006,6 +11119,13 @@ main.container {
     justify-content: center;
     padding: 0 4px;
     font-size: 11.5px;
+  }
+  .tuw-filter-left .tuw-select {
+    flex: 1 1 calc(50% - 4px);
+    min-width: 0;
+    max-width: none;
+    height: 32px;
+    font-size: 12px;
   }
   .tuw-storage-meta {
     font-size: 11px;
@@ -11056,12 +11176,41 @@ main.container {
   .tuw-mix-list {
     grid-template-columns: minmax(0, 1fr);
   }
+  .top-more-menu {
+    max-height: calc(100vh - 76px);
+    max-height: calc(100dvh - 76px - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px));
+    overflow-y: auto;
+    -webkit-overflow-scrolling: touch;
+  }
   .tuw-log-toolbar {
+    flex-direction: column;
+    align-items: stretch;
     padding: 10px 11px;
+    gap: 8px;
   }
   .tuw-search-wrap {
     max-width: none;
     min-width: 100%;
+  }
+  .tuw-status-pills {
+    width: 100%;
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+    scrollbar-width: none;
+    padding-bottom: 2px;
+  }
+  .tuw-status-pills::-webkit-scrollbar {
+    display: none;
+  }
+  .tuw-status-pill {
+    flex-shrink: 0;
+  }
+  #tuwLogSort {
+    width: 100%;
+    max-width: none;
+    height: 32px;
+    font-size: 12px;
   }
   .tuw-table-wrap {
     max-height: none;
@@ -11083,33 +11232,75 @@ main.container {
   .tuw-table tbody {
     display: flex;
     flex-direction: column;
-    gap: 8px;
+    gap: 10px;
   }
   .tuw-table tbody tr.tuw-log-row {
     background: var(--tuw-surface);
     border: 1px solid var(--tuw-border);
-    border-radius: 12px;
+    border-radius: 14px;
     padding: 10px 12px;
   }
   .tuw-table td {
-    border-bottom: none;
-    padding: 3px 0;
+    border-bottom: 0.5px solid var(--tuw-divider);
+    padding: 6px 0;
     display: flex;
-    align-items: baseline;
+    align-items: flex-start;
     justify-content: space-between;
-    gap: 10px;
+    gap: 12px;
     text-align: right;
+  }
+  .tuw-table td:last-child {
+    border-bottom: none;
+    padding-bottom: 2px;
+  }
+  .tuw-table td:first-child {
+    padding-top: 2px;
   }
   .tuw-table td::before {
     content: attr(data-label);
-    font-size: 11px;
+    font-size: 11.5px;
     font-weight: 600;
     color: var(--tuw-dim);
     text-align: left;
     flex-shrink: 0;
+    padding-top: 1px;
+  }
+  .tuw-table td[colspan] {
+    display: block;
+    width: 100%;
+    text-align: center;
+    border-bottom: none;
+    padding: 28px 12px;
+  }
+  .tuw-table td[colspan]::before {
+    display: none;
+  }
+  .tuw-table td > .tuw-td-val {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-end;
+    gap: 3px;
+    min-width: 0;
+    flex: 1 1 auto;
+  }
+  .tuw-table td > .tuw-td-val.is-row {
+    flex-direction: row;
+    justify-content: flex-end;
+    align-items: center;
+  }
+  .tuw-table td > .tuw-td-val .tuw-cell-sub {
+    justify-content: flex-end;
+    margin-top: 0;
+  }
+  .tuw-table td > .tuw-td-val .tuw-mini-bar {
+    width: 112px;
+    margin-left: auto;
   }
   .tuw-model-cell {
-    max-width: 210px;
+    max-width: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
   .tuw-detail-drawer {
     top: auto;
@@ -11619,7 +11810,7 @@ main.container {
         <div>
           <div class="brand-title">
             Colab 算力驾驶舱
-            <button type="button" class="pill accent version-pill-btn" id="btnVersionUpdate" title="查看当前版本、检查更新或一键在线热更新">v6.10.1</button>
+            <button type="button" class="pill accent version-pill-btn" id="btnVersionUpdate" title="查看当前版本、检查更新或一键在线热更新">v6.10.2</button>
             <span class="pill warn dev-test-pill" id="devTestModeBadge" title="本地隔离测试环境：独立端口与数据目录，已硬禁在线热更新与发版"><span class="pill-dot"></span>本地测试版 · 禁发版</span>
           </div>
           <div class="brand-sub">双保险真保活 · 多机并行负载均衡 · 定时启停与归零重抢</div>
@@ -12016,7 +12207,7 @@ main.container {
                 <span class="ios-mob-row-title">版本检查与在线热更新</span>
                 <span class="ios-mob-row-sub">自动备份 · 热重启不释放运行中 GPU</span>
               </div>
-              <span class="ios-mob-row-trail mono" id="iosMobVersionVal">v6.10.1 ›</span>
+              <span class="ios-mob-row-trail mono" id="iosMobVersionVal">v6.10.2 ›</span>
             </button>
             <button type="button" class="ios-mob-row" id="btnIosPrefGithubStar">
               <div class="ios-mob-row-body">
@@ -14366,7 +14557,7 @@ const App = {
   external: null,
   runtimeMeta: null,
   activePlan: null,
-  version: "6.10.1",
+  version: "6.10.2",
   htmlVersion: "",
   staleHtmlWarned: false,
   updateReloadPending: false,
@@ -15848,6 +16039,7 @@ function initOrbDragHandlers() {
 }
 
 function openStatusOrb() {
+  closeTopMoreMenu();
   const modal = document.getElementById("statusOrbModal");
   if (!modal) return;
   if (App.orbCustomPos) primeOrbCustomPositionBeforeMount();
@@ -18527,6 +18719,7 @@ function updateConfigDrawerSummary() {
 }
 
 function openConfigDrawer(idx, tab = "model") {
+  closeTopMoreMenu();
   if (typeof idx === "number" && Array.isArray(App.draftMachines) && App.draftMachines[idx]) {
     switchActiveMachine(idx);
   }
@@ -22908,6 +23101,7 @@ function populateRemoteTargetSelect() {
 
 function closeTopMoreMenu() {
   document.getElementById("topMoreMenu")?.classList.remove("open");
+  document.getElementById("stickyDock")?.classList.remove("is-menu-open");
   document.getElementById("btnTopMore")?.setAttribute("aria-expanded", "false");
 }
 
@@ -24506,7 +24700,13 @@ document.addEventListener("DOMContentLoaded", () => {
     const menu = document.getElementById("topMoreMenu");
     if (!menu) return;
     const open = !menu.classList.contains("open");
+    if (open) {
+      App.cmdMoreOpen = false;
+      document.getElementById("cmdMorePop")?.classList.remove("open");
+      document.getElementById("btnCmdMore")?.setAttribute("aria-expanded", "false");
+    }
     menu.classList.toggle("open", open);
+    document.getElementById("stickyDock")?.classList.toggle("is-menu-open", open);
     ev.currentTarget.setAttribute("aria-expanded", String(open));
   });
   document.addEventListener("click", ev => {
@@ -24627,6 +24827,7 @@ document.addEventListener("DOMContentLoaded", () => {
   };
   document.getElementById("btnCmdMore")?.addEventListener("click", ev => {
     ev.stopPropagation();
+    closeTopMoreMenu();
     App.cmdMoreOpen = !App.cmdMoreOpen;
     document.getElementById("cmdMorePop")?.classList.toggle("open", App.cmdMoreOpen);
     document.getElementById("btnCmdMore")?.setAttribute("aria-expanded", String(App.cmdMoreOpen));
@@ -25860,6 +26061,9 @@ document.addEventListener("DOMContentLoaded", () => {
       const active = b.dataset.pane === targetPane;
       b.classList.toggle("active", active);
       b.setAttribute("aria-selected", String(active));
+      if (active && typeof b.scrollIntoView === "function") {
+        try { b.scrollIntoView({ inline: "center", block: "nearest" }); } catch (_) {}
+      }
     });
     document.querySelectorAll("#settingsModal .tab-pane").forEach(p => {
       p.classList.toggle("active", p.id === targetPane);
@@ -28749,30 +28953,40 @@ document.addEventListener("DOMContentLoaded", () => {
           const peakTps = Number(m.peak_decode_tps || 0);
           return `<tr class="tuw-log-row${isCur ? " is-selected" : ""}" data-tuw-model-row="${escapeHtml(mid)}">
             <td data-label="模型 / 引擎">
-              <div class="tuw-cell-main mono tuw-model-cell" title="${escapeHtml(mid)}">${escapeHtml(mid || "未知模型")}</div>
-              <div class="tuw-cell-sub">${escapeHtml(m.engine || "默认引擎")}</div>
+              <div class="tuw-td-val">
+                <div class="tuw-cell-main mono tuw-model-cell" title="${escapeHtml(mid)}">${escapeHtml(mid || "未知模型")}</div>
+                <div class="tuw-cell-sub">${escapeHtml(m.engine || "默认引擎")}</div>
+              </div>
             </td>
-            <td data-label="协议"><div style="display:flex;gap:4px;flex-wrap:wrap;">${protoHtml}</div></td>
+            <td data-label="协议"><div class="tuw-td-val is-row">${protoHtml}</div></td>
             <td class="is-right mono" data-label="请求数">${Number(m.requests || 0)}</td>
             <td class="is-right mono" data-label="总 Token">
-              <div class="tuw-cell-main">${formatTokenCount(m.total_tokens)}</div>
-              <div class="tuw-cell-sub" style="justify-content:flex-end;">缓存读 ${formatTokenCount(m.cache_read_tokens)}</div>
+              <div class="tuw-td-val">
+                <div class="tuw-cell-main">${formatTokenCount(m.total_tokens)}</div>
+                <div class="tuw-cell-sub" style="justify-content:flex-end;">缓存读 ${formatTokenCount(m.cache_read_tokens)}</div>
+              </div>
             </td>
             <td class="is-right" data-label="缓存命中率">
-              <div class="tuw-hit-bar-wrap">
-                <span class="tuw-hit-track"><span class="tuw-hit-fill" style="width:${hitPct !== null ? hitPct.toFixed(1) : 0}%;background:${tuwHitColor(hitPct)};"></span></span>
-                <span class="mono" style="color:${hitPct !== null && hitPct < 30 ? "var(--tuw-c-danger-text)" : "inherit"};">${tuwFormatPct(hitPct)}</span>
+              <div class="tuw-td-val">
+                <div class="tuw-hit-bar-wrap">
+                  <span class="tuw-hit-track"><span class="tuw-hit-fill" style="width:${hitPct !== null ? hitPct.toFixed(1) : 0}%;background:${tuwHitColor(hitPct)};"></span></span>
+                  <span class="mono" style="color:${hitPct !== null && hitPct < 30 ? "var(--tuw-c-danger-text)" : "inherit"};">${tuwFormatPct(hitPct)}</span>
+                </div>
               </div>
             </td>
             <td class="is-right mono" data-label="均值 / 峰值速率">
-              <div class="tuw-cell-main">${avgTps > 0 ? `${avgTps.toFixed(1)} t/s` : "--"}</div>
-              <div class="tuw-cell-sub" style="justify-content:flex-end;">峰 ${peakTps > 0 ? `${peakTps.toFixed(1)} t/s` : "--"}</div>
+              <div class="tuw-td-val">
+                <div class="tuw-cell-main">${avgTps > 0 ? `${avgTps.toFixed(1)} t/s` : "--"}</div>
+                <div class="tuw-cell-sub" style="justify-content:flex-end;">峰 ${peakTps > 0 ? `${peakTps.toFixed(1)} t/s` : "--"}</div>
+              </div>
             </td>
             <td class="is-right mono" data-label="命中 TTFT">${tuwFormatMs(m.ttft_hit_ms)}</td>
             <td class="is-right mono" data-label="异常 / 降载">
-              ${fb > 0 ? `<span class="tuw-badge warn">${fb} 降载</span>` : ""}
-              ${errs > 0 ? `<span class="tuw-badge danger">${errs} 错</span>` : ""}
-              ${fb === 0 && errs === 0 ? `<span style="color:var(--tuw-dim);">0</span>` : ""}
+              <div class="tuw-td-val is-row">
+                ${fb > 0 ? `<span class="tuw-badge warn">${fb} 降载</span>` : ""}
+                ${errs > 0 ? `<span class="tuw-badge danger">${errs} 错</span>` : ""}
+                ${fb === 0 && errs === 0 ? `<span style="color:var(--tuw-dim);">0</span>` : ""}
+              </div>
             </td>
             <td class="is-right" data-label="操作">
               <button type="button" class="btn" data-tuw-model-logs="${escapeHtml(mid)}">看日志 →</button>
@@ -28959,7 +29173,8 @@ document.addEventListener("DOMContentLoaded", () => {
           const status = Number(ev.status_code || 200);
           const ok = status >= 200 && status < 400;
           const hit = ev.cache_hit_rate !== null && ev.cache_hit_rate !== undefined ? Number(ev.cache_hit_rate) : null;
-          const tot = Math.max(1, Number(ev.total_tokens || 0));
+          const rawTotalTok = Number(ev.total_tokens || 0) || (Number(ev.input_tokens || 0) + Number(ev.output_tokens || 0));
+          const tot = Math.max(1, rawTotalTok);
           const cr = Number(ev.cache_read_tokens || 0);
           const cc = Number(ev.cache_creation_tokens || 0);
           const fi = Number(ev.fresh_input_tokens || 0);
@@ -28969,44 +29184,56 @@ document.addEventListener("DOMContentLoaded", () => {
           const selected = TuwState.selectedEventId === ev.id;
           return `<tr class="tuw-log-row${selected ? " is-selected" : ""}" data-tuw-ev-id="${ev.id}" tabindex="0">
             <td data-label="时间">
-              <div class="tuw-cell-main mono" style="font-size:12px;">${escapeHtml(tuwFormatTs(ev.ts))}</div>
-              <div class="tuw-cell-sub mono">#${ev.id}</div>
+              <div class="tuw-td-val">
+                <div class="tuw-cell-main mono" style="font-size:12px;">${escapeHtml(tuwFormatTs(ev.ts))}</div>
+                <div class="tuw-cell-sub mono">#${ev.id}</div>
+              </div>
             </td>
             <td data-label="模型 / 协议">
-              <div class="tuw-cell-main mono tuw-model-cell" title="${escapeHtml(ev.model_id || "")}">${escapeHtml(ev.model_id || "未知模型")}</div>
-              <div class="tuw-cell-sub">
-                <span class="tuw-badge ${pi.badge}">${escapeHtml(pi.short)}</span>
-                ${ev.engine ? `<span>${escapeHtml(ev.engine)}</span>` : ""}
-                ${flagBadges}
+              <div class="tuw-td-val">
+                <div class="tuw-cell-main mono tuw-model-cell" title="${escapeHtml(ev.model_id || "")}">${escapeHtml(ev.model_id || "未知模型")}</div>
+                <div class="tuw-cell-sub">
+                  <span class="tuw-badge ${pi.badge}">${escapeHtml(pi.short)}</span>
+                  ${ev.engine ? `<span>${escapeHtml(ev.engine)}</span>` : ""}
+                  ${flagBadges}
+                </div>
               </div>
             </td>
             <td data-label="机器 / 来源">
-              <div class="tuw-cell-main">${escapeHtml(slotTxt)}</div>
-              <div class="tuw-cell-sub">
-                <span>${escapeHtml(srcText)}</span>
-                ${ev.affinity_state && ev.affinity_state !== "none" ? `<span class="tuw-badge ${aff.cls}">${escapeHtml(aff.label)}</span>` : ""}
+              <div class="tuw-td-val">
+                <div class="tuw-cell-main">${escapeHtml(slotTxt)}</div>
+                <div class="tuw-cell-sub">
+                  <span>${escapeHtml(srcText)}</span>
+                  ${ev.affinity_state && ev.affinity_state !== "none" ? `<span class="tuw-badge ${aff.cls}">${escapeHtml(aff.label)}</span>` : ""}
+                </div>
               </div>
             </td>
             <td class="is-right" data-label="Token 构成">
-              <div class="tuw-cell-main mono">${formatTokenCount(ev.total_tokens)}</div>
-              <div class="tuw-cell-sub mono" style="justify-content:flex-end;">入 ${formatTokenCount(ev.input_tokens)} · 出 ${formatTokenCount(ev.output_tokens)}</div>
-              <div class="tuw-mini-bar" aria-hidden="true">
-                ${cr > 0 ? `<span style="width:${(cr / tot * 100).toFixed(1)}%;background:var(--tuw-c-read);"></span>` : ""}
-                ${cc > 0 ? `<span style="width:${(cc / tot * 100).toFixed(1)}%;background:var(--tuw-c-write);"></span>` : ""}
-                ${fi > 0 ? `<span style="width:${(fi / tot * 100).toFixed(1)}%;background:var(--tuw-c-input);"></span>` : ""}
-                ${out > 0 ? `<span style="width:${(out / tot * 100).toFixed(1)}%;background:var(--tuw-c-output);"></span>` : ""}
+              <div class="tuw-td-val">
+                <div class="tuw-cell-main mono">${formatTokenCount(rawTotalTok)}</div>
+                <div class="tuw-cell-sub mono" style="justify-content:flex-end;">入 ${formatTokenCount(ev.input_tokens)} · 出 ${formatTokenCount(ev.output_tokens)}</div>
+                <div class="tuw-mini-bar" aria-hidden="true">
+                  ${cr > 0 ? `<span style="width:${(cr / tot * 100).toFixed(1)}%;background:var(--tuw-c-read);"></span>` : ""}
+                  ${cc > 0 ? `<span style="width:${(cc / tot * 100).toFixed(1)}%;background:var(--tuw-c-write);"></span>` : ""}
+                  ${fi > 0 ? `<span style="width:${(fi / tot * 100).toFixed(1)}%;background:var(--tuw-c-input);"></span>` : ""}
+                  ${out > 0 ? `<span style="width:${(out / tot * 100).toFixed(1)}%;background:var(--tuw-c-output);"></span>` : ""}
+                </div>
               </div>
             </td>
             <td class="is-right" data-label="命中率">
-              <div class="tuw-hit-bar-wrap">
-                <span class="tuw-hit-track"><span class="tuw-hit-fill" style="width:${hit !== null ? hit.toFixed(1) : 0}%;background:${tuwHitColor(hit)};"></span></span>
-                <span class="mono">${tuwFormatPct(hit)}</span>
+              <div class="tuw-td-val">
+                <div class="tuw-hit-bar-wrap">
+                  <span class="tuw-hit-track"><span class="tuw-hit-fill" style="width:${hit !== null ? hit.toFixed(1) : 0}%;background:${tuwHitColor(hit)};"></span></span>
+                  <span class="mono">${tuwFormatPct(hit)}</span>
+                </div>
+                <div class="tuw-cell-sub mono" style="justify-content:flex-end;">读 ${formatTokenCount(cr)}</div>
               </div>
-              <div class="tuw-cell-sub mono" style="justify-content:flex-end;">读 ${formatTokenCount(cr)}</div>
             </td>
             <td class="is-right mono" data-label="首字 / 总耗时">
-              <div class="tuw-cell-main">${tuwFormatMs(ev.ttft_ms)}</div>
-              <div class="tuw-cell-sub" style="justify-content:flex-end;">总 ${tuwFormatMs(ev.duration_ms)}</div>
+              <div class="tuw-td-val">
+                <div class="tuw-cell-main">${tuwFormatMs(ev.ttft_ms)}</div>
+                <div class="tuw-cell-sub" style="justify-content:flex-end;">总 ${tuwFormatMs(ev.duration_ms)}</div>
+              </div>
             </td>
             <td class="is-right mono" data-label="解码速率">${Number(ev.decode_tps || 0) > 0 ? `${Number(ev.decode_tps).toFixed(1)} t/s` : "--"}</td>
             <td class="is-right" data-label="状态">

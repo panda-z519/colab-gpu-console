@@ -119,6 +119,34 @@ class MobileIosUiStaticContractsTest(unittest.TestCase):
         bad_nested, _ = find_nested_media_and_brace_imbalance(bad_css)
         self.assertTrue(len(bad_nested) >= 1, "反例自检失败：未拦截嵌套 @media")
 
+    def test_l1_mobile_layout_refinements_live_in_final_768_block(self):
+        """确认手机端指挥条单行主次、设置 5-Tab 横滑不裁切、筛选全宽与观测台卡片/空态对齐规则均位于末尾 768px 块内。"""
+        no_comments = re.sub(r"/\*[\s\S]*?\*/", "", self.css)
+        marker = "@media (max-width: 768px) {"
+        idx = no_comments.rfind(marker)
+        self.assertGreater(idx, 0)
+        final_block = no_comments[idx:]
+        for selector in (
+            ".cmd-actions",
+            "#cmdPrimaryRow .cmd-more-wrap",
+            "#settingsModal .modal-tabs",
+            ".tuw-filter-left .tuw-select",
+            ".tuw-status-pills",
+            ".tuw-table td > .tuw-td-val",
+            ".tuw-table td[colspan]",
+        ):
+            self.assertIn(selector, final_block, f"末尾 768px 块缺少移动端排版修复选择器：{selector}")
+        self.assertIn('<div class="tuw-td-val">', self.html)
+        # 强属性断言（防止被桌面 190px 钳制、Flex 压缩裁切、旧 Safari 缺 100vh 回退）
+        self.assertRegex(final_block, r"#tuwLogSort\s*\{[^}]*max-width\s*:\s*none", "#tuwLogSort 必须覆盖 .tuw-select max-width: 190px")
+        self.assertRegex(final_block, r"\.tuw-filter-left\s+\.tuw-select\s*\{[^}]*max-width\s*:\s*none", ".tuw-filter-left .tuw-select 必须覆盖 max-width: 190px")
+        self.assertRegex(final_block, r"#settingsModal\s+\.modal-tabs\s*\{[^}]*flex-shrink\s*:\s*0", "#settingsModal .modal-tabs 必须设置 flex-shrink: 0 防止激活边框被压缩裁切")
+        self.assertRegex(final_block, r"\.top-more-menu\s*\{[^}]*100vh[^}]*100dvh", ".top-more-menu 需同时提供 100vh 回退与 100dvh")
+        self.assertRegex(final_block, r"\.tuw-table\s+td\[colspan\]::before\s*\{[^}]*display\s*:\s*none", "空态行 td[colspan] 必须隐藏 ::before 避免右偏")
+        # 顶栏菜单与灵动岛/抽屉/指挥条更多菜单互斥防层级倒挂
+        self.assertRegex(self.html, r"function\s+openStatusOrb\s*\(\)\s*\{\s*closeTopMoreMenu\(\);")
+        self.assertRegex(self.html, r"function\s+openConfigDrawer\s*\([^)]*\)\s*\{\s*closeTopMoreMenu\(\);")
+
     def test_l1_ios_tokens_paired_light_dark_and_all_vars_defined(self):
         """S3/S19：所有 --ios-* 在浅/深块成对定义，且全文 var(--*) 零未定义引用。"""
         light_vars, dark_vars = extract_ios_theme_tokens(self.css)
@@ -342,7 +370,11 @@ class MobileIosUiSandboxExecutionTest(unittest.TestCase):
         self.assertLessEqual(res["orbMobileClamped"]["y"], 844 - 50 - 82)
         self.assertGreaterEqual(res["orbMobileClamped"]["y"], 52)
 
-        # 6. 多层浮层 Escape 按 z-index 严格逐层关闭
+        # 6. 多层浮层 Escape 按 z-index 严格逐层关闭，且 stickyDock.is-menu-open 全路径同步清理
+        self.assertTrue(res["dockRaisedOnMenuOpen"])
+        self.assertFalse(res["dockRaisedAfterEsc"])
+        self.assertFalse(res["dockRaisedAfterOrbOpen"])
+        self.assertFalse(res["menuOpenAfterOrbOpen"])
         self.assertEqual(
             res["escTrace"],
             [
@@ -605,8 +637,18 @@ const scrolledAfterSilentSwitchAtTop = bodyEl.classList.contains("ios-nav-scroll
 // 窄屏 390×844 实时活动条夹紧
 const orbMobileClamped = sandbox.clampOrbPositionValues(999, 999);
 
+// 顶栏更多菜单层叠上下文提升与全路径关闭清理（Esc / openStatusOrb）
+const stickyDock = makeEl("stickyDock");
+const btnTopMore = makeEl("btnTopMore");
+btnTopMore.dispatchEvent({ type: "click", stopPropagation() {}, currentTarget: btnTopMore });
+const dockRaisedOnMenuOpen = stickyDock.classList.contains("is-menu-open") && topMoreMenu.classList.contains("open");
+sandbox.openStatusOrb();
+const dockRaisedAfterOrbOpen = stickyDock.classList.contains("is-menu-open");
+const menuOpenAfterOrbOpen = topMoreMenu.classList.contains("open");
+
 // 多层浮层 Escape 按 z-index 严格逐层关闭
 topMoreMenu.classList.add("open");
+stickyDock.classList.add("is-menu-open");
 setupModal.classList.add("open");
 credClearModal.classList.add("open");
 App.configDrawerOpen = true;
@@ -618,6 +660,7 @@ const fireEsc = () => (docListeners.get("keydown") || []).forEach(fn => fn({ key
 const escTrace = [];
 
 fireEsc();
+const dockRaisedAfterEsc = stickyDock.classList.contains("is-menu-open");
 if (!topMoreMenu.classList.contains("open") && credClearModal.classList.contains("open")) escTrace.push("topMoreMenu_closed");
 fireEsc();
 if (!credClearModal.classList.contains("open") && setupModal.classList.contains("open")) escTrace.push("credClearConfirmModal_closed");
@@ -658,6 +701,10 @@ console.log(JSON.stringify({
   tabAfterForceCloseSettings,
   scrolledAfterSilentSwitchAtTop,
   orbMobileClamped,
+  dockRaisedOnMenuOpen,
+  dockRaisedAfterEsc,
+  dockRaisedAfterOrbOpen,
+  menuOpenAfterOrbOpen,
   escTrace,
 }));
 """

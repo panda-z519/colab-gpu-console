@@ -1,5 +1,26 @@
 # 更新日志（Changelog）
 
+## [6.10.2] - 2027-01-01
+
+### 远端用量同步闭环修复与手机端页面排版全面精修
+
+- **消除 VPS + FRP 远端用量同步盲区与并发竞态（`app/server.py`）**：
+  - 新增 `_sync_all_keepalive_usage_snapshots()` 扫描 `PRIVATE_DIR/keepalive-*.status` 最新 `ALIVE` 心跳并接入 `/api/usage/summary`、`/api/usage/events`、`/api/usage/export` 与后台 15 秒守护循环，彻底解耦「必须停留在首页轮询 `/api/status` 才入库」的盲区。
+  - 引入可重入锁 `_REMOTE_USAGE_APPLY_LOCK` 串行化单笔入账与缓存更新，仅在 `apply_remote_usage_snapshot()` 返回 `ok: True` 后写入去重与文件 `(st_ino, st_mtime_ns, st_size)` 签名缓存，杜绝数据库临时锁繁忙永久吞心跳与并发读未提交；文件签名短接前置至账号解析前避免重复读 `accounts.json`，并跳过已删除非默认账号无活跃 PID 的残留状态文件。
+- **修复跨版本升级游标陷阱与反伪造上界加固（`app/token_usage.py`）**：
+  - 针对从 `v6.10.0` 及以前版本平滑升级（同 `boot_id` 旧库缺少 `last_event_seq`）的场景，自动以旧库累计 `requests` 作为历史水位下界，仅逐条入账新增 `source="remote_sync"` 明细并支持按模型独立后缀对齐，避免因历史事件混入校验而整批退化为粗粒度 `remote_delta`；首跳突发溢出残余时序权重同步按残余请求规模钳制防放大。
+  - 将一致性上界校验扩展至完整 9 项 `_COUNTER_INT_KEYS`（含 `cache_read_tokens`、`cache_creation_tokens`、`reasoning_tokens`、`errors`、`cache_hit_requests`、`fallback_retries`），并将后缀截取严格收窄至旧游标升级路径，常规同版本异常/伪造快照一律整批回退权威计数器。
+- **手机端页面 UI 排版与交互层级精修（`web/index.html`）**：
+  - 修复 GPU 运行时顶栏 `⋯` 更多菜单被悬浮灵动岛（`z-index: 60`）遮挡导致底部「安全与密钥」「退出登录」不可点问题：菜单展开时将 `.sticky-dock` 提升至 `z-index: 72` 并为手机端菜单增加视口可滚动高度（含 `100vh`/`100dvh` 双回退），同时与灵动岛、配置抽屉、指挥条「更多」互斥关闭。
+  - 修复 AI 用量与缓存观测台手机端「请求日志」与「模型对比表」卡片多子节点错裂与空状态行右偏，统一 `.tuw-td-val` 右侧列容器、修正 `total_tokens` 兜底显示、覆盖 `.tuw-select` `190px` 宽限使「全部机器 / 全部协议」等宽两列与排序框 100% 铺满，并收紧手机端顶栏与日志筛选胶囊为单行横滑。
+  - 修复首页在线态指挥条「停止全部并释放」与「更多 ▾」上下叠罗汉，改为单行主次并排并兼容 `641–768px` 平板与 `375px` 双主按钮态；修复设置弹窗 5-Tab 栏（含「安全与密钥」）在手机端 3+2 参差折行与激活态圆角边框被 Flex 压缩裁切，改为单行居中横滑；修复日志 Tab 筛选胶囊折行落单。
+- **离线回归测试全覆盖（`tests/test_token_usage.py`、`tests/test_mobile_ios_ui.py`）**：
+  - 补齐旧游标升级、失败不污染缓存 + 真实 HTTP 端点自动落库、同版本伪造 `cache_read_tokens` 反例、多模型交替截断、已删账号跳过、移动端 CSS 强属性守卫与 Node `vm` 沙盒 `stickyDock.is-menu-open` 全路径清理单测。
+
+### 升级说明
+
+- **零依赖变更，支持一键页面在线热更新**：在控制台点击顶栏版本号或「设置 → 检查更新 → 一键在线热更新」即可无感升级至 `v6.10.2`（全程保留在线 GPU 与独立保活）。
+
 ## [6.10.1] - 2027-01-01
 
 ### VPS + FRP 公网路径首字延迟、解码吞吐与双峰值全链路补齐

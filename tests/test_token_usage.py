@@ -1922,6 +1922,398 @@ console.log(JSON.stringify(out));
             up_srv.shutdown()
             up_srv.server_close()
 
+    def test_legacy_cursor_upgrade_preserves_recent_events_and_usage_api_drains_keepalive_status(self):
+        """回归验证：
+        1) 从 v6.10.0 升级到 v6.10.1+ 时旧游标缺少 last_event_seq，同 boot_id 下仅逐条入账新增 seq 明细、绝不整批丢弃；
+        2) 全新 boot_id 若明细超出权威差值仍触发反伪造回退；
+        3) _sync_all_keepalive_usage_snapshots() 无需访问首页 /api/status 即可直接落库 keepalive-*.status 最新心跳，且未变文件短接幂等。
+        """
+        import base64
+        import sqlite3
+
+        db_upg = self.private_dir / "upgrade-cursor.db"
+        now_ts = int(time.time())
+
+        # 1) 先模拟 v6.10.0 旧版本写入：同 boot_id 已累计 19 次请求，但 last_counters_json 无 last_event_seq
+        legacy_snap = {
+            "boot_id": "boot-live-upg",
+            "requests": 19,
+            "errors": 0,
+            "input_tokens": 19000,
+            "cache_read_tokens": 17000,
+            "cache_creation_tokens": 0,
+            "output_tokens": 1900,
+            "reasoning_tokens": 0,
+            "cache_hit_requests": 17,
+            "fallback_retries": 0,
+            "by_model": {
+                "qwen4-35b-a3b-uncensored": {
+                    "requests": 19,
+                    "errors": 0,
+                    "input_tokens": 19000,
+                    "cache_read_tokens": 17000,
+                    "cache_creation_tokens": 0,
+                    "output_tokens": 1900,
+                    "reasoning_tokens": 0,
+                    "cache_hit_requests": 17,
+                    "fallback_retries": 0,
+                }
+            },
+        }
+        r0 = token_usage.apply_remote_usage_snapshot(
+            sync_key="g4-ninfer",
+            boot_id="boot-live-upg",
+            snapshot=legacy_snap,
+            meta={"slot_id": 1, "model_id": "qwen4-35b-a3b-uncensored", "session_name": "g4-ninfer"},
+            db_path=db_upg,
+        )
+        self.assertTrue(r0["ok"] and r0["applied"])
+        # 显式抹除 last_event_seq 以精确复现 v6.10.0 升级前数据库形态
+        con_u = sqlite3.connect(str(db_upg))
+        try:
+            old_json = json.loads(
+                con_u.execute("SELECT last_counters_json FROM usage_remote_sync WHERE sync_key='g4-ninfer'").fetchone()[0]
+            )
+            old_json.pop("last_event_seq", None)
+            con_u.execute(
+                "UPDATE usage_remote_sync SET last_counters_json = ? WHERE sync_key='g4-ninfer'",
+                (json.dumps(old_json),),
+            )
+            con_u.commit()
+        finally:
+            con_u.close()
+
+        # 2) 升级后同 boot_id 收到 requests=22 且 recent_events 携带 s=1..22（其中 s=20..22 为新增 3 笔，含真实 TTFT/dur/tps）
+        recent_all = []
+        for s in range(1, 20):
+            recent_all.append({
+                "s": s, "ts": now_ts - 600 + s, "m": "qwen4-35b-a3b-uncensored", "p": "chat",
+                "st": 200, "in": 1000, "cr": 900 if s > 2 else 0, "cc": 0, "out": 100, "rsn": 0,
+                "ttft": 120, "dur": 400, "tps": 350.0, "fb": 0,
+            })
+        recent_all.extend([
+            {"s": 20, "ts": now_ts - 4, "m": "qwen4-35b-a3b-uncensored", "p": "chat", "st": 200, "in": 2000, "cr": 1950, "cc": 0, "out": 200, "rsn": 10, "ttft": 115, "dur": 520, "tps": 495.5, "fb": 0},
+            {"s": 21, "ts": now_ts - 4, "m": "qwen4-35b-a3b-uncensored", "p": "chat", "st": 200, "in": 3000, "cr": 2900, "cc": 0, "out": 300, "rsn": 20, "ttft": 140, "dur": 680, "tps": 642.8, "fb": 0},
+            {"s": 22, "ts": now_ts - 1, "m": "qwen4-35b-a3b-uncensored", "p": "chat", "st": 200, "in": 1000, "cr": 0, "cc": 0, "out": 100, "rsn": 0, "ttft": 410, "dur": 660, "tps": 400.0, "fb": 0},
+        ])
+        new_snap = {
+            "boot_id": "boot-live-upg",
+            "requests": 22,
+            "errors": 0,
+            "input_tokens": 25000,
+            "cache_read_tokens": 21850,
+            "cache_creation_tokens": 0,
+            "output_tokens": 2500,
+            "reasoning_tokens": 30,
+            "cache_hit_requests": 19,
+            "fallback_retries": 0,
+            "ttft_hit_ms_sum": 17 * 120 + 115 + 140,
+            "ttft_hit_count": 19,
+            "ttft_miss_ms_sum": 2 * 120 + 410,
+            "ttft_miss_count": 3,
+            "tps_weighted_sum": 1900 * 350.0 + 200 * 495.5 + 300 * 642.8 + 100 * 400.0,
+            "tps_weight_count": 2500,
+            "peak_decode_tps": 642.8,
+            "last_event_seq": 22,
+            "by_model": {
+                "qwen4-35b-a3b-uncensored": {
+                    "requests": 22,
+                    "errors": 0,
+                    "input_tokens": 25000,
+                    "cache_read_tokens": 21850,
+                    "cache_creation_tokens": 0,
+                    "output_tokens": 2500,
+                    "reasoning_tokens": 30,
+                    "cache_hit_requests": 19,
+                    "fallback_retries": 0,
+                    "ttft_hit_ms_sum": 17 * 120 + 115 + 140,
+                    "ttft_hit_count": 19,
+                    "ttft_miss_ms_sum": 2 * 120 + 410,
+                    "ttft_miss_count": 3,
+                    "tps_weighted_sum": 1900 * 350.0 + 200 * 495.5 + 300 * 642.8 + 100 * 400.0,
+                    "tps_weight_count": 2500,
+                    "peak_decode_tps": 642.8,
+                }
+            },
+            "recent_events": recent_all,
+        }
+        r1 = token_usage.apply_remote_usage_snapshot(
+            sync_key="g4-ninfer",
+            boot_id="boot-live-upg",
+            snapshot=new_snap,
+            meta={"slot_id": 1, "model_id": "qwen4-35b-a3b-uncensored", "session_name": "g4-ninfer"},
+            db_path=db_upg,
+        )
+        self.assertTrue(r1["ok"] and r1["applied"])
+
+        ev_list = token_usage.query_usage_events(range_key="all", db_path=db_upg)["events"]
+        sync_rows = [e for e in ev_list if e["source"] == "remote_sync"]
+        self.assertEqual(len(sync_rows), 3, "旧游标升级后必须逐条入账 3 笔新请求，而非整批退化为 remote_delta")
+        summ = token_usage.query_usage_summary(range_key="all", db_path=db_upg)
+        self.assertEqual(summ["totals"]["requests"], 22)
+        self.assertEqual(summ["totals"]["input_tokens"], 25000)
+        self.assertEqual(summ["totals"]["output_tokens"], 2500)
+        self.assertEqual(summ["totals"]["ttft_p50_ms"], 140)
+        self.assertEqual(summ["totals"]["ttft_hit_p50_ms"], 128)
+        self.assertEqual(summ["totals"]["ttft_miss_p50_ms"], 410)
+        self.assertAlmostEqual(summ["totals"]["peak_decode_tps"], 642.8, places=1)
+        self.assertGreater(summ["totals"]["peak_cluster_tps"], 1000.0)
+        self.assertEqual(summ["totals"]["peak_cluster_concurrency"], 2)
+
+        # 3) 反例：全新 boot_id 下 recent_events 超出权威累计差值，必须回退权威计数器绝不超计
+        bad_snap = {
+            "boot_id": "boot-bad-forged",
+            "requests": 1,
+            "errors": 0,
+            "input_tokens": 500,
+            "cache_read_tokens": 0,
+            "cache_creation_tokens": 0,
+            "output_tokens": 50,
+            "reasoning_tokens": 0,
+            "cache_hit_requests": 0,
+            "fallback_retries": 0,
+            "last_event_seq": 2,
+            "recent_events": [
+                {"s": 1, "ts": now_ts, "m": "m-bad", "p": "chat", "st": 200, "in": 400, "cr": 0, "cc": 0, "out": 40, "ttft": 100, "dur": 200, "tps": 200.0},
+                {"s": 2, "ts": now_ts, "m": "m-bad", "p": "chat", "st": 200, "in": 400, "cr": 0, "cc": 0, "out": 40, "ttft": 100, "dur": 200, "tps": 200.0},
+            ],
+        }
+        r_bad = token_usage.apply_remote_usage_snapshot(
+            sync_key="g4-bad",
+            boot_id="boot-bad-forged",
+            snapshot=bad_snap,
+            meta={"model_id": "m-bad"},
+            db_path=db_upg,
+        )
+        self.assertTrue(r_bad["ok"] and r_bad["applied"])
+        bad_summ = token_usage.query_usage_summary(range_key="all", model_id="m-bad", db_path=db_upg)
+        self.assertEqual(bad_summ["totals"]["requests"], 1)
+        self.assertEqual(bad_summ["totals"]["input_tokens"], 500)
+
+        # 4) 验证 _sync_all_keepalive_usage_snapshots() 独立扫描 keepalive-*.status 入库且支持 mtime/size 短接幂等
+        ka_snap = {
+            "boot_id": "boot-ka-drain-1",
+            "requests": 1,
+            "errors": 0,
+            "input_tokens": 1200,
+            "cache_read_tokens": 1000,
+            "cache_creation_tokens": 0,
+            "output_tokens": 150,
+            "reasoning_tokens": 0,
+            "cache_hit_requests": 1,
+            "fallback_retries": 0,
+            "peak_decode_tps": 512.4,
+            "last_event_seq": 1,
+            "by_model": {
+                "drain-demo-model": {
+                    "requests": 1, "errors": 0, "input_tokens": 1200, "cache_read_tokens": 1000,
+                    "cache_creation_tokens": 0, "output_tokens": 150, "reasoning_tokens": 0,
+                    "cache_hit_requests": 1, "fallback_retries": 0,
+                    "ttft_hit_ms_sum": 132, "ttft_hit_count": 1, "tps_weighted_sum": 150 * 512.4,
+                    "tps_weight_count": 150, "peak_decode_tps": 512.4,
+                }
+            },
+            "recent_events": [
+                {"s": 1, "ts": now_ts, "m": "drain-demo-model", "p": "chat", "st": 200, "in": 1200, "cr": 1000, "cc": 0, "out": 150, "rsn": 0, "ttft": 132, "dur": 425, "tps": 512.4, "fb": 0}
+            ],
+        }
+        b64_payload = base64.urlsafe_b64encode(json.dumps(ka_snap, separators=(",", ":")).encode("utf-8")).decode("ascii")
+        st_file = self.private_dir / "keepalive-g4-ninfer.status"
+        st_file.write_text(
+            f"ALIVE 2027-01-01 01:05:00 第 3 次双保险真保活在线（mode=dual health=200 usage_b64={b64_payload}）\n",
+            encoding="utf-8",
+        )
+        with self._patch_server_private_dir(), \
+             mock.patch.object(server, "_REMOTE_USAGE_SEEN_B64", {}), \
+             mock.patch.object(server, "_REMOTE_USAGE_SEEN_ST", {}), \
+             mock.patch.object(server, "_REMOTE_USAGE_STATUS_FILE_SIG", {}):
+            n1 = server._sync_all_keepalive_usage_snapshots()
+            n2 = server._sync_all_keepalive_usage_snapshots()
+            self.assertEqual(n1, 1)
+            self.assertEqual(n2, 0, "未变更的 keepalive-*.status 应走文件签名短接跳过")
+            drain_summ = token_usage.query_usage_summary(
+                range_key="all",
+                model_id="drain-demo-model",
+                db_path=self.private_dir / "acquire-history.db",
+            )
+            self.assertEqual(drain_summ["totals"]["requests"], 1)
+            self.assertEqual(drain_summ["totals"]["ttft_p50_ms"], 132)
+            self.assertAlmostEqual(drain_summ["totals"]["peak_decode_tps"], 512.4, places=1)
+
+    def test_review_regressions_failure_no_poison_http_drain_multimodel_and_antiforge(self):
+        """代码审查回归闭环（H1/H2/M1/M7/L1/L3）：
+        1) H1：apply_remote_usage_snapshot 临时失败（ok=False）绝不写入 _REMOTE_USAGE_SEEN_B64 / _REMOTE_USAGE_STATUS_FILE_SIG，恢复后补同步成功；
+        2) H2：常规同版本路径（prev_last_seq > 0）伪造超界 cache_read_tokens 触发整批回退权威计数器；
+        3) M1：旧游标升级多模型交替（model-a 超额不截断 model-b）保留全部合法明细；
+        4) M8：真实 HTTP GET /api/usage/summary 与 /api/usage/events 无需访问首页 /api/status 即可自动同步 keepalive-*.status（含非默认多账号）；
+        5) L3：已删除非默认账号残留 keepalive-deleted--sess.status（无 pid）跳过不误标 default。
+        """
+        import base64
+        import sqlite3
+        import urllib.request
+
+        now_ts = int(time.time())
+        db_reg = self.private_dir / "review-reg.db"
+
+        # 1) H2：常规同版本（prev_last_seq=1）伪造超界 cache_read_tokens=900（权威差值 cr=0），必须整批回退权威计数器
+        base_snap = {
+            "boot_id": "boot-h2",
+            "requests": 1, "errors": 0, "input_tokens": 1000, "cache_read_tokens": 0,
+            "cache_creation_tokens": 0, "output_tokens": 100, "reasoning_tokens": 0,
+            "cache_hit_requests": 0, "fallback_retries": 0, "last_event_seq": 1,
+            "by_model": {
+                "m-h2": {
+                    "requests": 1, "errors": 0, "input_tokens": 1000, "cache_read_tokens": 0,
+                    "cache_creation_tokens": 0, "output_tokens": 100, "reasoning_tokens": 0,
+                    "cache_hit_requests": 0, "fallback_retries": 0,
+                }
+            },
+            "recent_events": [
+                {"s": 1, "ts": now_ts - 10, "m": "m-h2", "p": "chat", "st": 200, "in": 1000, "cr": 0, "cc": 0, "out": 100, "ttft": 100, "dur": 200, "tps": 200.0},
+            ],
+        }
+        r_h2_0 = token_usage.apply_remote_usage_snapshot("k-h2", "boot-h2", base_snap, {"model_id": "m-h2"}, db_path=db_reg)
+        self.assertTrue(r_h2_0["ok"] and r_h2_0["applied"])
+        forged_snap = {
+            "boot_id": "boot-h2",
+            "requests": 2, "errors": 0, "input_tokens": 2000, "cache_read_tokens": 0,
+            "cache_creation_tokens": 0, "output_tokens": 200, "reasoning_tokens": 0,
+            "cache_hit_requests": 0, "fallback_retries": 0, "last_event_seq": 3,
+            "by_model": {
+                "m-h2": {
+                    "requests": 2, "errors": 0, "input_tokens": 2000, "cache_read_tokens": 0,
+                    "cache_creation_tokens": 0, "output_tokens": 200, "reasoning_tokens": 0,
+                    "cache_hit_requests": 0, "fallback_retries": 0,
+                }
+            },
+            "recent_events": [
+                {"s": 2, "ts": now_ts - 5, "m": "m-h2", "p": "chat", "st": 200, "in": 1000, "cr": 0, "cc": 0, "out": 100, "ttft": 100, "dur": 200, "tps": 200.0},
+                {"s": 3, "ts": now_ts - 2, "m": "m-h2", "p": "chat", "st": 200, "in": 1000, "cr": 900, "cc": 0, "out": 100, "ttft": 80, "dur": 180, "tps": 300.0},
+            ],
+        }
+        r_h2_1 = token_usage.apply_remote_usage_snapshot("k-h2", "boot-h2", forged_snap, {"model_id": "m-h2"}, db_path=db_reg)
+        self.assertTrue(r_h2_1["ok"] and r_h2_1["applied"])
+        h2_summ = token_usage.query_usage_summary(range_key="all", model_id="m-h2", db_path=db_reg)
+        self.assertEqual(h2_summ["totals"]["requests"], 2)
+        self.assertEqual(h2_summ["totals"]["cache_read_tokens"], 0, "常规路径伪造 cache_read_tokens 不得突破权威差值")
+
+        # 2) M1：旧游标升级多模型交替（model-a: +1, model-b: +2；候选序列含多余的 model-a 旧事件）不得截断 model-b
+        m1_base = {
+            "boot_id": "boot-m1",
+            "requests": 10, "errors": 0, "input_tokens": 10000, "cache_read_tokens": 0,
+            "cache_creation_tokens": 0, "output_tokens": 1000, "reasoning_tokens": 0,
+            "cache_hit_requests": 0, "fallback_retries": 0,
+            "by_model": {
+                "model-a": {"requests": 5, "errors": 0, "input_tokens": 5000, "cache_read_tokens": 0, "cache_creation_tokens": 0, "output_tokens": 500, "reasoning_tokens": 0, "cache_hit_requests": 0, "fallback_retries": 0},
+                "model-b": {"requests": 5, "errors": 0, "input_tokens": 5000, "cache_read_tokens": 0, "cache_creation_tokens": 0, "output_tokens": 500, "reasoning_tokens": 0, "cache_hit_requests": 0, "fallback_retries": 0},
+            },
+        }
+        token_usage.apply_remote_usage_snapshot("k-m1", "boot-m1", m1_base, {"slot_id": 1}, db_path=db_reg)
+        con_m1 = sqlite3.connect(str(db_reg))
+        try:
+            old_j = json.loads(con_m1.execute("SELECT last_counters_json FROM usage_remote_sync WHERE sync_key='k-m1'").fetchone()[0])
+            old_j.pop("last_event_seq", None)
+            con_m1.execute("UPDATE usage_remote_sync SET last_counters_json = ? WHERE sync_key='k-m1'", (json.dumps(old_j),))
+            con_m1.commit()
+        finally:
+            con_m1.close()
+
+        m1_next = {
+            "boot_id": "boot-m1",
+            "requests": 13, "errors": 0, "input_tokens": 13000, "cache_read_tokens": 0,
+            "cache_creation_tokens": 0, "output_tokens": 1300, "reasoning_tokens": 0,
+            "cache_hit_requests": 0, "fallback_retries": 0, "last_event_seq": 14,
+            "by_model": {
+                "model-a": {"requests": 6, "errors": 0, "input_tokens": 6000, "cache_read_tokens": 0, "cache_creation_tokens": 0, "output_tokens": 600, "reasoning_tokens": 0, "cache_hit_requests": 0, "fallback_retries": 0},
+                "model-b": {"requests": 7, "errors": 0, "input_tokens": 7000, "cache_read_tokens": 0, "cache_creation_tokens": 0, "output_tokens": 700, "reasoning_tokens": 0, "cache_hit_requests": 0, "fallback_retries": 0},
+            },
+            "recent_events": [
+                {"s": 11, "ts": now_ts - 4, "m": "model-b", "p": "chat", "st": 200, "in": 1000, "cr": 0, "cc": 0, "out": 100, "ttft": 150, "dur": 400, "tps": 310.0},
+                {"s": 12, "ts": now_ts - 3, "m": "model-a", "p": "chat", "st": 200, "in": 1000, "cr": 0, "cc": 0, "out": 100, "ttft": 140, "dur": 380, "tps": 320.0},
+                {"s": 13, "ts": now_ts - 2, "m": "model-b", "p": "chat", "st": 200, "in": 1000, "cr": 0, "cc": 0, "out": 100, "ttft": 160, "dur": 420, "tps": 330.0},
+                {"s": 14, "ts": now_ts - 1, "m": "model-a", "p": "chat", "st": 200, "in": 1000, "cr": 0, "cc": 0, "out": 100, "ttft": 130, "dur": 350, "tps": 340.0},
+            ],
+        }
+        r_m1 = token_usage.apply_remote_usage_snapshot("k-m1", "boot-m1", m1_next, {"slot_id": 1}, db_path=db_reg)
+        self.assertTrue(r_m1["ok"] and r_m1["applied"])
+        ev_b = [e for e in token_usage.query_usage_events(range_key="all", model_id="model-b", db_path=db_reg)["events"] if e["source"] == "remote_sync"]
+        self.assertEqual(len(ev_b), 2, "model-a 达额时不得截断 model-b 的合法明细 s=11 与 s=13")
+
+        # 3) H1：apply_remote_usage_snapshot 首次失败返回 ok=False，不得污染 sig/b64 缓存；恢复后再次同步必须落库
+        fail_snap = {
+            "boot_id": "boot-h1-retry",
+            "requests": 1, "errors": 0, "input_tokens": 900, "cache_read_tokens": 800,
+            "cache_creation_tokens": 0, "output_tokens": 90, "reasoning_tokens": 0,
+            "cache_hit_requests": 1, "fallback_retries": 0, "last_event_seq": 1,
+            "by_model": {
+                "retry-ok-model": {
+                    "requests": 1, "errors": 0, "input_tokens": 900, "cache_read_tokens": 800,
+                    "cache_creation_tokens": 0, "output_tokens": 90, "reasoning_tokens": 0,
+                    "cache_hit_requests": 1, "fallback_retries": 0,
+                    "ttft_hit_ms_sum": 118, "ttft_hit_count": 1, "tps_weighted_sum": 90 * 440.0,
+                    "tps_weight_count": 90, "peak_decode_tps": 440.0,
+                }
+            },
+            "recent_events": [
+                {"s": 1, "ts": now_ts, "m": "retry-ok-model", "p": "chat", "st": 200, "in": 900, "cr": 800, "cc": 0, "out": 90, "ttft": 118, "dur": 320, "tps": 440.0}
+            ],
+        }
+        fail_b64 = base64.urlsafe_b64encode(json.dumps(fail_snap, separators=(",", ":")).encode("utf-8")).decode("ascii")
+        st_retry = self.private_dir / "keepalive-g4-retry.status"
+        st_retry.write_text(f"ALIVE 2027-01-01 06:20:00 第 1 次（mode=dual health=200 usage_b64={fail_b64}）\n", encoding="utf-8")
+        # 同时放一个已删除非默认账号残留状态文件（无 pid），应被 L3 跳过不入 default 账
+        orphan_snap = dict(fail_snap, boot_id="boot-orphan-del", by_model={"orphan-del-model": fail_snap["by_model"]["retry-ok-model"]}, recent_events=[dict(fail_snap["recent_events"][0], m="orphan-del-model")])
+        orphan_b64 = base64.urlsafe_b64encode(json.dumps(orphan_snap, separators=(",", ":")).encode("utf-8")).decode("ascii")
+        (self.private_dir / "keepalive-deletedacct--g4-old.status").write_text(
+            f"ALIVE 2027-01-01 06:20:00 第 1 次（mode=dual health=200 usage_b64={orphan_b64}）\n",
+            encoding="utf-8",
+        )
+
+        orig_apply = token_usage.apply_remote_usage_snapshot
+        call_n = {"n": 0}
+
+        def flaky_apply(*args, **kwargs):
+            call_n["n"] += 1
+            if call_n["n"] == 1:
+                return {"ok": False, "applied": False, "error": "database is locked"}
+            return orig_apply(*args, **kwargs)
+
+        with self._patch_server_private_dir(), \
+             mock.patch.object(server, "_REMOTE_USAGE_SEEN_B64", {}), \
+             mock.patch.object(server, "_REMOTE_USAGE_SEEN_ST", {}), \
+             mock.patch.object(server, "_REMOTE_USAGE_STATUS_FILE_SIG", {}), \
+             mock.patch.object(token_usage, "apply_remote_usage_snapshot", side_effect=flaky_apply):
+            n_fail = server._sync_all_keepalive_usage_snapshots()
+            self.assertEqual(n_fail, 0)
+            self.assertNotIn(str(st_retry), server._REMOTE_USAGE_STATUS_FILE_SIG, "同步失败不得缓存文件签名")
+            self.assertNotIn("g4-retry", server._REMOTE_USAGE_SEEN_B64, "同步失败不得缓存 b64 去重键")
+
+            # 恢复后直接通过真实 HTTP GET /api/usage/summary 与 /api/usage/events 验证端到端自动落库
+            httpd = server.ReusableThreadingTCPServer(("127.0.0.1", 0), server.ConsoleHandler, max_workers=4)
+            port = httpd.server_address[1]
+            t_srv = threading.Thread(target=httpd.serve_forever, daemon=True)
+            t_srv.start()
+            try:
+                with mock.patch.object(server, "CONSOLE_AUTH_TOKEN", ""), \
+                     mock.patch.object(server, "_is_console_login_active", return_value=False):
+                    with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/usage/summary?range=all&model=retry-ok-model", timeout=5) as r:
+                        body_sum = json.loads(r.read().decode("utf-8"))
+                    with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/usage/events?range=all&model=retry-ok-model", timeout=5) as r:
+                        body_ev = json.loads(r.read().decode("utf-8"))
+                    with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/usage/summary?range=all&model=orphan-del-model", timeout=5) as r:
+                        body_orp = json.loads(r.read().decode("utf-8"))
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
+
+            self.assertTrue(body_sum["ok"])
+            self.assertEqual(body_sum["totals"]["requests"], 1)
+            self.assertEqual(body_sum["totals"]["ttft_p50_ms"], 118)
+            self.assertAlmostEqual(body_sum["totals"]["peak_decode_tps"], 440.0, places=1)
+            self.assertEqual(body_ev["total"], 1)
+            self.assertEqual(body_ev["events"][0]["source"], "remote_sync")
+            self.assertEqual(body_orp["totals"]["requests"], 0, "已删除非默认账号残留状态文件（无 pid）不得误归 default 入账")
+
 
 if __name__ == "__main__":
     unittest.main()

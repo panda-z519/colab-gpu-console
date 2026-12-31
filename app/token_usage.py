@@ -1425,58 +1425,100 @@ def apply_remote_usage_snapshot(
 
                 parsed_new_events: list[tuple[int, dict]] = []
                 max_seen_seq = prev_last_seq
+                # 老版本（v6.10.0 及之前）未落盘 last_event_seq：当同 boot_id 升级且已有历史 requests 计数时，
+                # 以 prev_totals["requests"] 作为旧游标下界，避免把升级前已入账的事件再次纳入候选而被一致性上界整批丢弃
+                legacy_min_seq = (
+                    _nonneg_int(prev_totals.get("requests"))
+                    if (not boot_reset and prev_last_seq == 0 and _nonneg_int(prev_totals.get("requests")) > 0)
+                    else 0
+                )
+                effective_min_seq = max(prev_last_seq, legacy_min_seq)
                 if isinstance(raw_recent, list) and raw_recent:
                     seen_seqs: set[int] = set()
                     for item in raw_recent[:256]:
                         if not isinstance(item, dict):
                             continue
                         seq = _nonneg_int(item.get("s", item.get("seq")))
-                        if seq <= prev_last_seq or seq in seen_seqs:
+                        if seq <= effective_min_seq or seq in seen_seqs:
                             continue
                         seen_seqs.add(seq)
                         parsed_new_events.append((seq, item))
                     parsed_new_events.sort(key=lambda pair: pair[0])
 
-                # 校验候选 recent_events 汇总不超过权威累计差值；若不一致则回退权威计数器防失真
+                # 校验候选 recent_events 汇总不超过权威累计差值；
+                # 严守反伪造边界：常规同版本路径（prev_last_seq > 0）或全新 boot_id 不一致时一律整批回退权威计数器；
+                # 仅在旧版本平滑升级游标（legacy_min_seq > 0，旧库缺少 last_event_seq）时按模型独立倒序截取落在权威差值内的最大后缀
                 if parsed_new_events:
-                    cand_by_model: dict[str, dict] = {}
-                    cand_tot = {"requests": 0, "input_tokens": 0, "output_tokens": 0}
-                    for _, item in parsed_new_events:
-                        ev_mid = _th.redact_text(item.get("m", item.get("model_id")) or m.get("model_id") or "", 180)
-                        ev_in = _nonneg_int(item.get("in", item.get("input_tokens")))
-                        ev_cr = _nonneg_int(item.get("cr", item.get("cache_read_tokens")))
-                        if ev_in < ev_cr:
-                            ev_in = ev_cr
-                        ev_out = _nonneg_int(item.get("out", item.get("output_tokens")))
-                        cm = cand_by_model.setdefault(ev_mid, {"requests": 0, "input_tokens": 0, "output_tokens": 0})
-                        cm["requests"] += 1
-                        cm["input_tokens"] += ev_in
-                        cm["output_tokens"] += ev_out
-                        cand_tot["requests"] += 1
-                        cand_tot["input_tokens"] += ev_in
-                        cand_tot["output_tokens"] += ev_out
-                    consistent = True
-                    if cur_by_model:
-                        for cm_id, cm_v in cand_by_model.items():
-                            auth = raw_model_deltas.get(cm_id)
-                            if (
-                                auth is None
-                                or cm_v["requests"] > auth["requests"]
-                                or cm_v["input_tokens"] > auth["input_tokens"]
-                                or cm_v["output_tokens"] > auth["output_tokens"]
-                            ):
-                                consistent = False
-                                break
-                    else:
-                        if (
+                    def _ev_counter_map(ev_item: dict) -> tuple[str, dict[str, int]]:
+                        e_mid = _th.redact_text(ev_item.get("m", ev_item.get("model_id")) or m.get("model_id") or "", 180)
+                        e_st = _th.clamp_int(ev_item.get("st", ev_item.get("status_code", 200)), 0, 599, 200)
+                        e_in = _nonneg_int(ev_item.get("in", ev_item.get("input_tokens")))
+                        e_cr = _nonneg_int(ev_item.get("cr", ev_item.get("cache_read_tokens")))
+                        e_cc = _nonneg_int(ev_item.get("cc", ev_item.get("cache_creation_tokens")))
+                        if e_in < e_cr:
+                            e_in = e_cr
+                        e_out = _nonneg_int(ev_item.get("out", ev_item.get("output_tokens")))
+                        e_rsn = _nonneg_int(ev_item.get("rsn", ev_item.get("reasoning_tokens")))
+                        e_fb = 1 if _nonneg_int(ev_item.get("fb", ev_item.get("fallback_retries"))) > 0 else 0
+                        return e_mid, {
+                            "requests": 1,
+                            "errors": 1 if (e_st < 200 or e_st >= 400) else 0,
+                            "input_tokens": e_in,
+                            "cache_read_tokens": e_cr,
+                            "cache_creation_tokens": e_cc,
+                            "output_tokens": e_out,
+                            "reasoning_tokens": e_rsn,
+                            "cache_hit_requests": 1 if e_cr > 0 else 0,
+                            "fallback_retries": e_fb,
+                        }
+
+                    def _fits_authoritative_deltas(ev_list: list[tuple[int, dict]]) -> bool:
+                        c_by_model: dict[str, dict[str, int]] = {}
+                        c_tot = {k: 0 for k in _COUNTER_INT_KEYS}
+                        for _, ev_item in ev_list:
+                            e_mid, ec = _ev_counter_map(ev_item)
+                            cm = c_by_model.setdefault(e_mid, {k: 0 for k in _COUNTER_INT_KEYS})
+                            for k in _COUNTER_INT_KEYS:
+                                cm[k] += ec[k]
+                                c_tot[k] += ec[k]
+                        if cur_by_model:
+                            for cm_id, cm_v in c_by_model.items():
+                                auth = raw_model_deltas.get(cm_id)
+                                if auth is None or any(cm_v[k] > auth[k] for k in _COUNTER_INT_KEYS):
+                                    return False
+                            return True
+                        return not (
                             raw_top_delta is None
-                            or cand_tot["requests"] > raw_top_delta["requests"]
-                            or cand_tot["input_tokens"] > raw_top_delta["input_tokens"]
-                            or cand_tot["output_tokens"] > raw_top_delta["output_tokens"]
-                        ):
-                            consistent = False
-                    if not consistent:
-                        parsed_new_events = []
+                            or any(c_tot[k] > raw_top_delta[k] for k in _COUNTER_INT_KEYS)
+                        )
+
+                    if not _fits_authoritative_deltas(parsed_new_events):
+                        if legacy_min_seq > 0:
+                            trimmed: list[tuple[int, dict]] = []
+                            used_by_model: dict[str, dict[str, int]] = {}
+                            exhausted_models: set[str] = set()
+                            used_tot = {k: 0 for k in _COUNTER_INT_KEYS}
+                            for pair in reversed(parsed_new_events):
+                                e_mid, ec = _ev_counter_map(pair[1])
+                                if cur_by_model:
+                                    if e_mid in exhausted_models:
+                                        continue
+                                    auth = raw_model_deltas.get(e_mid)
+                                    cur_u = used_by_model.get(e_mid) or {k: 0 for k in _COUNTER_INT_KEYS}
+                                    if auth is None or any(cur_u[k] + ec[k] > auth[k] for k in _COUNTER_INT_KEYS):
+                                        exhausted_models.add(e_mid)
+                                        continue
+                                    used_by_model[e_mid] = {k: cur_u[k] + ec[k] for k in _COUNTER_INT_KEYS}
+                                else:
+                                    if raw_top_delta is None or any(used_tot[k] + ec[k] > raw_top_delta[k] for k in _COUNTER_INT_KEYS):
+                                        break
+                                    for k in _COUNTER_INT_KEYS:
+                                        used_tot[k] += ec[k]
+                                trimmed.append(pair)
+                            trimmed.reverse()
+                            parsed_new_events = trimmed
+                        else:
+                            parsed_new_events = []
 
                 ingested_by_model: dict[str, dict] = {}
                 ingested_total = {k: 0 for k in _COUNTER_INT_KEYS}
@@ -1588,6 +1630,46 @@ def apply_remote_usage_snapshot(
                         ingested_timing_total["tps_weight_count"] += w
 
                 # 2) 从权威差值中扣除已逐条入账的 recent_events，仅将超高突发溢出的残余部分写为 1 条 remote_delta（零重复记账、零丢量）
+                def _clamp_legacy_residual_timings(delta_bucket: dict, prev_bucket: dict | None) -> None:
+                    """旧版游标升级首跳若恰好发生 >64 笔溢出，旧库不含历史时序计数，需按残余请求/输出规模钳制防权重放大。"""
+                    if legacy_min_seq <= 0:
+                        return
+                    pb = prev_bucket if isinstance(prev_bucket, dict) else {}
+                    if (
+                        _nonneg_int(pb.get("ttft_hit_count")) > 0
+                        or _nonneg_int(pb.get("ttft_miss_count")) > 0
+                        or _nonneg_int(pb.get("tps_weight_count")) > 0
+                    ):
+                        return
+                    rem_reqs = _nonneg_int(delta_bucket.get("requests"))
+                    rem_hit = min(rem_reqs, _nonneg_int(delta_bucket.get("cache_hit_requests")))
+                    rem_miss = max(0, rem_reqs - rem_hit)
+                    if delta_bucket["ttft_hit_count"] > rem_hit:
+                        if rem_hit > 0:
+                            avg_h = delta_bucket["ttft_hit_ms_sum"] / delta_bucket["ttft_hit_count"]
+                            delta_bucket["ttft_hit_count"] = rem_hit
+                            delta_bucket["ttft_hit_ms_sum"] = int(round(avg_h * rem_hit))
+                        else:
+                            delta_bucket["ttft_hit_count"] = 0
+                            delta_bucket["ttft_hit_ms_sum"] = 0
+                    if delta_bucket["ttft_miss_count"] > rem_miss:
+                        if rem_miss > 0:
+                            avg_m = delta_bucket["ttft_miss_ms_sum"] / delta_bucket["ttft_miss_count"]
+                            delta_bucket["ttft_miss_count"] = rem_miss
+                            delta_bucket["ttft_miss_ms_sum"] = int(round(avg_m * rem_miss))
+                        else:
+                            delta_bucket["ttft_miss_count"] = 0
+                            delta_bucket["ttft_miss_ms_sum"] = 0
+                    rem_tps_w = max(_nonneg_int(delta_bucket.get("output_tokens")), rem_reqs)
+                    if delta_bucket["tps_weight_count"] > rem_tps_w:
+                        if rem_tps_w > 0:
+                            avg_t = delta_bucket["tps_weighted_sum"] / delta_bucket["tps_weight_count"]
+                            delta_bucket["tps_weight_count"] = rem_tps_w
+                            delta_bucket["tps_weighted_sum"] = round(avg_t * rem_tps_w, 2)
+                        else:
+                            delta_bucket["tps_weight_count"] = 0
+                            delta_bucket["tps_weighted_sum"] = 0.0
+
                 per_model_deltas: list[tuple[str, dict]] = []
                 if cur_by_model:
                     for mid, d_orig in raw_model_deltas.items():
@@ -1605,6 +1687,7 @@ def apply_remote_usage_snapshot(
                             d["tps_weight_count"] = max(0, d["tps_weight_count"] - tm["tps_weight_count"])
                             d["tps_weighted_sum"] = round(max(0.0, d["tps_weighted_sum"] - tm["tps_weighted_sum"]), 2)
                         if _has_positive_delta(d):
+                            _clamp_legacy_residual_timings(d, prev_by_model.get(mid))
                             per_model_deltas.append((mid, d))
                 elif raw_top_delta is not None:
                     d = dict(raw_top_delta)
@@ -1617,6 +1700,7 @@ def apply_remote_usage_snapshot(
                     d["tps_weight_count"] = max(0, d["tps_weight_count"] - ingested_timing_total["tps_weight_count"])
                     d["tps_weighted_sum"] = round(max(0.0, d["tps_weighted_sum"] - ingested_timing_total["tps_weighted_sum"]), 2)
                     if _has_positive_delta(d):
+                        _clamp_legacy_residual_timings(d, prev_totals)
                         fallback_mid = _th.redact_text(m.get("model_id") or "", 180)
                         per_model_deltas.append((fallback_mid, d))
 
