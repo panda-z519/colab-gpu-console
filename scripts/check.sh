@@ -102,7 +102,8 @@ run_web_js_check() {
   python3 -B - <<'PY'
 import pathlib, re, subprocess, tempfile
 
-html_files = [pathlib.Path("web/index.html"), pathlib.Path("web/maintenance.html")]
+html_files = [p for p in sorted(pathlib.Path("web").glob("*.html"))]
+assert html_files, "No HTML files found in web/"
 checked = 0
 with tempfile.TemporaryDirectory(prefix="colab-js-check-") as tmpdir:
     tmp_root = pathlib.Path(tmpdir)
@@ -122,7 +123,7 @@ with tempfile.TemporaryDirectory(prefix="colab-js-check-") as tmpdir:
                 raise SystemExit(f"JS syntax error in {html_path} script #{idx}:\n{res.stderr}")
             checked += 1
 assert checked > 0, "web/*.html 中所有 <script> 块均为空"
-print(f"[check]   通过（已校验 {checked} 个内联 <script> 块）")
+print(f"[check]   通过（已校验 {len(html_files)} 个页面共 {checked} 个内联 <script> 块）")
 PY
 }
 

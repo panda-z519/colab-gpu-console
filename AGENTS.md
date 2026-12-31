@@ -40,7 +40,7 @@ bash scripts/check.sh
 - 在 `app/` / `scripts/ninfer/*.py` 引入未批准第三方库，或在 `web/index.html` 引入构建链或外部 CDN 脚本/样式。
 - `colab_state.py` 由异常/非空 `stderr`/计数不一致推断 `OFFLINE`；保活遇 `UNKNOWN` 误杀；误杀云端外部未认领 `[?]` 机器。
 - 自动降级换小模型；跳过 `/content` 8 GiB 磁盘水位前置检查；将 `vLLM-Omni` 装进系统 Python 而非独立 venv。
-- 绕过 `/v1/*` Fail-Closed 鉴权、写接口同源 `Origin`/`Referer` 校验、路径双重解码防穿越或 Webhook 防 SSRF；`parse_account_id` 遇非法 ID 静默回退 `default`。
+- 绕过内置登录门禁、`/v1/*` Fail-Closed 鉴权、写接口同源 `Origin`/`Referer` 校验、路径双重解码防穿越或 Webhook 防 SSRF；未登录前泄露默认密码状态；`parse_account_id` 遇非法 ID 静默回退 `default`。
 - 在 `web/index.html` 写 CSS 嵌套 `@media` 或未定义令牌（`--panel`/`--mono`）；绕过 CU 止损二次强制实时复核或保活自动续抢 TOCTOU 复核。
 - 解析旧版 `slot-*.status.json` 时用多卡池 `preferred_gpu` 覆盖 `last_error` 判定 `GPU_TIER_INELIGIBLE`；清理活跃运行中槽位或破坏 `SLOT_OP_LOCK -> _CONFIG_LOCK` 锁序。
 

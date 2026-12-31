@@ -3745,7 +3745,7 @@ body.config-drawer-open {
   .top-status-pills {
     display: none;
   }
-  #btnOpenSetup, #btnOpenSettings, #btnOpenTimingHistory, #btnOpenTokenUsage, .top-ctrl-divider {
+  #btnOpenSetup, #btnOpenSettings, #btnOpenTimingHistory, #btnOpenTokenUsage, #btnConsoleLogout, .top-ctrl-divider {
     display: none;
   }
   .mobile-only-inline,
@@ -4774,8 +4774,8 @@ body.config-drawer-open {
 /* ===== 设置弹窗功能分区优化 + CU 算力止损保护 ===== */
 #settingsModal .modal-tabs {
   display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 5px;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 4px;
   padding: 9px 14px;
   overflow-x: visible;
 }
@@ -5105,16 +5105,16 @@ body.config-drawer-open {
     display: none;
   }
   #settingsModal .modal-tabs {
-    grid-template-columns: repeat(4, minmax(0, 1fr));
-    gap: 4px;
-    padding: 7px 10px;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 5px;
+    padding: 8px 10px;
   }
   #settingsModal .modal-tab-btn {
-    padding: 7px 3px;
+    flex: 1 0 auto;
+    padding: 6px 8px;
     font-size: 11px;
     white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
   }
   .settings-live-strip {
     grid-template-columns: repeat(3, minmax(0, 1fr));
@@ -5780,8 +5780,9 @@ main.container {
     display: flex;
   }
   #settingsModal .modal-tabs {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 6px;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 5px;
   }
   .orb-backdrop:not(.open):not(.is-dragged) {
     left: 0;
@@ -11202,6 +11203,408 @@ main.container {
   }
 }
 
+/* ===== 安全与密钥 Tab、默认密码提醒点与登出控件 ===== */
+.sec-warn-dot,
+.tab-dot-warn {
+  display: none;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--warn);
+  flex-shrink: 0;
+}
+.sec-warn-dot.show,
+.tab-dot-warn.show {
+  display: inline-block;
+}
+.pill.purple {
+  background: var(--purple-bg);
+  color: var(--purple-text);
+  border-color: var(--purple-border);
+}
+#settingsModal.is-security-tab .modal-footer .sec-std-footer-btn {
+  display: none !important;
+}
+#settingsModal .modal-footer .sec-footer-note,
+#settingsModal .modal-footer .sec-footer-close {
+  display: none;
+}
+#settingsModal.is-security-tab .modal-footer {
+  justify-content: space-between;
+  align-items: center;
+}
+#settingsModal.is-security-tab .modal-footer .sec-footer-note {
+  display: inline-block;
+  font-size: 11.5px;
+  color: var(--dim);
+}
+#settingsModal.is-security-tab .modal-footer .sec-footer-close {
+  display: inline-flex;
+}
+
+.sec-live-strip .settings-live-v {
+  font-size: 13px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.sec-warn-banner {
+  display: none;
+  align-items: flex-start;
+  gap: 9px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--warn-bg);
+  border: 1px solid var(--warn-border);
+  color: var(--warn-text);
+  font-size: 12px;
+  line-height: 1.5;
+}
+.sec-warn-banner.show {
+  display: flex;
+}
+.settings-group-card.is-sec {
+  background: var(--surface);
+  border-left: 3px solid var(--accent);
+}
+.settings-group-card.is-key {
+  background: var(--surface);
+  border-left: 3px solid var(--ok);
+}
+.sec-group-head-col {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.sec-group-head-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.sec-form-label-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+.sec-input-box {
+  position: relative;
+  display: flex;
+  align-items: center;
+}
+.sec-input-box .form-control.has-right {
+  padding-right: 34px;
+}
+.sec-eye-btn {
+  position: absolute;
+  right: 6px;
+  width: 26px;
+  height: 26px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--dim);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  padding: 0;
+  transition: color 140ms ease;
+}
+.sec-eye-btn:hover {
+  background: transparent;
+  color: var(--fg);
+}
+.key-eye-toggle {
+  flex-shrink: 0;
+  width: 24px;
+  height: 24px;
+  border: none;
+  background: transparent;
+  color: var(--dim);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  padding: 0;
+  transition: color 140ms ease;
+}
+.key-eye-toggle:hover {
+  color: var(--fg);
+}
+.sec-link-action {
+  border: none;
+  background: transparent;
+  color: var(--accent-text);
+  font-family: inherit;
+  font-size: 11.5px;
+  font-weight: 650;
+  cursor: pointer;
+  padding: 1px 4px;
+  border-radius: 5px;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.sec-link-action:hover {
+  background: var(--accent-bg);
+}
+.sec-strength-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 8px;
+  margin-top: 2px;
+}
+.sec-strength-bars {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 4px;
+  width: 112px;
+  flex-shrink: 0;
+}
+.sec-strength-seg {
+  height: 4px;
+  border-radius: 999px;
+  background: var(--surface-subtle);
+  border: 1px solid var(--border);
+}
+.sec-strength-seg.s-weak { background: var(--danger); border-color: transparent; }
+.sec-strength-seg.s-med { background: var(--warn); border-color: transparent; }
+.sec-strength-seg.s-ok { background: var(--ok); border-color: transparent; }
+.sec-strength-txt {
+  font-size: 11px;
+  color: var(--dim);
+}
+.sec-card-action-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding-top: 6px;
+  border-top: 1px dashed var(--border);
+}
+.sec-inline-toast {
+  display: none;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 10px;
+  border-radius: 8px;
+  font-size: 12px;
+  font-weight: 600;
+}
+.sec-inline-toast.show { display: inline-flex; }
+.sec-inline-toast.ok { background: var(--ok-bg); border: 1px solid var(--ok-border); color: var(--ok-text); }
+.sec-inline-toast.danger { background: var(--danger-bg); border: 1px solid var(--danger-border); color: var(--danger-text); }
+
+.key-panel {
+  background: var(--surface-subtle);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 11px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+.key-panel-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.key-panel-label {
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--fg);
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px 6px;
+  min-width: 0;
+}
+.key-title-text {
+  white-space: nowrap;
+}
+.key-display-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.key-btn-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+.key-value-box {
+  width: 100%;
+  min-width: 0;
+  height: 34px;
+  padding: 0 8px 0 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border-strong);
+  background: var(--surface);
+  color: var(--fg);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  overflow: hidden;
+}
+.key-display-row > .key-value-box {
+  width: auto;
+  flex: 1 1 210px;
+}
+.key-value-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.key-meta-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 11px;
+  color: var(--dim);
+}
+.key-endpoint-wrap {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  flex: 1 1 220px;
+  min-width: 0;
+  max-width: 100%;
+}
+.endpoint-chip {
+  display: inline-block;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--fg);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  padding: 2px 8px;
+  border-radius: 6px;
+  max-width: 100%;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.rotate-confirm-bar {
+  display: none;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--warn-bg);
+  border: 1px solid var(--warn-border);
+  font-size: 11.5px;
+  color: var(--warn-text);
+}
+.rotate-confirm-bar.show {
+  display: flex;
+}
+.pat-once-box {
+  display: none;
+  flex-direction: column;
+  gap: 6px;
+  padding: 9px 10px;
+  border-radius: 8px;
+  background: var(--ok-bg);
+  border: 1px solid var(--ok-border);
+  font-size: 11.5px;
+  color: var(--ok-text);
+}
+.pat-once-box.show {
+  display: flex;
+}
+.pat-actions-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.session-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--surface-subtle);
+  border: 1px solid var(--border);
+  font-size: 11.5px;
+  color: var(--muted);
+}
+#paneSecurity code {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  color: var(--fg);
+  overflow-wrap: anywhere;
+}
+
+@media (max-width: 640px) {
+  .sec-live-strip {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 8px;
+  }
+  .key-display-row > .key-value-box {
+    flex: 1 1 100%;
+    min-width: 0;
+  }
+  .key-btn-group {
+    width: 100%;
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 6px;
+  }
+  .key-btn-group.single-btn {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .key-endpoint-wrap {
+    flex: 1 1 100%;
+  }
+  .pat-actions-row {
+    width: 100%;
+    display: flex;
+    gap: 6px;
+  }
+  .pat-actions-row .btn {
+    flex: 1;
+  }
+  .sec-card-action-bar > div:last-child,
+  .sec-card-action-bar .btn-primary,
+  .session-strip .btn {
+    width: 100%;
+  }
+  #settingsModal.is-security-tab .modal-footer {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 8px;
+  }
+  #settingsModal.is-security-tab .modal-footer .sec-footer-close {
+    width: 100%;
+  }
+}
+
 </style>
 </head>
 <body>
@@ -11252,10 +11655,15 @@ main.container {
           账号与云盘
           <span class="dirty-dot" id="setupNeedDot"></span>
         </button>
-        <button type="button" class="btn btn-sm" id="btnOpenSettings" title="定时自动停止、重试退避、保活频率与 Webhook 通知">
+        <button type="button" class="btn btn-sm" id="btnOpenSettings" title="定时自动停止、重试退避、保活频率、通知与安全密钥">
           <svg class="icon" viewBox="0 0 24 24"><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/></svg>
           设置
           <span class="dirty-dot" id="settingsDirtyDot"></span>
+          <span class="sec-warn-dot" id="settingsSecDot" title="仍在使用初始默认密码，请前往「安全与密钥」修改"></span>
+        </button>
+        <button type="button" class="btn btn-sm" id="btnConsoleLogout" style="display:none;" title="退出当前管理员登录态">
+          <svg class="icon" viewBox="0 0 24 24"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></svg>
+          <span class="top-btn-txt">退出登录</span>
         </button>
 
         <span class="top-ctrl-divider" aria-hidden="true"></span>
@@ -11338,6 +11746,14 @@ main.container {
             <button type="button" class="btn btn-sm mobile-only-inline" id="btnMobileMenuSettings">
               <svg class="menu-ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.01a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.01a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z"/></svg>
               <span class="menu-label">高级设置</span>
+            </button>
+            <button type="button" class="btn btn-sm mobile-only-inline" id="btnMobileMenuSecurity">
+              <svg class="menu-ico" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
+              <span class="menu-label">安全与密钥</span>
+            </button>
+            <button type="button" class="btn btn-sm mobile-only-inline" id="btnMobileMenuLogout" style="display:none;">
+              <svg class="menu-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></svg>
+              <span class="menu-label">退出登录</span>
             </button>
           </div>
         </div>
@@ -11516,6 +11932,20 @@ main.container {
                 <span class="ios-mob-row-sub">按账号 CU 止损 · 每日定时 · 双保险保活与灵动岛</span>
               </div>
               <span class="ios-mob-row-trail">设置 ›</span>
+            </button>
+            <button type="button" class="ios-mob-row" id="btnIosPrefSecurity">
+              <div class="ios-mob-row-body">
+                <span class="ios-mob-row-title">管理员安全与 API 密钥管理</span>
+                <span class="ios-mob-row-sub">登录账号密码 · 推理 API_TOKEN · 脚本访问密钥</span>
+              </div>
+              <span class="ios-mob-row-trail" id="iosMobSecTrail">安全 ›</span>
+            </button>
+            <button type="button" class="ios-mob-row" id="btnIosPrefLogout" style="display:none;">
+              <div class="ios-mob-row-body">
+                <span class="ios-mob-row-title" style="color:var(--danger-text);">退出当前管理员登录</span>
+                <span class="ios-mob-row-sub">注销当前浏览器会话并返回登录页</span>
+              </div>
+              <span class="ios-mob-row-trail">退出 ›</span>
             </button>
             <button type="button" class="ios-mob-row" id="btnIosPrefSetupColab">
               <div class="ios-mob-row-body">
@@ -12079,6 +12509,7 @@ main.container {
         <button type="button" class="modal-tab-btn" data-pane="paneKeepalive" role="tab" aria-selected="false"><svg class="icon" viewBox="0 0 24 24"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg><span>保活与胶囊</span></button>
         <button type="button" class="modal-tab-btn" data-pane="paneRetry" role="tab" aria-selected="false"><svg class="icon" viewBox="0 0 24 24"><path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/><path d="M16 16h5v5"/></svg><span>抢卡与容错</span></button>
         <button type="button" class="modal-tab-btn" data-pane="paneNotify" role="tab" aria-selected="false"><svg class="icon" viewBox="0 0 24 24"><path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/></svg><span>通知与更新</span></button>
+        <button type="button" class="modal-tab-btn" data-pane="paneSecurity" role="tab" aria-selected="false"><svg class="icon" viewBox="0 0 24 24"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg><span>安全与密钥</span><span class="tab-dot-warn" id="secTabWarnDot" title="仍在使用默认密码"></span></button>
       </div>
       <div class="modal-body">
         <!-- Tab 1: 定时与预算（CU 止损 + 停止策略 + 每日开抢） -->
@@ -12403,6 +12834,231 @@ main.container {
             </label>
           </div>
         </div>
+
+        <!-- Tab 5: 安全与密钥 -->
+        <div class="tab-pane" id="paneSecurity">
+          <!-- 顶部安全态速览 -->
+          <div class="settings-live-strip sec-live-strip">
+            <div>
+              <div class="settings-live-k">当前登录账号</div>
+              <div class="settings-live-v mono">
+                <span id="secLiveUserVal">admin</span>
+                <span class="pill warn" id="secLiveDefaultBadge" style="display:none;">初始密码</span>
+                <span class="pill ok" id="secLiveCustomBadge" style="display:none;">已加固</span>
+                <span class="pill" id="secLiveDisabledBadge" style="display:none;">未开登录门禁</span>
+              </div>
+            </div>
+            <div>
+              <div class="settings-live-k">当前会话状态</div>
+              <div class="settings-live-v mono">
+                <span id="secLiveSessionVal">读取中…</span>
+              </div>
+            </div>
+            <div>
+              <div class="settings-live-k">推理网关 API 密钥</div>
+              <div class="settings-live-v">
+                <span class="pill" id="secLiveGatewayBadge">检测中</span>
+                <span class="mono" id="secLiveGatewaySource" style="font-size:11px;color:var(--dim);">--</span>
+              </div>
+            </div>
+          </div>
+
+          <!-- 默认密码未修改提醒（仅当 using_default_password=true 显示） -->
+          <div class="sec-warn-banner" id="secDefaultWarnBanner" role="alert">
+            <svg class="icon" style="margin-top:2px;" viewBox="0 0 24 24"><path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>
+            <div>
+              <strong>当前仍在使用默认账号密码：</strong>为防止公网 VPS 控制台被暴力猜解，请立即在下方更新登录密码（保存后自动以 <span class="mono">scrypt</span> 哈希写入配置文件并吊销旧会话）。
+            </div>
+          </div>
+
+          <!-- 卡片 1：管理员账号与登录密码修改 -->
+          <div class="settings-group-card is-sec">
+            <div class="sec-group-head-col">
+              <div class="sec-group-head-row">
+                <div class="settings-group-title">
+                  <svg class="icon" viewBox="0 0 24 24"><path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></svg>
+                  <span>管理员账号与登录密码</span>
+                </div>
+                <span class="pill accent">立即生效</span>
+              </div>
+              <div class="settings-group-sub">支持单独修改账号、单独修改密码或同时更新；变更需验证当前密码并原子写入 <code>console_auth.json</code>（0600）。</div>
+            </div>
+
+            <form id="secCredForm" novalidate style="display:flex;flex-direction:column;gap:10px;">
+              <div class="settings-grid-2">
+                <div class="form-group">
+                  <label class="form-label" for="secUsername">管理员账号</label>
+                  <input class="form-control mono" id="secUsername" type="text" autocomplete="username" autocapitalize="none" spellcheck="false" value="admin" placeholder="3~32 位字母/数字/._-">
+                  <span class="form-helper">允许字母、数字、点、短横线与下划线</span>
+                </div>
+                <div class="form-group">
+                  <label class="form-label" for="secCurrentPass">当前登录密码（安全验证必填）</label>
+                  <div class="sec-input-box">
+                    <input class="form-control has-right" id="secCurrentPass" type="password" autocomplete="current-password" placeholder="请输入当前密码确认身份">
+                    <button type="button" class="sec-eye-btn" data-sec-eye="secCurrentPass" aria-label="显示或隐藏当前密码" title="显示密码">
+                      <svg class="icon" viewBox="0 0 24 24"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
+                    </button>
+                  </div>
+                  <span class="form-helper">防止无人值守浏览器被他人篡改凭据</span>
+                </div>
+              </div>
+
+              <div class="settings-grid-2">
+                <div class="form-group">
+                  <div class="sec-form-label-row">
+                    <label class="form-label" for="secNewPass">新登录密码</label>
+                    <button type="button" class="sec-link-action" id="btnSecGenPass">随机生成强密码</button>
+                  </div>
+                  <div class="sec-input-box">
+                    <input class="form-control has-right" id="secNewPass" type="password" autocomplete="new-password" placeholder="建议 ≥ 12 位，含大小写与数字">
+                    <button type="button" class="sec-eye-btn" data-sec-eye="secNewPass" aria-label="显示或隐藏新密码" title="显示密码">
+                      <svg class="icon" viewBox="0 0 24 24"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
+                    </button>
+                  </div>
+                  <div class="sec-strength-row">
+                    <div class="sec-strength-bars" id="secStrengthBars">
+                      <div class="sec-strength-seg"></div>
+                      <div class="sec-strength-seg"></div>
+                      <div class="sec-strength-seg"></div>
+                      <div class="sec-strength-seg"></div>
+                    </div>
+                    <span class="sec-strength-txt" id="secStrengthTxt">留空表示保持原密码不变</span>
+                  </div>
+                </div>
+
+                <div class="form-group">
+                  <label class="form-label" for="secConfirmPass">确认新密码</label>
+                  <div class="sec-input-box">
+                    <input class="form-control has-right" id="secConfirmPass" type="password" autocomplete="new-password" placeholder="再次输入新密码">
+                    <button type="button" class="sec-eye-btn" data-sec-eye="secConfirmPass" aria-label="显示或隐藏确认密码" title="显示密码">
+                      <svg class="icon" viewBox="0 0 24 24"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
+                    </button>
+                  </div>
+                  <span class="form-helper" id="secMatchHint">修改密码后将自动签发全新安全会话</span>
+                </div>
+              </div>
+
+              <label class="checkbox-row">
+                <input type="checkbox" id="secRevokeOthers" checked>
+                <span>保存后自动吊销其他设备上的历史登录会话（推荐）</span>
+              </label>
+
+              <div class="sec-card-action-bar">
+                <div class="sec-inline-toast" id="secCredToast" role="status"></div>
+                <div style="display:flex;align-items:center;gap:8px;margin-left:auto;">
+                  <button type="submit" class="btn btn-primary btn-sm" id="btnSecSaveCred">
+                    <svg class="icon" viewBox="0 0 24 24"><path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"/><polyline points="17 21 17 13 7 13 7 21"/></svg>
+                    更新账号与密码
+                  </button>
+                </div>
+              </div>
+            </form>
+          </div>
+
+          <!-- 卡片 2：API 密钥获取与轮换 -->
+          <div class="settings-group-card is-key">
+            <div class="sec-group-head-col">
+              <div class="sec-group-head-row">
+                <div class="settings-group-title">
+                  <svg class="icon" viewBox="0 0 24 24"><path d="M21 2l-2 2m-7.61 7.61a5.5 5.5 0 1 1-7.778 7.778 5.5 5.5 0 0 1 7.777-7.777zm0 0L15.5 7.5m0 0l3 3L22 7l-3-3m-3.5 3.5L19 4"/></svg>
+                  <span>API 密钥获取与管理</span>
+                </div>
+                <span class="pill ok">热同步免重启</span>
+              </div>
+              <div class="settings-group-sub">一键查看、复制或轮换推理接口密钥（<code>/v1/*</code>）及控制台自动化密钥（<code>/api/*</code>），默认掩码防肩窥。</div>
+            </div>
+
+            <!-- 2A: 模型推理网关 API_TOKEN -->
+            <div class="key-panel">
+              <div class="key-panel-top">
+                <div class="key-panel-label">
+                  <span class="key-title-text">模型推理 API 密钥</span>
+                  <code>API_TOKEN</code>
+                  <span class="pill" id="secGatewaySourcePill">来源: --</span>
+                </div>
+                <span class="form-helper">用于 OpenAI / Anthropic / 绘图视频客户端调用 <code>/v1/*</code></span>
+              </div>
+
+              <div class="key-display-row">
+                <div class="key-value-box">
+                  <span class="key-value-text" id="secGatewayKeyText">读取中…</span>
+                  <button type="button" class="key-eye-toggle" id="btnSecToggleGatewayKey" aria-label="显示或隐藏完整 API 密钥" title="显示完整密钥">
+                    <svg class="icon" id="secGatewayEyeIcon" viewBox="0 0 24 24"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
+                  </button>
+                </div>
+                <div class="key-btn-group">
+                  <button type="button" class="btn btn-sm btn-ok" id="btnSecCopyGatewayKey">复制密钥</button>
+                  <button type="button" class="btn btn-sm btn-warn" id="btnSecAskRotateKey">轮换新密钥</button>
+                </div>
+              </div>
+
+              <div class="form-helper" id="secGatewayEnvHint" style="display:none;color:var(--warn-text);">
+                当前 <code>API_TOKEN</code> 由只读环境变量托管，无法在网页中直接轮换，请在宿主机或容器环境变量中修改后重启服务。
+              </div>
+
+              <!-- 轮换二次确认条 -->
+              <div class="rotate-confirm-bar" id="secRotateConfirmBar">
+                <span>轮换后旧 <code>API_TOKEN</code> 将立即失效，需同步更新外部 AI 客户端配置。确认重新生成？</span>
+                <div style="display:flex;gap:6px;">
+                  <button type="button" class="btn btn-sm" id="btnSecCancelRotate">取消</button>
+                  <button type="button" class="btn btn-sm btn-danger" id="btnSecDoRotate">确认轮换</button>
+                </div>
+              </div>
+
+              <div class="key-meta-row">
+                <div class="key-endpoint-wrap">
+                  <span style="white-space:nowrap;">统一 Base URL：</span>
+                  <span class="endpoint-chip" id="secBaseUrlChip">http://127.0.0.1:18080/v1</span>
+                </div>
+                <div class="key-btn-group">
+                  <button type="button" class="btn btn-sm" id="btnSecCopyBaseUrl">复制地址</button>
+                  <button type="button" class="btn btn-sm" id="btnSecCopyCurl">复制 curl</button>
+                </div>
+              </div>
+            </div>
+
+            <!-- 2B: 控制台自动化访问密钥（PAT） -->
+            <div class="key-panel">
+              <div class="key-panel-top">
+                <div class="key-panel-label">
+                  <span class="key-title-text">控制台脚本密钥</span>
+                  <code>/api/*</code>
+                  <span class="pill purple" id="secPatStatusPill">未启用</span>
+                  <span class="pill accent" id="secPatEnvPill" style="display:none;">环境变量令牌已启用</span>
+                </div>
+              </div>
+              <div class="form-helper" id="secPatDesc">供监控脚本或 CI 通过 <code>Authorization: Bearer &lt;token&gt;</code> 免浏览器登录调用控制台接口；服务端仅存不可逆哈希，生成时仅展示一次。</div>
+
+              <div class="pat-once-box" id="secPatOnceBox">
+                <div style="font-size:11.5px;line-height:1.45;">
+                  <strong>新脚本密钥已生成</strong>（仅展示这一次，关闭弹窗或切换页面后不可再查看）
+                </div>
+                <div class="key-display-row">
+                  <div class="key-value-box">
+                    <span class="key-value-text" id="secPatValueText">cgc_pat_••••••••••••••••••••</span>
+                    <button type="button" class="key-eye-toggle" id="btnSecTogglePatKey" aria-label="显示或隐藏脚本密钥" title="显示脚本密钥">
+                      <svg class="icon" id="secPatEyeIcon" viewBox="0 0 24 24"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
+                    </button>
+                  </div>
+                  <div class="key-btn-group single-btn">
+                    <button type="button" class="btn btn-sm btn-ok" id="btnSecCopyPat">复制脚本密钥</button>
+                  </div>
+                </div>
+              </div>
+
+              <div class="pat-actions-row">
+                <button type="button" class="btn btn-sm" id="btnSecGenPat">生成脚本密钥</button>
+                <button type="button" class="btn btn-sm btn-danger" id="btnSecRevokePat" style="display:none;">吊销密钥</button>
+              </div>
+            </div>
+          </div>
+
+          <!-- 卡片 3：会话与配置文件治理底条 -->
+          <div class="session-strip">
+            <div>凭据：<code id="secConfigPathVal">credentials/console_auth.json</code>（0600）· <span id="secRateLimitVal">连错 5 次锁定 15 分钟</span></div>
+            <button type="button" class="btn btn-sm btn-danger" id="btnSecLogoutAll">注销全部设备会话</button>
+          </div>
+        </div>
       </div>
       <div class="modal-dirty-confirm" id="settingsDirtyConfirmBar" role="alert">
         <span>检测到未保存的高级设置改动，确定直接放弃吗？</span>
@@ -12413,9 +13069,11 @@ main.container {
         </div>
       </div>
       <div class="modal-footer">
-        <button type="button" class="btn btn-ghost" data-close-modal="settingsModal">取消</button>
-        <button type="button" class="btn btn-warn" id="btnSettingsSaveRestart" style="display:none;">保存并重启生效</button>
-        <button type="button" class="btn btn-primary" id="btnSettingsSave">保存高级设置</button>
+        <span class="sec-footer-note" id="settingsSecFooterNote">安全与密钥变更独立实时生效，无需点击下方通用保存</span>
+        <button type="button" class="btn sec-footer-close" id="btnSettingsSecClose" data-close-modal="settingsModal">关闭设置</button>
+        <button type="button" class="btn btn-ghost sec-std-footer-btn" data-close-modal="settingsModal">取消</button>
+        <button type="button" class="btn btn-warn sec-std-footer-btn" id="btnSettingsSaveRestart" style="display:none;">保存并重启生效</button>
+        <button type="button" class="btn btn-primary sec-std-footer-btn" id="btnSettingsSave">保存高级设置</button>
       </div>
     </div>
   </div>
@@ -13718,6 +14376,15 @@ const App = {
   lastMaintenanceSnapshot: null,
   updatePollTimer: 0,
   updateRestartWatchTimer: 0,
+  consoleAuth: {
+    loaded: false,
+    enabled: false,
+    username: "admin",
+    usingDefaultPassword: false,
+    sessionExpiresAt: 0,
+    configPath: "credentials/console_auth.json",
+    rateLimit: { max_failures: 5, lockout_min: 15 },
+  },
   endpoint: {
     base_url: `http://${window.location.hostname || "127.0.0.1"}:18080`,
     display_host: window.location.hostname || "127.0.0.1",
@@ -15564,15 +16231,34 @@ async function apiFetchRaw(path, options = {}) {
   const { _authRetried, ...fetchOpts } = options;
   const headers = getAuthHeaders({ ...(fetchOpts.headers || {}) });
   const resp = await fetch(path, { ...fetchOpts, headers });
-  if (resp.status === 401 && !_authRetried && !window.__authPromptActive && !window.__authPromptDeclined) {
-    window.__authPromptActive = true;
-    const entered = window.prompt("控制台已开启访问令牌认证，请输入 COLAB_CONSOLE_AUTH_TOKEN：");
-    window.__authPromptActive = false;
-    if (entered && entered.trim()) {
-      persistConsoleToken(entered.trim());
-      return apiFetchRaw(path, { ...fetchOpts, _authRetried: true });
+  if (resp.status === 401 && !String(path || "").startsWith("/api/auth/login")) {
+    if (window.__authRedirecting) return resp;
+    if (App.consoleAuth && App.consoleAuth.enabled === true) {
+      window.__authRedirecting = true;
+      window.location.replace("/login");
+      return resp;
     }
-    window.__authPromptDeclined = true;
+    if (!App.consoleAuth?.loaded) {
+      try {
+        const peek = await resp.clone().json().catch(() => ({}));
+        if (peek && (peek.login_required === true || peek.auth_mode === "session")) {
+          App.consoleAuth.enabled = true;
+          window.__authRedirecting = true;
+          window.location.replace("/login");
+          return resp;
+        }
+      } catch (_) {}
+    }
+    if (!_authRetried && !window.__authPromptActive && !window.__authPromptDeclined) {
+      window.__authPromptActive = true;
+      const entered = window.prompt("控制台已开启访问令牌认证，请输入 COLAB_CONSOLE_AUTH_TOKEN：");
+      window.__authPromptActive = false;
+      if (entered && entered.trim()) {
+        persistConsoleToken(entered.trim());
+        return apiFetchRaw(path, { ...fetchOpts, _authRetried: true });
+      }
+      window.__authPromptDeclined = true;
+    }
   }
   return resp;
 }
@@ -22262,6 +22948,7 @@ function closeModal(id, forceClose = false) {
     document.getElementById("settingsModal")?.classList.remove("is-dirty-confirming");
     document.getElementById("settingsDirtyConfirmBar")?.classList.remove("show");
     document.getElementById("settingsDirtyDot")?.classList.toggle("show", Boolean(App.configDirty));
+    if (typeof window.__clearSecuritySensitiveMemory === "function") window.__clearSecuritySensitiveMemory();
   }
   if (id === "stopConfirmModal") App.pendingStopTarget = null;
   if (id === "credClearConfirmModal") App.pendingCredClear = null;
@@ -22270,6 +22957,92 @@ function closeModal(id, forceClose = false) {
   if (id === "tokenUsageWorkbenchModal") {
     if (typeof window.__tuwOnModalClose === "function") window.__tuwOnModalClose();
   }
+}
+
+/* ===== 安全与密钥顶层纯函数（供 Node vm 离线契约单测直接提取） ===== */
+function validateConsoleUsername(username) {
+  return /^[a-zA-Z0-9._-]{3,32}$/.test(String(username || "").trim());
+}
+
+function evaluatePasswordStrength(val) {
+  const s = String(val || "");
+  const length = s.length;
+  if (!length) {
+    return { score: 0, cls: "", label: "留空表示保持原密码不变", length: 0 };
+  }
+  let score = 0;
+  if (length >= 8) score++;
+  if (length >= 12) score++;
+  if (/[a-z]/.test(s) && /[A-Z]/.test(s)) score++;
+  if (/\d/.test(s) && /[^A-Za-z0-9]/.test(s)) score++;
+  const cls = score <= 1 ? "s-weak" : (score <= 2 ? "s-med" : "s-ok");
+  const labels = ["密码过弱", "偏弱（建议 ≥ 10 位）", "强度：中等", "强度：良好", "强度：高（推荐）"];
+  return { score, cls, label: `${labels[score]} · ${length} 字符`, length };
+}
+
+function maskSecretKeyDisplay(secret, prefixLen = 9) {
+  const raw = String(secret || "").trim();
+  const p = Number(prefixLen) || 9;
+  if (!raw) return "未配置";
+  if (raw.length < p + 5) return "••••••••••••";
+  return `${raw.slice(0, p)}••••••••••••••••••••${raw.slice(-4)}`;
+}
+
+function formatAuthCountdown(sec) {
+  const total = Math.max(0, Math.ceil(Number(sec) || 0));
+  const mm = Math.floor(total / 60);
+  const ss = total % 60;
+  return `${String(mm).padStart(2, "0")}:${String(ss).padStart(2, "0")}`;
+}
+
+function formatSessionRemaining(expiresAtEpoch, nowEpoch) {
+  const exp = Number(expiresAtEpoch || 0);
+  if (!Number.isFinite(exp) || exp <= 0) return "长期 / 令牌会话";
+  const now = Number.isFinite(Number(nowEpoch)) ? Number(nowEpoch) : Math.floor(Date.now() / 1000);
+  const diff = Math.max(0, Math.floor(exp - now));
+  if (diff <= 60) return "即将过期";
+  const days = Math.floor(diff / 86400);
+  const hours = Math.floor((diff % 86400) / 3600);
+  const mins = Math.floor((diff % 3600) / 60);
+  if (days > 0) return `有效 · 剩 ${days}天${hours}时`;
+  if (hours > 0) return `有效 · 剩 ${hours}时${mins}分`;
+  return `有效 · 剩 ${mins}分`;
+}
+
+function generateStrongPassword(length = 16) {
+  const targetLen = Math.max(12, Math.min(64, Number(length) || 16));
+  const groups = [
+    "ABCDEFGHJKLMNPQRSTUVWXYZ",
+    "abcdefghijkmnopqrstuvwxyz",
+    "23456789",
+    "!@#$%&*_-",
+  ];
+  const all = groups.join("");
+  const pickIdx = max => {
+    if (typeof crypto !== "undefined" && crypto.getRandomValues) {
+      const buf = new Uint32Array(1);
+      crypto.getRandomValues(buf);
+      return buf[0] % max;
+    }
+    return Math.floor(Math.random() * max);
+  };
+  const chars = groups.map(g => g[pickIdx(g.length)]);
+  while (chars.length < targetLen) {
+    chars.push(all[pickIdx(all.length)]);
+  }
+  for (let i = chars.length - 1; i > 0; i--) {
+    const j = pickIdx(i + 1);
+    const tmp = chars[i];
+    chars[i] = chars[j];
+    chars[j] = tmp;
+  }
+  return chars.join("");
+}
+
+function buildGatewayCurlSnippet(baseUrl, apiKey) {
+  const cleanBase = String(baseUrl || "http://127.0.0.1:18080/v1").replace(/\/+$/, "");
+  const tok = String(apiKey || "").trim() || "$API_TOKEN";
+  return `curl ${cleanBase}/models -H "Authorization: Bearer ${tok}"`;
 }
 
 /* ===== AI 用量与缓存观测台顶层纯函数（供 Node vm 离线契约单测直接提取） ===== */
@@ -23642,10 +24415,11 @@ document.addEventListener("DOMContentLoaded", () => {
     }
   });
 
-  // 高级设置弹窗脏检测与轻确认条绑定
+  // 高级设置弹窗脏检测与轻确认条绑定（安全与密钥 Tab 独立实时提交，不污染 settingsModalDirty）
   const settingsModalEl = document.getElementById("settingsModal");
-  const checkSettingsDirty = () => {
+  const checkSettingsDirty = ev => {
     if (!settingsModalEl || !settingsModalEl.classList.contains("open")) return;
+    if (ev && ev.target && ev.target.closest && ev.target.closest("#paneSecurity")) return;
     const curSnap = JSON.stringify(collectSettingsModal());
     App.settingsModalDirty = curSnap !== App.settingsInitialSnapshot;
     document.getElementById("settingsDirtyDot")?.classList.toggle("show", Boolean(App.configDirty || App.settingsModalDirty));
@@ -23661,7 +24435,7 @@ document.addEventListener("DOMContentLoaded", () => {
   document.getElementById("btnSettingsDiscardClose")?.addEventListener("click", () => closeModal("settingsModal", true));
   document.getElementById("btnSettingsSaveAndClose")?.addEventListener("click", () => document.getElementById("btnSettingsSave")?.click());
 
-  // 首屏并行拉取状态与云盘目录，彻底打平原先 4 级串行瀑布
+  // 首屏并行拉取状态与云盘目录
   Promise.all([syncStatus(), loadCatalog(false)]);
   schedulePollTimers();
 
@@ -23741,6 +24515,14 @@ document.addEventListener("DOMContentLoaded", () => {
   document.getElementById("btnMobileMenuSettings")?.addEventListener("click", () => {
     closeMoreMenu();
     document.getElementById("btnOpenSettings")?.click();
+  });
+  document.getElementById("btnMobileMenuSecurity")?.addEventListener("click", () => {
+    closeMoreMenu();
+    if (typeof window.openSecuritySettingsTab === "function") window.openSecuritySettingsTab();
+  });
+  document.getElementById("btnMobileMenuLogout")?.addEventListener("click", () => {
+    closeMoreMenu();
+    if (typeof window.__performConsoleLogout === "function") window.__performConsoleLogout();
   });
   document.getElementById("btnCloseConfigDrawer")?.addEventListener("click", closeConfigDrawer);
   document.getElementById("configDrawerBackdrop")?.addEventListener("click", ev => {
@@ -23891,6 +24673,12 @@ document.addEventListener("DOMContentLoaded", () => {
     ev.currentTarget.textContent = next ? "收起示例" : "curl 示例";
   });
   document.getElementById("btnIosPrefPolicies")?.addEventListener("click", () => openStopSettingsTab(""));
+  document.getElementById("btnIosPrefSecurity")?.addEventListener("click", () => {
+    if (typeof window.openSecuritySettingsTab === "function") window.openSecuritySettingsTab();
+  });
+  document.getElementById("btnIosPrefLogout")?.addEventListener("click", () => {
+    if (typeof window.__performConsoleLogout === "function") window.__performConsoleLogout();
+  });
   document.getElementById("btnIosPrefSetupColab")?.addEventListener("click", () => openSetupModal("setupPaneColab"));
   document.getElementById("btnIosPrefSetupDrive")?.addEventListener("click", () => openSetupModal("setupPaneDrive"));
   document.querySelectorAll("#iosMobThemeSeg [data-ios-theme-pref]").forEach(btn => {
@@ -25065,16 +25853,31 @@ document.addEventListener("DOMContentLoaded", () => {
   document.getElementById("heroKeepalivePill").onclick = () => {
     openLogsWithFilter("keepalive", "all", { expand: false, scroll: true });
   };
+  const switchSettingsTab = paneId => {
+    const targetPane = paneId || "paneStop";
+    const modal = document.getElementById("settingsModal");
+    document.querySelectorAll("#settingsTabs .modal-tab-btn").forEach(b => {
+      const active = b.dataset.pane === targetPane;
+      b.classList.toggle("active", active);
+      b.setAttribute("aria-selected", String(active));
+    });
+    document.querySelectorAll("#settingsModal .tab-pane").forEach(p => {
+      p.classList.toggle("active", p.id === targetPane);
+    });
+    modal?.classList.toggle("is-security-tab", targetPane === "paneSecurity");
+    if (targetPane === "paneSecurity") {
+      if (typeof window.__refreshSecurityTabData === "function") window.__refreshSecurityTabData();
+    } else {
+      if (typeof window.__clearSecuritySensitiveMemory === "function") window.__clearSecuritySensitiveMemory();
+    }
+  };
+  window.switchSettingsTab = switchSettingsTab;
+
   window.openStopSettingsTab = (focusAccountId = "") => {
     App.focusPolicyAccountId = String(focusAccountId || "").trim().toLowerCase();
     fillSettingsModal();
     refreshNotifyPermHint();
-    document.querySelectorAll("#settingsTabs .modal-tab-btn").forEach(b => {
-      const active = b.dataset.pane === "paneStop";
-      b.classList.toggle("active", active);
-      b.setAttribute("aria-selected", String(active));
-    });
-    document.querySelectorAll("#settingsModal .tab-pane").forEach(p => p.classList.toggle("active", p.id === "paneStop"));
+    switchSettingsTab("paneStop");
     openModal("settingsModal");
     if (App.focusPolicyAccountId) {
       requestAnimationFrame(() => {
@@ -25082,6 +25885,13 @@ document.addEventListener("DOMContentLoaded", () => {
         card?.scrollIntoView({ behavior: "smooth", block: "center" });
       });
     }
+  };
+  window.openSecuritySettingsTab = () => {
+    App.focusPolicyAccountId = "";
+    fillSettingsModal();
+    refreshNotifyPermHint();
+    openModal("settingsModal");
+    switchSettingsTab("paneSecurity");
   };
   document.getElementById("autoStartPill").onclick = () => window.openStopSettingsTab("");
   document.getElementById("cockpitStopPill").onclick = () => window.openStopSettingsTab("");
@@ -25093,11 +25903,20 @@ document.addEventListener("DOMContentLoaded", () => {
   ["cfgAutoStartHour", "cfgAutoStartMinute"].forEach(id => {
     document.getElementById(id)?.addEventListener("change", refreshSettingsPerAccountRiskBanners);
   });
-  document.getElementById("btnOpenSettings").onclick = () => {
+  document.getElementById("btnOpenSettings").onclick = ev => {
     App.focusPolicyAccountId = "";
     fillSettingsModal();
     refreshNotifyPermHint();
     openModal("settingsModal");
+    if (ev?.target?.id === "settingsSecDot" || App.consoleAuth?.usingDefaultPassword) {
+      // 默认密码未修改且点击提示点，直接切到安全与密钥；否则保持当前选中 Tab 同步状态
+      if (ev?.target?.id === "settingsSecDot") {
+        switchSettingsTab("paneSecurity");
+        return;
+      }
+    }
+    const activeTab = document.querySelector("#settingsTabs .modal-tab-btn.active")?.dataset?.pane || "paneStop";
+    switchSettingsTab(activeTab);
   };
   document.getElementById("btnTestTone").onclick = () => {
     playAlertTone("acquired", true);
@@ -25119,14 +25938,637 @@ document.addEventListener("DOMContentLoaded", () => {
   document.getElementById("cfgStopMode").onchange = toggleStopFields;
   document.getElementById("cfgInjectStreamUsage")?.addEventListener("change", toggleStopFields);
   document.querySelectorAll("#settingsTabs .modal-tab-btn").forEach(btn => {
-    btn.onclick = () => {
-      document.querySelectorAll("#settingsTabs .modal-tab-btn").forEach(b => {
-        const active = b === btn;
-        b.classList.toggle("active", active);
-        b.setAttribute("aria-selected", String(active));
+    btn.onclick = () => switchSettingsTab(btn.dataset.pane || "paneStop");
+  });
+
+  // ===== 后台设置「安全与密钥」模块 + 顶栏退出登录 =====
+  const SEC_EYE_OPEN_SVG = '<path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/>';
+  const SEC_EYE_OFF_SVG = '<path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19m-6.72-1.07a3 3 0 1 1-4.24-4.24"/><line x1="1" y1="1" x2="23" y2="23"/>';
+
+  const SecKeyState = {
+    gatewayConfigured: false,
+    gatewaySource: "none",
+    gatewayRotatable: false,
+    gatewayMasked: "",
+    gatewayPlain: "",
+    gatewayRevealed: false,
+    gatewayBasePath: "/v1",
+    patEnabled: false,
+    patPrefix: "",
+    patCreatedAt: 0,
+    patEnvActive: false,
+    patOncePlain: "",
+    patRevealed: false,
+    logoutAllArmed: false,
+  };
+
+  function getResolvedGatewayBaseUrl() {
+    const ep = typeof resolveDisplayEndpoint === "function" ? resolveDisplayEndpoint(App.endpoint || {}) : {};
+    const originBase = String(ep.base_url || window.location.origin || "http://127.0.0.1:18080").replace(/\/+$/, "");
+    const suffix = String(SecKeyState.gatewayBasePath || "/v1").startsWith("/")
+      ? String(SecKeyState.gatewayBasePath || "/v1")
+      : `/${SecKeyState.gatewayBasePath}`;
+    return `${originBase}${suffix}`;
+  }
+
+  function showSecCredToast(kind, msg) {
+    const el = document.getElementById("secCredToast");
+    if (!el) return;
+    if (!msg) {
+      el.className = "sec-inline-toast";
+      el.textContent = "";
+      return;
+    }
+    el.className = `sec-inline-toast show ${kind === "danger" ? "danger" : "ok"}`;
+    el.textContent = msg;
+  }
+
+  function syncSecEyeIcon(btnEl, svgEl, revealed, showTitle, hideTitle) {
+    if (svgEl) svgEl.innerHTML = revealed ? SEC_EYE_OFF_SVG : SEC_EYE_OPEN_SVG;
+    if (btnEl) btnEl.title = revealed ? hideTitle : showTitle;
+  }
+
+  function clearSecuritySensitiveMemory() {
+    SecKeyState.gatewayPlain = "";
+    SecKeyState.gatewayRevealed = false;
+    SecKeyState.patOncePlain = "";
+    SecKeyState.patRevealed = false;
+    SecKeyState.logoutAllArmed = false;
+    document.getElementById("secRotateConfirmBar")?.classList.remove("show");
+    document.getElementById("secPatOnceBox")?.classList.remove("show");
+    const btnLogoutAll = document.getElementById("btnSecLogoutAll");
+    if (btnLogoutAll) btnLogoutAll.textContent = "注销全部设备会话";
+    ["secCurrentPass", "secNewPass", "secConfirmPass"].forEach(id => {
+      const inp = document.getElementById(id);
+      if (inp) {
+        inp.value = "";
+        inp.type = "password";
+      }
+      const eyeBtn = document.querySelector(`[data-sec-eye="${id}"]`);
+      if (eyeBtn) syncSecEyeIcon(eyeBtn, eyeBtn.querySelector("svg"), false, "显示密码", "隐藏密码");
+    });
+    renderSecPasswordStrength("");
+    renderSecGatewayKeyUi();
+    renderSecPatUi();
+  }
+  window.__clearSecuritySensitiveMemory = clearSecuritySensitiveMemory;
+
+  function renderConsoleAuthIndicators() {
+    const auth = App.consoleAuth || {};
+    const enabled = Boolean(auth.enabled);
+    const isDefault = Boolean(enabled && auth.usingDefaultPassword);
+
+    const btnLogout = document.getElementById("btnConsoleLogout");
+    if (btnLogout) btnLogout.style.display = enabled ? "" : "none";
+    const mobMenuLogout = document.getElementById("btnMobileMenuLogout");
+    if (mobMenuLogout) mobMenuLogout.style.display = enabled ? "" : "none";
+    const iosMobLogout = document.getElementById("btnIosPrefLogout");
+    if (iosMobLogout) iosMobLogout.style.display = enabled ? "" : "none";
+
+    document.getElementById("settingsSecDot")?.classList.toggle("show", isDefault);
+    document.getElementById("secTabWarnDot")?.classList.toggle("show", isDefault);
+    const iosTrail = document.getElementById("iosMobSecTrail");
+    if (iosTrail) iosTrail.textContent = isDefault ? "待改密 ›" : "安全 ›";
+
+    const userEl = document.getElementById("secLiveUserVal");
+    if (userEl) userEl.textContent = auth.username || "admin";
+    const defBadge = document.getElementById("secLiveDefaultBadge");
+    if (defBadge) defBadge.style.display = isDefault ? "inline-flex" : "none";
+    const customBadge = document.getElementById("secLiveCustomBadge");
+    if (customBadge) customBadge.style.display = (enabled && !isDefault) ? "inline-flex" : "none";
+    const disBadge = document.getElementById("secLiveDisabledBadge");
+    if (disBadge) disBadge.style.display = (!enabled && auth.loaded) ? "inline-flex" : "none";
+
+    document.getElementById("secDefaultWarnBanner")?.classList.toggle("show", isDefault);
+
+    const sessEl = document.getElementById("secLiveSessionVal");
+    if (sessEl) {
+      if (!auth.loaded) sessEl.textContent = "读取中…";
+      else if (!enabled) sessEl.textContent = "门禁已关闭";
+      else sessEl.textContent = formatSessionRemaining(auth.sessionExpiresAt);
+    }
+
+    const userInput = document.getElementById("secUsername");
+    if (userInput && document.activeElement !== userInput && auth.username) {
+      userInput.value = auth.username;
+    }
+
+    const authDisabled = Boolean(auth.loaded && !enabled);
+    const credForm = document.getElementById("secCredForm");
+    if (credForm) {
+      credForm.querySelectorAll("input, button[type='submit'], #btnSecGenPass").forEach(el => {
+        el.disabled = authDisabled;
       });
-      document.querySelectorAll("#settingsModal .tab-pane").forEach(p => p.classList.toggle("active", p.id === btn.dataset.pane));
-    };
+    }
+    const logoutAllBtn = document.getElementById("btnSecLogoutAll");
+    if (logoutAllBtn) {
+      logoutAllBtn.style.display = authDisabled ? "none" : "";
+      logoutAllBtn.disabled = authDisabled;
+    }
+    const genPatBtn = document.getElementById("btnSecGenPat");
+    const revPatBtn = document.getElementById("btnSecRevokePat");
+    if (genPatBtn) genPatBtn.disabled = authDisabled;
+    if (revPatBtn) revPatBtn.disabled = authDisabled;
+
+    const cfgPathEl = document.getElementById("secConfigPathVal");
+    if (cfgPathEl && auth.configPath) cfgPathEl.textContent = auth.configPath;
+    const rlEl = document.getElementById("secRateLimitVal");
+    if (rlEl && auth.rateLimit) {
+      const mf = Number(auth.rateLimit.max_failures) || 5;
+      const lm = Number(auth.rateLimit.lockout_min) || 15;
+      rlEl.textContent = `连错 ${mf} 次锁定 ${lm} 分钟`;
+    }
+  }
+
+  function renderSecGatewayKeyUi() {
+    const badge = document.getElementById("secLiveGatewayBadge");
+    const srcEl = document.getElementById("secLiveGatewaySource");
+    const srcPill = document.getElementById("secGatewaySourcePill");
+    const keyTxt = document.getElementById("secGatewayKeyText");
+    const eyeBtn = document.getElementById("btnSecToggleGatewayKey");
+    const eyeSvg = document.getElementById("secGatewayEyeIcon");
+    const copyBtn = document.getElementById("btnSecCopyGatewayKey");
+    const rotBtn = document.getElementById("btnSecAskRotateKey");
+    const envHint = document.getElementById("secGatewayEnvHint");
+    const baseChip = document.getElementById("secBaseUrlChip");
+
+    const configured = Boolean(SecKeyState.gatewayConfigured);
+    const source = SecKeyState.gatewaySource || "none";
+    const rotatable = Boolean(SecKeyState.gatewayRotatable);
+
+    if (badge) {
+      badge.textContent = configured ? "已启用" : "未配置";
+      badge.className = `pill ${configured ? "ok" : "warn"}`;
+    }
+    if (srcEl) srcEl.textContent = configured ? source : "未设置";
+    if (srcPill) {
+      srcPill.textContent = configured ? `来源: ${source}` : "来源: 未配置";
+      srcPill.className = `pill ${configured ? (source === "env" ? "warn" : "ok") : "warn"}`;
+    }
+
+    if (keyTxt) {
+      if (!configured) {
+        keyTxt.textContent = "尚未配置 API_TOKEN（点击右侧生成）";
+      } else if (SecKeyState.gatewayRevealed && SecKeyState.gatewayPlain) {
+        keyTxt.textContent = SecKeyState.gatewayPlain;
+      } else {
+        keyTxt.textContent = SecKeyState.gatewayMasked || maskSecretKeyDisplay(SecKeyState.gatewayPlain, 9);
+      }
+    }
+    if (eyeBtn) {
+      eyeBtn.disabled = !configured;
+      eyeBtn.style.opacity = configured ? "" : "0.4";
+      syncSecEyeIcon(eyeBtn, eyeSvg, Boolean(SecKeyState.gatewayRevealed && SecKeyState.gatewayPlain), "显示完整密钥", "隐藏密钥");
+    }
+    if (copyBtn) copyBtn.disabled = !configured;
+    if (rotBtn) {
+      rotBtn.disabled = !rotatable && source === "env";
+      rotBtn.textContent = configured ? "轮换新密钥" : "生成 API 密钥";
+      rotBtn.title = (!rotatable && source === "env")
+        ? "当前密钥由只读环境变量 API_TOKEN 托管，无法网页轮换"
+        : "生成新的强随机 API_TOKEN 并热同步至统一推理网关";
+    }
+    if (envHint) envHint.style.display = (!rotatable && source === "env") ? "block" : "none";
+    if (baseChip) baseChip.textContent = getResolvedGatewayBaseUrl();
+  }
+
+  function renderSecPatUi() {
+    const statusPill = document.getElementById("secPatStatusPill");
+    const envPill = document.getElementById("secPatEnvPill");
+    const onceBox = document.getElementById("secPatOnceBox");
+    const valTxt = document.getElementById("secPatValueText");
+    const eyeBtn = document.getElementById("btnSecTogglePatKey");
+    const eyeSvg = document.getElementById("secPatEyeIcon");
+    const genBtn = document.getElementById("btnSecGenPat");
+    const revBtn = document.getElementById("btnSecRevokePat");
+
+    if (statusPill) {
+      if (SecKeyState.patEnabled) {
+        const prefixHint = SecKeyState.patPrefix ? ` · ${SecKeyState.patPrefix}` : "";
+        statusPill.textContent = `已启用${prefixHint}`;
+        statusPill.className = "pill ok";
+      } else {
+        statusPill.textContent = "未启用";
+        statusPill.className = "pill purple";
+      }
+    }
+    if (envPill) envPill.style.display = SecKeyState.patEnvActive ? "inline-flex" : "none";
+    if (genBtn) genBtn.textContent = SecKeyState.patEnabled ? "重新轮换" : "生成脚本密钥";
+    if (revBtn) revBtn.style.display = SecKeyState.patEnabled ? "inline-flex" : "none";
+
+    const hasOnce = Boolean(SecKeyState.patOncePlain);
+    if (onceBox) onceBox.classList.toggle("show", hasOnce);
+    if (hasOnce && valTxt) {
+      valTxt.textContent = SecKeyState.patRevealed
+        ? SecKeyState.patOncePlain
+        : maskSecretKeyDisplay(SecKeyState.patOncePlain, 8);
+      syncSecEyeIcon(eyeBtn, eyeSvg, SecKeyState.patRevealed, "显示脚本密钥", "隐藏脚本密钥");
+    }
+  }
+
+  function renderSecPasswordStrength(val) {
+    const res = evaluatePasswordStrength(val);
+    document.querySelectorAll("#secStrengthBars .sec-strength-seg").forEach((seg, idx) => {
+      seg.className = "sec-strength-seg" + (idx < res.score ? ` ${res.cls}` : "");
+    });
+    const txtEl = document.getElementById("secStrengthTxt");
+    if (txtEl) txtEl.textContent = res.label;
+  }
+
+  function renderSecMatchHint() {
+    const np = document.getElementById("secNewPass")?.value || "";
+    const cp = document.getElementById("secConfirmPass")?.value || "";
+    const hint = document.getElementById("secMatchHint");
+    if (!hint) return;
+    if (!np && !cp) {
+      hint.textContent = "修改密码后将自动签发全新安全会话";
+      hint.style.color = "";
+    } else if (cp && np !== cp) {
+      hint.textContent = "两次输入的新密码不一致";
+      hint.style.color = "var(--danger-text)";
+    } else if (cp && np === cp) {
+      hint.textContent = "✓ 两次密码输入一致";
+      hint.style.color = "var(--ok-text)";
+    } else {
+      hint.textContent = "请再次输入新密码以确认";
+      hint.style.color = "";
+    }
+  }
+
+  async function loadConsoleAuthMe() {
+    try {
+      const resp = await apiFetchRaw("/api/auth/me", { method: "GET" });
+      if (!resp.ok) return;
+      const data = await resp.json().catch(() => ({}));
+      if (!data || data.ok === false) return;
+      App.consoleAuth = {
+        loaded: true,
+        enabled: Boolean(data.auth_enabled),
+        username: String(data.username || "admin"),
+        usingDefaultPassword: Boolean(data.using_default_password),
+        sessionExpiresAt: Number(data.session_expires_at || 0),
+        configPath: String(data.config_path || "credentials/console_auth.json"),
+        rateLimit: data.rate_limit || { max_failures: 5, lockout_min: 15 },
+      };
+      renderConsoleAuthIndicators();
+    } catch (_) {
+      // 未启用或旧版后端时静默跳过，不干扰主页面
+    }
+  }
+  window.__loadConsoleAuthMe = loadConsoleAuthMe;
+  // 首屏立即拉取管理员登录态，驱动顶栏退出登录按钮与默认密码提醒点
+  loadConsoleAuthMe();
+
+  async function loadSecurityApiKeys(reveal = false) {
+    try {
+      const url = reveal ? "/api/auth/api-keys?reveal=1" : "/api/auth/api-keys";
+      const data = await apiRequest(url, { method: "GET" });
+      const gw = data.gateway || {};
+      const pat = data.console_pat || {};
+      SecKeyState.gatewayConfigured = Boolean(gw.configured);
+      SecKeyState.gatewaySource = String(gw.source || "none");
+      SecKeyState.gatewayRotatable = Boolean(gw.rotatable);
+      SecKeyState.gatewayMasked = String(gw.masked_key || "");
+      SecKeyState.gatewayBasePath = String(gw.base_url_path || "/v1");
+      if (reveal && typeof gw.key === "string") {
+        SecKeyState.gatewayPlain = gw.key;
+      } else if (!reveal) {
+        SecKeyState.gatewayPlain = "";
+        SecKeyState.gatewayRevealed = false;
+      }
+      SecKeyState.patEnabled = Boolean(pat.enabled);
+      SecKeyState.patPrefix = String(pat.prefix || "");
+      SecKeyState.patCreatedAt = Number(pat.created_at || 0);
+      SecKeyState.patEnvActive = Boolean(pat.env_token_active);
+      renderSecGatewayKeyUi();
+      renderSecPatUi();
+      return data;
+    } catch (err) {
+      if (reveal) showToast(`拉取 API 密钥失败：${err.message}`);
+      return null;
+    }
+  }
+
+  async function refreshSecurityTabData() {
+    showSecCredToast("", "");
+    await Promise.all([loadConsoleAuthMe(), loadSecurityApiKeys(false)]);
+    renderConsoleAuthIndicators();
+    renderSecGatewayKeyUi();
+    renderSecPatUi();
+  }
+  window.__refreshSecurityTabData = refreshSecurityTabData;
+
+  async function performConsoleLogout() {
+    try {
+      await fetch("/api/auth/logout", {
+        method: "POST",
+        headers: getAuthHeaders({ "Content-Type": "application/json" }),
+        credentials: "same-origin",
+        body: "{}",
+      });
+    } catch (_) {}
+    try { sessionStorage.removeItem("colab_console_token"); } catch (_) {}
+    try { document.cookie = "colab_console_token=; Path=/; Max-Age=0; SameSite=Lax"; } catch (_) {}
+    window.__authRedirecting = true;
+    window.location.replace("/login");
+  }
+  window.__performConsoleLogout = performConsoleLogout;
+
+  document.getElementById("btnConsoleLogout")?.addEventListener("click", () => performConsoleLogout());
+
+  // 密码输入框内嵌无边框小眼睛显隐
+  document.querySelectorAll("[data-sec-eye]").forEach(btn => {
+    btn.addEventListener("click", () => {
+      const target = document.getElementById(btn.getAttribute("data-sec-eye"));
+      if (!target) return;
+      const show = target.type === "password";
+      target.type = show ? "text" : "password";
+      syncSecEyeIcon(btn, btn.querySelector("svg"), show, "显示密码", "隐藏密码");
+    });
+  });
+
+  // 密码强度与随机生成强密码
+  document.getElementById("secNewPass")?.addEventListener("input", ev => {
+    renderSecPasswordStrength(ev.currentTarget.value);
+    renderSecMatchHint();
+  });
+  document.getElementById("secConfirmPass")?.addEventListener("input", renderSecMatchHint);
+  document.getElementById("btnSecGenPass")?.addEventListener("click", () => {
+    const pwd = generateStrongPassword(16);
+    const npEl = document.getElementById("secNewPass");
+    const cpEl = document.getElementById("secConfirmPass");
+    if (npEl) {
+      npEl.type = "text";
+      npEl.value = pwd;
+      const btn = document.querySelector('[data-sec-eye="secNewPass"]');
+      if (btn) syncSecEyeIcon(btn, btn.querySelector("svg"), true, "显示密码", "隐藏密码");
+    }
+    if (cpEl) {
+      cpEl.type = "text";
+      cpEl.value = pwd;
+      const btn = document.querySelector('[data-sec-eye="secConfirmPass"]');
+      if (btn) syncSecEyeIcon(btn, btn.querySelector("svg"), true, "显示密码", "隐藏密码");
+    }
+    renderSecPasswordStrength(pwd);
+    renderSecMatchHint();
+    showSecCredToast("ok", "已生成 16 位高强度密码，请填写当前密码后保存并妥善记录");
+  });
+
+  // 提交管理员账号/密码变更 POST /api/auth/credentials
+  document.getElementById("secCredForm")?.addEventListener("submit", async ev => {
+    ev.preventDefault();
+    showSecCredToast("", "");
+    const u = String(document.getElementById("secUsername")?.value || "").trim();
+    const cur = String(document.getElementById("secCurrentPass")?.value || "");
+    const np = String(document.getElementById("secNewPass")?.value || "");
+    const cp = String(document.getElementById("secConfirmPass")?.value || "");
+    const revokeOthers = Boolean(document.getElementById("secRevokeOthers")?.checked);
+
+    if (!validateConsoleUsername(u)) {
+      showSecCredToast("danger", "管理员账号须为 3~32 位字母、数字、点、短横线或下划线");
+      return;
+    }
+    if (!cur) {
+      showSecCredToast("danger", "请先输入当前登录密码以确认身份");
+      document.getElementById("secCurrentPass")?.focus();
+      return;
+    }
+    if (np) {
+      if (np.length < 8 || np.length > 128 || !np.trim() || /[\x00-\x1f\x7f]/.test(np)) {
+        showSecCredToast("danger", "新密码长度须为 8~128 位，且不能为纯空白或包含控制字符");
+        return;
+      }
+      if (np !== cp) {
+        showSecCredToast("danger", "两次输入的新密码不一致");
+        return;
+      }
+    } else if (u === App.consoleAuth.username) {
+      showSecCredToast("danger", "未检测到账号或密码变更，请输入新账号或新密码");
+      return;
+    }
+
+    const btn = document.getElementById("btnSecSaveCred");
+    if (btn) btn.disabled = true;
+    try {
+      const res = await apiRequest("/api/auth/credentials", {
+        method: "POST",
+        body: JSON.stringify({
+          current_password: cur,
+          username: u,
+          new_password: np,
+          revoke_other_sessions: revokeOthers,
+        }),
+      });
+      App.consoleAuth.username = String(res.username || u);
+      App.consoleAuth.usingDefaultPassword = Boolean(res.using_default_password);
+      ["secCurrentPass", "secNewPass", "secConfirmPass"].forEach(id => {
+        const inp = document.getElementById(id);
+        if (inp) {
+          inp.value = "";
+          inp.type = "password";
+        }
+        const eyeBtn = document.querySelector(`[data-sec-eye="${id}"]`);
+        if (eyeBtn) syncSecEyeIcon(eyeBtn, eyeBtn.querySelector("svg"), false, "显示密码", "隐藏密码");
+      });
+      renderSecPasswordStrength("");
+      renderSecMatchHint();
+      renderConsoleAuthIndicators();
+      const okMsg = res.msg || (np ? "账号与密码已以 scrypt 哈希落盘，会话已轮换" : "管理员账号已更新并立即生效");
+      showSecCredToast("ok", okMsg);
+      showToast(okMsg);
+      loadConsoleAuthMe();
+    } catch (err) {
+      showSecCredToast("danger", err.message || "更新失败，请检查当前密码是否正确");
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  });
+
+  // 2A: 推理网关 API_TOKEN 小眼睛按需显隐
+  document.getElementById("btnSecToggleGatewayKey")?.addEventListener("click", async () => {
+    if (!SecKeyState.gatewayConfigured) return;
+    if (SecKeyState.gatewayRevealed) {
+      // 隐藏时立即清除内存明文
+      SecKeyState.gatewayRevealed = false;
+      SecKeyState.gatewayPlain = "";
+      renderSecGatewayKeyUi();
+      return;
+    }
+    const btn = document.getElementById("btnSecToggleGatewayKey");
+    if (btn) btn.disabled = true;
+    try {
+      const data = await loadSecurityApiKeys(true);
+      if (data && data.gateway && data.gateway.key) {
+        SecKeyState.gatewayPlain = String(data.gateway.key);
+        SecKeyState.gatewayRevealed = true;
+        renderSecGatewayKeyUi();
+      }
+    } finally {
+      if (btn) btn.disabled = !SecKeyState.gatewayConfigured;
+    }
+  });
+
+  // 复制推理 API 密钥（如未展开则按需拉取明文复制，随后立即清内存）
+  document.getElementById("btnSecCopyGatewayKey")?.addEventListener("click", async ev => {
+    if (!SecKeyState.gatewayConfigured) return;
+    const btn = ev.currentTarget;
+    btn.disabled = true;
+    try {
+      let plain = SecKeyState.gatewayPlain;
+      const wasRevealed = Boolean(SecKeyState.gatewayRevealed && plain);
+      if (!plain) {
+        const data = await loadSecurityApiKeys(true);
+        plain = String(data?.gateway?.key || "");
+      }
+      if (!plain) {
+        showToast("无法获取明文 API 密钥");
+        return;
+      }
+      const ok = await copyTextFallback(plain);
+      if (!wasRevealed) {
+        SecKeyState.gatewayPlain = "";
+        SecKeyState.gatewayRevealed = false;
+        renderSecGatewayKeyUi();
+      }
+      showToast(ok ? "已复制推理网关 API_TOKEN" : "复制失败，请点击眼睛图标手动复制");
+    } finally {
+      btn.disabled = !SecKeyState.gatewayConfigured;
+    }
+  });
+
+  // 复制统一 Base URL 与 curl 示例
+  document.getElementById("btnSecCopyBaseUrl")?.addEventListener("click", async () => {
+    const url = getResolvedGatewayBaseUrl();
+    const ok = await copyTextFallback(url);
+    showToast(ok ? `已复制统一 Base URL：${url}` : `复制失败，请手动复制：${url}`);
+  });
+  document.getElementById("btnSecCopyCurl")?.addEventListener("click", async () => {
+    const url = getResolvedGatewayBaseUrl();
+    const tok = (SecKeyState.gatewayRevealed && SecKeyState.gatewayPlain) ? SecKeyState.gatewayPlain : "$API_TOKEN";
+    const snippet = buildGatewayCurlSnippet(url, tok);
+    const ok = await copyTextFallback(snippet);
+    showToast(ok ? "已复制 curl 测试命令" : "复制失败，请手动复制");
+  });
+
+  // 轮换推理网关 API_TOKEN（内联二次确认）
+  document.getElementById("btnSecAskRotateKey")?.addEventListener("click", () => {
+    if (!SecKeyState.gatewayRotatable && SecKeyState.gatewaySource === "env") {
+      showToast("当前 API_TOKEN 由只读环境变量托管，请在容器环境变量中修改");
+      return;
+    }
+    document.getElementById("secRotateConfirmBar")?.classList.add("show");
+  });
+  document.getElementById("btnSecCancelRotate")?.addEventListener("click", () => {
+    document.getElementById("secRotateConfirmBar")?.classList.remove("show");
+  });
+  document.getElementById("btnSecDoRotate")?.addEventListener("click", async ev => {
+    const btn = ev.currentTarget;
+    btn.disabled = true;
+    try {
+      const res = await apiRequest("/api/auth/api-keys/rotate-gateway", {
+        method: "POST",
+        body: "{}",
+      });
+      SecKeyState.gatewayConfigured = true;
+      SecKeyState.gatewaySource = String(res.source || SecKeyState.gatewaySource || "local-api.token");
+      SecKeyState.gatewayRotatable = true;
+      SecKeyState.gatewayMasked = String(res.masked_key || "");
+      SecKeyState.gatewayPlain = String(res.key || "");
+      SecKeyState.gatewayRevealed = Boolean(SecKeyState.gatewayPlain);
+      document.getElementById("secRotateConfirmBar")?.classList.remove("show");
+      renderSecGatewayKeyUi();
+      showToast("新 API_TOKEN 已生成并热同步至推理网关，请立即复制更新客户端");
+    } catch (err) {
+      showToast(`轮换失败：${err.message}`);
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  // 2B: 控制台脚本密钥 PAT 生成 / 小眼睛显隐 / 复制 / 吊销
+  document.getElementById("btnSecTogglePatKey")?.addEventListener("click", () => {
+    if (!SecKeyState.patOncePlain) return;
+    SecKeyState.patRevealed = !SecKeyState.patRevealed;
+    renderSecPatUi();
+  });
+  document.getElementById("btnSecCopyPat")?.addEventListener("click", async () => {
+    if (!SecKeyState.patOncePlain) return;
+    const ok = await copyTextFallback(SecKeyState.patOncePlain);
+    showToast(ok ? "已复制一次性控制台脚本密钥" : "复制失败，请点击眼睛图标手动复制");
+  });
+  document.getElementById("btnSecGenPat")?.addEventListener("click", async ev => {
+    const btn = ev.currentTarget;
+    btn.disabled = true;
+    try {
+      const res = await apiRequest("/api/auth/api-keys/pat", {
+        method: "POST",
+        body: JSON.stringify({ action: "generate" }),
+      });
+      SecKeyState.patEnabled = Boolean(res.enabled !== false);
+      SecKeyState.patPrefix = String(res.prefix || "");
+      SecKeyState.patCreatedAt = Number(res.created_at || 0);
+      SecKeyState.patOncePlain = String(res.token || "");
+      SecKeyState.patRevealed = false;
+      renderSecPatUi();
+      showToast("新脚本密钥已生成（仅展示这一次，请及时保存）");
+    } catch (err) {
+      showToast(`生成脚本密钥失败：${err.message}`);
+    } finally {
+      btn.disabled = false;
+    }
+  });
+  document.getElementById("btnSecRevokePat")?.addEventListener("click", async ev => {
+    const btn = ev.currentTarget;
+    btn.disabled = true;
+    try {
+      await apiRequest("/api/auth/api-keys/pat", {
+        method: "POST",
+        body: JSON.stringify({ action: "revoke" }),
+      });
+      SecKeyState.patEnabled = false;
+      SecKeyState.patPrefix = "";
+      SecKeyState.patCreatedAt = 0;
+      SecKeyState.patOncePlain = "";
+      SecKeyState.patRevealed = false;
+      renderSecPatUi();
+      showToast("控制台脚本密钥已立即吊销");
+    } catch (err) {
+      showToast(`吊销失败：${err.message}`);
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  // 卡片 3: 注销全部设备会话（二次点击防误触）
+  document.getElementById("btnSecLogoutAll")?.addEventListener("click", async ev => {
+    const btn = ev.currentTarget;
+    if (!SecKeyState.logoutAllArmed) {
+      SecKeyState.logoutAllArmed = true;
+      btn.textContent = "再次点击确认全端注销";
+      clearTimeout(btn._armTimer);
+      btn._armTimer = setTimeout(() => {
+        SecKeyState.logoutAllArmed = false;
+        btn.textContent = "注销全部设备会话";
+      }, 4500);
+      return;
+    }
+    clearTimeout(btn._armTimer);
+    SecKeyState.logoutAllArmed = false;
+    btn.disabled = true;
+    try {
+      await apiRequest("/api/auth/logout-all", {
+        method: "POST",
+        body: JSON.stringify({ include_current: true }),
+      });
+      try { sessionStorage.removeItem("colab_console_token"); } catch (_) {}
+      try { document.cookie = "colab_console_token=; Path=/; Max-Age=0; SameSite=Lax"; } catch (_) {}
+      window.__authRedirecting = true;
+      window.location.replace("/login");
+    } catch (err) {
+      btn.disabled = false;
+      btn.textContent = "注销全部设备会话";
+      showToast(`全端注销失败：${err.message}`);
+    }
   });
   document.getElementById("btnTestWebhook").onclick = async ev => {
     const b = ev.currentTarget; b.disabled = true;

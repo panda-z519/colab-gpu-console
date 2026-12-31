@@ -1,0 +1,1398 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>登录 · Colab 算力驾驶舱</title>
+<script>
+// 首屏零闪烁主题初始化：与主控制台共用 localStorage["colab_console_theme"]
+(function () {
+  try {
+    var pref = localStorage.getItem("colab_console_theme") || "auto";
+    var isDark = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches;
+    var resolved = pref === "auto" ? (isDark ? "dark" : "light") : (pref === "dark" ? "dark" : "light");
+    document.documentElement.setAttribute("data-theme", resolved);
+    document.documentElement.setAttribute("data-theme-pref", pref);
+  } catch (e) {}
+})();
+</script>
+<style>
+/* ===== 4 层语义化深浅色令牌（1:1 对齐 web/index.html） ===== */
+:root,
+[data-theme="light"] {
+  color-scheme: light;
+  --bg: #f4f6fa;
+  --surface: #ffffff;
+  --surface-subtle: #f1f4f9;
+  --surface-hover: #e8eef7;
+  --surface-input: #f8fafc;
+  --fg: #111827;
+  --muted: #4b5563;
+  --dim: #475569;
+  --border: rgba(15, 23, 42, 0.11);
+  --border-strong: rgba(15, 23, 42, 0.22);
+  --shadow-sm: 0 1px 2px rgba(15, 23, 42, 0.04), 0 4px 12px -6px rgba(15, 23, 42, 0.06);
+  --shadow-lg: 0 22px 48px -14px rgba(15, 23, 42, 0.16), 0 4px 12px -4px rgba(15, 23, 42, 0.06);
+  --accent: #2563eb;
+  --accent-text: #1d4ed8;
+  --accent-bg: rgba(37, 99, 235, 0.08);
+  --accent-border: rgba(37, 99, 235, 0.34);
+  --ok: #059669;
+  --ok-text: #065f46;
+  --ok-bg: rgba(5, 150, 105, 0.08);
+  --ok-border: rgba(5, 150, 105, 0.30);
+  --warn: #d97706;
+  --warn-text: #92400e;
+  --warn-bg: rgba(217, 119, 6, 0.09);
+  --warn-border: rgba(217, 119, 6, 0.32);
+  --danger: #dc2626;
+  --danger-text: #b91c1c;
+  --danger-bg: rgba(220, 38, 38, 0.08);
+  --danger-border: rgba(220, 38, 38, 0.30);
+  --grid-line: rgba(15, 23, 42, 0.04);
+  --glow: rgba(37, 99, 235, 0.075);
+  --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+  --font-mono: "JetBrains Mono", "SF Mono", Menlo, Consolas, monospace;
+}
+
+[data-theme="dark"] {
+  color-scheme: dark;
+  --bg: #0d1117;
+  --surface: #151b23;
+  --surface-subtle: #1c2430;
+  --surface-hover: #242e3d;
+  --surface-input: #10151d;
+  --fg: #eef2f6;
+  --muted: #b0bfd2;
+  --dim: #94a3b8;
+  --border: rgba(255, 255, 255, 0.085);
+  --border-strong: rgba(255, 255, 255, 0.16);
+  --shadow-sm: 0 1px 3px rgba(0, 0, 0, 0.36);
+  --shadow-lg: 0 24px 54px -12px rgba(0, 0, 0, 0.72), 0 0 0 1px rgba(255, 255, 255, 0.04);
+  --accent: #2563eb;
+  --accent-text: #93c5fd;
+  --accent-bg: rgba(59, 130, 246, 0.16);
+  --accent-border: rgba(96, 165, 250, 0.42);
+  --ok: #10b981;
+  --ok-text: #6ee7b7;
+  --ok-bg: rgba(16, 185, 129, 0.14);
+  --ok-border: rgba(52, 211, 153, 0.34);
+  --warn: #f59e0b;
+  --warn-text: #fcd34d;
+  --warn-bg: rgba(245, 158, 11, 0.14);
+  --warn-border: rgba(251, 191, 36, 0.34);
+  --danger: #dc2626;
+  --danger-text: #fca5a5;
+  --danger-bg: rgba(239, 68, 68, 0.14);
+  --danger-border: rgba(248, 113, 113, 0.36);
+  --grid-line: rgba(255, 255, 255, 0.028);
+  --glow: rgba(37, 99, 235, 0.16);
+}
+
+* { box-sizing: border-box; margin: 0; padding: 0; }
+[data-theme-switching], [data-theme-switching] * { transition: none !important; }
+
+html, body {
+  min-height: 100%;
+}
+
+body {
+  min-height: 100vh;
+  background-color: var(--bg);
+  background-image:
+    radial-gradient(ellipse 68% 48% at 50% 0%, var(--glow), transparent 72%),
+    linear-gradient(to right, var(--grid-line) 1px, transparent 1px),
+    linear-gradient(to bottom, var(--grid-line) 1px, transparent 1px);
+  background-size: 100% 100%, 28px 28px, 28px 28px;
+  color: var(--fg);
+  font-family: var(--font-sans);
+  line-height: 1.5;
+  -webkit-font-smoothing: antialiased;
+  display: flex;
+  flex-direction: column;
+  transition: background-color 180ms ease, color 180ms ease;
+}
+
+button:focus-visible, input:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.app-shell {
+  width: 100%;
+  max-width: 1040px;
+  min-height: 100vh;
+  margin: 0 auto;
+  padding: 20px 20px 28px;
+  display: flex;
+  flex-direction: column;
+}
+
+/* 顶部极简工具行 */
+.page-topbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 18px;
+}
+
+.env-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--dim);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  padding: 4px 10px;
+  border-radius: 999px;
+  box-shadow: var(--shadow-sm);
+}
+
+.env-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--ok);
+  box-shadow: 0 0 0 3px var(--ok-bg);
+}
+
+.theme-mini-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 30px;
+  padding: 0 11px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--muted);
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  box-shadow: var(--shadow-sm);
+  transition: background-color 140ms ease, color 140ms ease;
+}
+
+.theme-mini-btn:hover {
+  background: var(--surface-hover);
+  color: var(--fg);
+}
+
+/* ===== 核心认证卡片 ===== */
+.auth-stage {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  padding: 8px 0 18px;
+}
+
+.auth-card {
+  width: 100%;
+  max-width: 404px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 16px;
+  box-shadow: var(--shadow-lg);
+  overflow: hidden;
+  position: relative;
+}
+
+.auth-card-accent {
+  height: 3px;
+  background: linear-gradient(90deg, #2563eb 0%, #3b82f6 55%, #0ea5e9 100%);
+}
+
+.auth-card-accent.warn-bar {
+  background: linear-gradient(90deg, #d97706 0%, #f59e0b 100%);
+}
+
+.auth-card-body {
+  padding: 26px 26px 22px;
+}
+
+/* 品牌头 */
+.brand-header {
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  margin-bottom: 18px;
+}
+
+.brand-header > div {
+  min-width: 0;
+}
+
+.brand-mark {
+  width: 40px;
+  height: 40px;
+  border-radius: 11px;
+  background: var(--accent);
+  color: #ffffff;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  box-shadow: 0 6px 16px -4px rgba(37, 99, 235, 0.45);
+}
+
+.brand-mark.warn-mark {
+  background: var(--warn);
+  box-shadow: 0 6px 16px -4px rgba(217, 119, 6, 0.42);
+}
+
+.brand-title-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: nowrap;
+  min-width: 0;
+}
+
+.brand-name {
+  font-size: 16.5px;
+  font-weight: 750;
+  letter-spacing: -0.25px;
+  color: var(--fg);
+  white-space: nowrap;
+}
+
+.ver-pill {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 650;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: var(--accent-bg);
+  border: 1px solid var(--accent-border);
+  color: var(--accent-text);
+  flex-shrink: 0;
+}
+
+.brand-desc {
+  font-size: 12.5px;
+  color: var(--dim);
+  margin-top: 2px;
+}
+
+/* 状态提示条 */
+.alert-box {
+  display: none;
+  align-items: flex-start;
+  gap: 9px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  font-size: 12.5px;
+  line-height: 1.45;
+  margin-bottom: 16px;
+  border: 1px solid transparent;
+}
+
+.alert-box.show {
+  display: flex;
+}
+
+.alert-box.danger {
+  background: var(--danger-bg);
+  border-color: var(--danger-border);
+  color: var(--danger-text);
+}
+
+.alert-box.warn {
+  background: var(--warn-bg);
+  border-color: var(--warn-border);
+  color: var(--warn-text);
+}
+
+.alert-box.ok {
+  background: var(--ok-bg);
+  border-color: var(--ok-border);
+  color: var(--ok-text);
+}
+
+.alert-icon {
+  width: 16px;
+  height: 16px;
+  margin-top: 1px;
+  flex-shrink: 0;
+}
+
+.alert-content {
+  flex: 1;
+  min-width: 0;
+}
+
+.alert-title {
+  font-weight: 700;
+  margin-bottom: 2px;
+}
+
+.lock-progress {
+  margin-top: 8px;
+  height: 4px;
+  border-radius: 999px;
+  background: rgba(220, 38, 38, 0.16);
+  overflow: hidden;
+}
+
+.lock-progress-fill {
+  width: 100%;
+  height: 100%;
+  border-radius: 999px;
+  background: var(--danger);
+  transition: width 350ms linear;
+}
+
+/* 表单字段 */
+.field {
+  margin-bottom: 14px;
+}
+
+.field-label-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+
+.field-label {
+  font-size: 12.5px;
+  font-weight: 650;
+  color: var(--fg);
+}
+
+.caps-badge {
+  display: none;
+  font-size: 10.5px;
+  font-weight: 650;
+  color: var(--warn-text);
+  background: var(--warn-bg);
+  border: 1px solid var(--warn-border);
+  padding: 1px 6px;
+  border-radius: 5px;
+}
+
+.caps-badge.show {
+  display: inline-block;
+}
+
+.input-wrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+}
+
+.input-icon {
+  position: absolute;
+  left: 12px;
+  width: 15px;
+  height: 15px;
+  color: var(--dim);
+  pointer-events: none;
+}
+
+.text-input {
+  width: 100%;
+  height: 42px;
+  padding: 0 38px 0 36px;
+  border-radius: 10px;
+  border: 1px solid var(--border-strong);
+  background: var(--surface-input);
+  color: var(--fg);
+  font-family: inherit;
+  font-size: 13.5px;
+  outline: none;
+  transition: border-color 140ms ease, box-shadow 140ms ease, background-color 140ms ease;
+}
+
+.text-input::placeholder {
+  color: var(--dim);
+  opacity: 0.72;
+}
+
+.text-input:focus {
+  border-color: var(--accent);
+  background: var(--surface);
+  box-shadow: 0 0 0 3px var(--accent-bg);
+}
+
+.text-input:disabled {
+  opacity: 0.52;
+  cursor: not-allowed;
+}
+
+.text-input.error-ring {
+  border-color: var(--danger);
+  box-shadow: 0 0 0 3px var(--danger-bg);
+}
+
+/* 密码框内嵌无边框透明底小眼睛 */
+.eye-btn {
+  position: absolute;
+  right: 8px;
+  width: 26px;
+  height: 26px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--dim);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  padding: 0;
+  transition: color 120ms ease;
+}
+
+.eye-btn:hover {
+  background: transparent;
+  color: var(--fg);
+}
+
+.field-hint {
+  margin-top: 5px;
+  font-size: 11px;
+  color: var(--dim);
+  line-height: 1.45;
+}
+
+/* 辅助行：保持登录 & 忘记密码 */
+.form-aux-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin: 4px 0 18px;
+  font-size: 12.5px;
+}
+
+.checkbox-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--muted);
+  cursor: pointer;
+  user-select: none;
+}
+
+.checkbox-label input[type="checkbox"] {
+  width: 15px;
+  height: 15px;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+
+.aux-link {
+  border: none;
+  background: transparent;
+  color: var(--accent-text);
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  padding: 2px 4px;
+  border-radius: 6px;
+}
+
+.aux-link:hover {
+  background: var(--accent-bg);
+}
+
+/* 忘记密码：VPS 配置文件重置折叠说明 */
+.reset-drawer {
+  display: none;
+  margin-bottom: 16px;
+  padding: 11px 12px;
+  border-radius: 10px;
+  background: var(--surface-subtle);
+  border: 1px solid var(--border);
+  font-size: 12px;
+  color: var(--muted);
+  line-height: 1.55;
+}
+
+.reset-drawer.open {
+  display: block;
+}
+
+.reset-drawer code {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  padding: 1px 5px;
+  border-radius: 5px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  color: var(--fg);
+  overflow-wrap: anywhere;
+}
+
+/* 主按钮 */
+.btn-submit {
+  width: 100%;
+  height: 44px;
+  border: 1px solid var(--accent);
+  border-radius: 10px;
+  background: var(--accent);
+  color: #ffffff;
+  font-family: inherit;
+  font-size: 14px;
+  font-weight: 650;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  cursor: pointer;
+  box-shadow: 0 6px 16px -4px rgba(37, 99, 235, 0.45);
+  transition: filter 140ms ease, transform 90ms ease, opacity 140ms ease;
+}
+
+.btn-submit:hover:not(:disabled) {
+  filter: brightness(1.06);
+}
+
+.btn-submit:active:not(:disabled) {
+  transform: scale(0.985);
+}
+
+.btn-submit:disabled {
+  background: var(--surface-subtle);
+  border-color: var(--border-strong);
+  color: var(--dim);
+  box-shadow: none;
+  cursor: not-allowed;
+}
+
+.btn-secondary-link {
+  width: 100%;
+  margin-top: 10px;
+  height: 36px;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  background: transparent;
+  color: var(--muted);
+  font-family: inherit;
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background-color 140ms ease, color 140ms ease;
+}
+
+.btn-secondary-link:hover {
+  background: var(--surface-subtle);
+  color: var(--fg);
+}
+
+/* 密码强度条（首次改密页） */
+.strength-wrap {
+  margin-top: 7px;
+}
+
+.strength-bars {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 5px;
+  margin-bottom: 5px;
+}
+
+.strength-seg {
+  height: 4px;
+  border-radius: 999px;
+  background: var(--surface-subtle);
+  border: 1px solid var(--border);
+  transition: background-color 160ms ease;
+}
+
+.strength-seg.s-weak { background: var(--danger); border-color: transparent; }
+.strength-seg.s-med { background: var(--warn); border-color: transparent; }
+.strength-seg.s-ok { background: var(--ok); border-color: transparent; }
+
+.strength-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 2px 8px;
+  font-size: 11px;
+  color: var(--dim);
+}
+
+/* 卡片底栏安全基线 */
+.card-footer {
+  padding: 12px 20px;
+  background: var(--surface-subtle);
+  border-top: 1px solid var(--border);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 6px 14px;
+  font-size: 11px;
+  color: var(--dim);
+}
+
+.sec-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  white-space: nowrap;
+}
+
+.sec-item svg {
+  width: 12px;
+  height: 12px;
+  color: var(--ok);
+}
+
+/* 卡片下方说明 */
+.stage-footnote {
+  margin-top: 14px;
+  font-size: 11.5px;
+  color: var(--dim);
+  text-align: center;
+  max-width: 404px;
+  line-height: 1.5;
+}
+
+.stage-footnote code {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.mono {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.view-panel { display: none; }
+.view-panel.active { display: block; }
+
+.icon {
+  width: 16px;
+  height: 16px;
+  stroke: currentColor;
+  stroke-width: 2;
+  fill: none;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  flex-shrink: 0;
+}
+
+@keyframes spin {
+  to { transform: rotate(360deg); }
+}
+
+.spin {
+  animation: spin 0.8s linear infinite;
+}
+
+@media (max-width: 460px) {
+  .app-shell {
+    padding: 14px 12px 20px;
+  }
+  .page-topbar {
+    margin-bottom: 12px;
+  }
+  .auth-card-body {
+    padding: 20px 16px 18px;
+  }
+  .brand-mark {
+    width: 36px;
+    height: 36px;
+    border-radius: 10px;
+  }
+  .brand-name {
+    font-size: 15px;
+  }
+  .brand-desc {
+    font-size: 12px;
+  }
+  .card-footer {
+    padding: 10px 12px;
+    gap: 5px 10px;
+    font-size: 10.5px;
+  }
+}
+
+@media (max-width: 360px) {
+  .app-shell {
+    padding: 12px 10px 18px;
+  }
+  .auth-card-body {
+    padding: 18px 14px 16px;
+  }
+  .brand-name {
+    font-size: 14px;
+  }
+  .form-aux-row {
+    font-size: 12px;
+  }
+}
+</style>
+</head>
+<body>
+  <div class="app-shell">
+    <!-- 页面内极简顶栏 -->
+    <header class="page-topbar">
+      <span class="env-tag">
+        <span class="env-dot"></span>
+        <span>控制面已就绪</span>
+      </span>
+      <button type="button" class="theme-mini-btn" id="inPageThemeToggle" title="切换深浅色主题" aria-label="切换深浅色主题">
+        <svg class="icon" style="width:13px;height:13px;" id="themeIcon" viewBox="0 0 24 24"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>
+        <span id="themeLabel">深色</span>
+      </button>
+    </header>
+
+    <main class="auth-stage">
+      <!-- ========== 视图 A：登录主界面 ========== -->
+      <section class="auth-card view-panel active" id="panelLogin" aria-label="管理员登录">
+        <div class="auth-card-accent"></div>
+        <div class="auth-card-body">
+          <div class="brand-header">
+            <div class="brand-mark" aria-hidden="true">
+              <svg class="icon" style="width:20px;height:20px;" viewBox="0 0 24 24">
+                <rect width="16" height="16" x="4" y="4" rx="2"/>
+                <rect width="6" height="6" x="9" y="9" rx="1"/>
+                <path d="M15 2v2M15 20v2M2 15h2M2 9h2M20 15h2M20 9h2M9 2v2M9 20v2"/>
+              </svg>
+            </div>
+            <div>
+              <div class="brand-title-row">
+                <span class="brand-name">Colab 算力驾驶舱</span>
+                <span class="ver-pill">v6.9.0</span>
+              </div>
+              <div class="brand-desc">管理员身份验证 · 本地自托管安全门禁</div>
+            </div>
+          </div>
+
+          <!-- 动态提示条：凭据错误 / 通用错误 -->
+          <div class="alert-box danger" id="alertWrong" role="alert">
+            <svg class="icon alert-icon" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>
+            <div class="alert-content">
+              <div class="alert-title" id="alertWrongTitle">用户名或密码不正确</div>
+              <div id="alertWrongDetail">请核对后重试（连续失败将触发防爆破临时锁定）。</div>
+            </div>
+          </div>
+
+          <!-- 动态提示条：防爆破锁定（HTTP 429） -->
+          <div class="alert-box danger" id="alertLocked" role="alert">
+            <svg class="icon alert-icon" viewBox="0 0 24 24"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
+            <div class="alert-content">
+              <div class="alert-title">登录尝试过于频繁，已触发防爆破保护</div>
+              <div>请在 <strong class="mono" id="lockTimer">15:00</strong> 后重试，或在 VPS 重置配置文件解除锁定。</div>
+              <div class="lock-progress"><div class="lock-progress-fill" id="lockProgressFill"></div></div>
+            </div>
+          </div>
+
+          <!-- 动态提示条：登录成功 -->
+          <div class="alert-box ok" id="alertSuccess" role="status">
+            <svg class="icon alert-icon" viewBox="0 0 24 24"><path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"/><polyline points="22 4 12 14.01 9 11.01"/></svg>
+            <div class="alert-content">
+              <div class="alert-title">身份验证通过</div>
+              <div>已签发 <span class="mono">HttpOnly + SameSite=Lax</span> 会话 Cookie，正在进入驾驶舱…</div>
+            </div>
+          </div>
+
+          <form id="loginForm" autocomplete="on" novalidate>
+            <div class="field">
+              <div class="field-label-row">
+                <label class="field-label" for="inputUser">管理员账号</label>
+              </div>
+              <div class="input-wrap">
+                <svg class="icon input-icon" viewBox="0 0 24 24"><path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></svg>
+                <input class="text-input" id="inputUser" name="username" type="text" autocomplete="username" autocapitalize="none" spellcheck="false" placeholder="请输入管理员账号" autofocus>
+              </div>
+            </div>
+
+            <div class="field">
+              <div class="field-label-row">
+                <label class="field-label" for="inputPass">登录密码</label>
+                <span class="caps-badge" id="capsBadge">CapsLock 已开启</span>
+              </div>
+              <div class="input-wrap">
+                <svg class="icon input-icon" viewBox="0 0 24 24"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
+                <input class="text-input" id="inputPass" name="password" type="password" autocomplete="current-password" placeholder="请输入登录密码">
+                <button type="button" class="eye-btn" id="toggleEye" data-eye-target="inputPass" aria-label="显示或隐藏密码" title="显示密码">
+                  <svg class="icon" id="eyeIcon" viewBox="0 0 24 24"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
+                </button>
+              </div>
+            </div>
+
+            <div class="form-aux-row">
+              <label class="checkbox-label" title="勾选后签发 7 天持久签名会话；不勾选则 12 小时后自动失效">
+                <input type="checkbox" id="rememberDevice" checked>
+                <span>保持登录 7 天</span>
+              </label>
+              <button type="button" class="aux-link" id="btnForgot">首次登录 / 忘记密码？</button>
+            </div>
+
+            <!-- 首次登录与重置密码静态折叠说明（纯文档指引，不随当前是否已改密变化，绝不泄露动态状态） -->
+            <div class="reset-drawer" id="resetDrawer">
+              <div><strong>首次安装或旧版热更新：</strong>初始默认账号为 <code>admin</code>，初始密码为 <code>colab-admin</code>，首次登录后将立即引导修改为高强度密码。</div>
+              <div style="margin-top:6px;"><strong>忘记或重置凭据：</strong>本系统采用本地安全鉴权，无第三方邮件找回通道。请 SSH 登录 VPS 修改 <code>private/credentials/console_auth.json</code>（写入非空 <code>"password"</code> 字段后保存，或通过环境变量覆写），服务端将自动热加载并将明文转为不可逆哈希存储，同时清空登录锁定计数。</div>
+            </div>
+
+            <button type="submit" class="btn-submit" id="btnLoginSubmit">
+              <span id="btnLoginText">安全登录驾驶舱</span>
+              <svg class="icon" id="btnLoginArrow" viewBox="0 0 24 24"><line x1="5" y1="12" x2="19" y2="12"/><polyline points="12 5 19 12 12 19"/></svg>
+            </button>
+          </form>
+        </div>
+
+        <div class="card-footer">
+          <span class="sec-item">
+            <svg class="icon" viewBox="0 0 24 24"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+            scrypt 哈希
+          </span>
+          <span class="sec-item">
+            <svg class="icon" viewBox="0 0 24 24"><polyline points="20 6 9 17 4 12"/></svg>
+            防爆破限流
+          </span>
+          <span class="sec-item">
+            <svg class="icon" viewBox="0 0 24 24"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
+            HttpOnly 会话
+          </span>
+        </div>
+      </section>
+
+      <!-- ========== 视图 B：首次默认密码登录后的安全加固引导 ========== -->
+      <section class="auth-card view-panel" id="panelHarden" aria-label="首次默认密码安全加固">
+        <div class="auth-card-accent warn-bar"></div>
+        <div class="auth-card-body">
+          <div class="brand-header">
+            <div class="brand-mark warn-mark" aria-hidden="true">
+              <svg class="icon" style="width:20px;height:20px;" viewBox="0 0 24 24">
+                <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>
+                <line x1="12" y1="8" x2="12" y2="12"/>
+                <line x1="12" y1="16" x2="12.01" y2="16"/>
+              </svg>
+            </div>
+            <div>
+              <div class="brand-title-row">
+                <span class="brand-name">请修改初始默认密码</span>
+              </div>
+              <div class="brand-desc">首次使用默认凭据登录后展示，建议立即加固</div>
+            </div>
+          </div>
+
+          <div class="alert-box warn show">
+            <svg class="icon alert-icon" viewBox="0 0 24 24"><path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>
+            <div class="alert-content">
+              当前仍使用初始默认账号密码。为保护公网 VPS 控制面安全，建议立即更新；更新后将按 <span class="mono">0600</span> 权限哈希写入配置文件并轮换安全会话。
+            </div>
+          </div>
+
+          <!-- 首登改密错误/成功提示 -->
+          <div class="alert-box danger" id="hardenErrorBox" role="alert">
+            <svg class="icon alert-icon" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>
+            <div class="alert-content" id="hardenErrorText"></div>
+          </div>
+
+          <div class="alert-box ok" id="hardenSuccessBox" role="status">
+            <svg class="icon alert-icon" viewBox="0 0 24 24"><path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"/><polyline points="22 4 12 14.01 9 11.01"/></svg>
+            <div class="alert-content">凭据已安全更新并轮换会话，正在进入驾驶舱…</div>
+          </div>
+
+          <form id="hardenForm" novalidate>
+            <div class="field">
+              <div class="field-label-row">
+                <label class="field-label" for="newUser">新管理员账号</label>
+              </div>
+              <div class="input-wrap">
+                <svg class="icon input-icon" viewBox="0 0 24 24"><path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></svg>
+                <input class="text-input" id="newUser" name="new_username" type="text" autocomplete="username" autocapitalize="none" spellcheck="false" value="admin" placeholder="3~32 位字母/数字/._-">
+              </div>
+              <div class="field-hint">支持 3~32 位字母、数字、点、短横线或下划线</div>
+            </div>
+
+            <div class="field">
+              <div class="field-label-row">
+                <label class="field-label" for="newPass">设置新密码（8~128 位，建议 ≥ 12 位）</label>
+                <span class="caps-badge" id="hardenCapsBadge">CapsLock 已开启</span>
+              </div>
+              <div class="input-wrap">
+                <svg class="icon input-icon" viewBox="0 0 24 24"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
+                <input class="text-input" id="newPass" name="new_password" type="password" autocomplete="new-password" placeholder="请输入高强度新密码">
+                <button type="button" class="eye-btn" data-eye-target="newPass" aria-label="显示或隐藏新密码" title="显示密码">
+                  <svg class="icon" viewBox="0 0 24 24"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
+                </button>
+              </div>
+              <div class="strength-wrap">
+                <div class="strength-bars" id="strengthBars">
+                  <div class="strength-seg"></div>
+                  <div class="strength-seg"></div>
+                  <div class="strength-seg"></div>
+                  <div class="strength-seg"></div>
+                </div>
+                <div class="strength-meta">
+                  <span id="strengthText">请输入至少 8 位新密码</span>
+                  <span class="mono" id="strengthLen">0 字符</span>
+                </div>
+              </div>
+            </div>
+
+            <div class="field">
+              <div class="field-label-row">
+                <label class="field-label" for="confirmPass">确认新密码</label>
+              </div>
+              <div class="input-wrap">
+                <svg class="icon input-icon" viewBox="0 0 24 24"><polyline points="20 6 9 17 4 12"/></svg>
+                <input class="text-input" id="confirmPass" name="confirm_password" type="password" autocomplete="new-password" placeholder="再次输入新密码">
+                <button type="button" class="eye-btn" data-eye-target="confirmPass" aria-label="显示或隐藏确认密码" title="显示密码">
+                  <svg class="icon" viewBox="0 0 24 24"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
+                </button>
+              </div>
+              <div class="field-hint" id="confirmMatchHint">两次输入需保持一致</div>
+            </div>
+
+            <button type="submit" class="btn-submit" id="btnHardenSubmit">
+              <span id="btnHardenText">保存新凭据并进入驾驶舱</span>
+              <svg class="icon" viewBox="0 0 24 24"><line x1="5" y1="12" x2="19" y2="12"/><polyline points="12 5 19 12 12 19"/></svg>
+            </button>
+            <button type="button" class="btn-secondary-link" id="btnSkipHarden">
+              稍后通过配置文件修改，先进入控制台
+            </button>
+          </form>
+        </div>
+
+        <div class="card-footer">
+          <span class="sec-item">
+            <svg class="icon" viewBox="0 0 24 24"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+            原子写入 console_auth.json (0600)
+          </span>
+          <span class="sec-item">
+            <svg class="icon" viewBox="0 0 24 24"><polyline points="20 6 9 17 4 12"/></svg>
+            自动轮换 Session ID
+          </span>
+        </div>
+      </section>
+
+      <p class="stage-footnote">
+        受保护的控制台入口 · 推理网关 <code>/v1/*</code> 继续独立使用 <code>API_TOKEN</code> 鉴权，不影响外部 AI 客户端调用
+      </p>
+    </main>
+  </div>
+
+<script>
+// ===== 可独立单测的纯逻辑辅助函数 =====
+function validateUsernameFormat(username) {
+  return /^[a-zA-Z0-9._-]{3,32}$/.test(String(username || "").trim());
+}
+
+function evaluatePasswordStrength(val) {
+  var s = String(val || "");
+  var len = s.length;
+  if (!len) {
+    return { score: 0, cls: "", label: "请输入至少 8 位新密码", length: 0 };
+  }
+  var score = 0;
+  if (len >= 8) score++;
+  if (len >= 12) score++;
+  if (/[a-z]/.test(s) && /[A-Z]/.test(s)) score++;
+  if (/\d/.test(s) && /[^A-Za-z0-9]/.test(s)) score++;
+  var cls = score <= 1 ? "s-weak" : (score <= 2 ? "s-med" : "s-ok");
+  var labels = [
+    "密码过弱（至少 8 位）",
+    "密码偏弱（建议 ≥ 10 位并混合字符）",
+    "密码强度：中",
+    "密码强度：良",
+    "密码强度：高（满足长度与字符复杂度）"
+  ];
+  return { score: score, cls: cls, label: labels[score], length: len };
+}
+
+function formatCountdownSeconds(sec) {
+  var total = Math.max(0, Math.ceil(Number(sec) || 0));
+  var mm = Math.floor(total / 60);
+  var ss = total % 60;
+  return String(mm).padStart(2, "0") + ":" + String(ss).padStart(2, "0");
+}
+
+(function () {
+  var EYE_OPEN = '<path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/>';
+  var EYE_OFF = '<path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19m-6.72-1.07a3 3 0 1 1-4.24-4.24"/><line x1="1" y1="1" x2="23" y2="23"/>';
+  var SUN_SVG = '<circle cx="12" cy="12" r="5"/><line x1="12" y1="1" x2="12" y2="3"/><line x1="12" y1="21" x2="12" y2="23"/><line x1="4.22" y1="4.22" x2="5.64" y2="5.64"/><line x1="18.36" y1="18.36" x2="19.78" y2="19.78"/><line x1="1" y1="12" x2="3" y2="12"/><line x1="21" y1="12" x2="23" y2="12"/><line x1="4.22" y1="19.78" x2="5.64" y2="18.36"/><line x1="18.36" y1="5.64" x2="19.78" y2="4.22"/>';
+  var MOON_SVG = '<path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/>';
+
+  var panelLogin = document.getElementById("panelLogin");
+  var panelHarden = document.getElementById("panelHarden");
+  var alertWrong = document.getElementById("alertWrong");
+  var alertWrongTitle = document.getElementById("alertWrongTitle");
+  var alertWrongDetail = document.getElementById("alertWrongDetail");
+  var alertLocked = document.getElementById("alertLocked");
+  var lockTimerEl = document.getElementById("lockTimer");
+  var lockProgressFill = document.getElementById("lockProgressFill");
+  var alertSuccess = document.getElementById("alertSuccess");
+  var inputUser = document.getElementById("inputUser");
+  var inputPass = document.getElementById("inputPass");
+  var rememberDevice = document.getElementById("rememberDevice");
+  var btnLoginSubmit = document.getElementById("btnLoginSubmit");
+  var btnLoginText = document.getElementById("btnLoginText");
+  var resetDrawer = document.getElementById("resetDrawer");
+
+  var hardenErrorBox = document.getElementById("hardenErrorBox");
+  var hardenErrorText = document.getElementById("hardenErrorText");
+  var hardenSuccessBox = document.getElementById("hardenSuccessBox");
+  var newUserInput = document.getElementById("newUser");
+  var newPassInput = document.getElementById("newPass");
+  var confirmPassInput = document.getElementById("confirmPass");
+  var confirmMatchHint = document.getElementById("confirmMatchHint");
+  var btnHardenSubmit = document.getElementById("btnHardenSubmit");
+  var btnHardenText = document.getElementById("btnHardenText");
+
+  // 仅保存在闭包内存，供首登默认密码后提交 /api/auth/credentials 使用，跳转/完成后立即清零
+  var pendingCurrentPassword = "";
+  var lockIntervalId = null;
+  var lockTotalSec = 0;
+  var lockRemainingSec = 0;
+
+  // ===== 深浅色主题同步（共享 localStorage["colab_console_theme"]） =====
+  var darkMql = window.matchMedia ? window.matchMedia("(prefers-color-scheme: dark)") : null;
+  function syncThemeUi(resolved) {
+    var themeLabel = document.getElementById("themeLabel");
+    var themeIcon = document.getElementById("themeIcon");
+    if (!themeLabel || !themeIcon) return;
+    if (resolved === "dark") {
+      themeLabel.textContent = "浅色";
+      themeIcon.innerHTML = SUN_SVG;
+    } else {
+      themeLabel.textContent = "深色";
+      themeIcon.innerHTML = MOON_SVG;
+    }
+  }
+
+  function applyLoginTheme(pref, persist) {
+    var mode = (pref === "light" || pref === "dark") ? pref : "auto";
+    var resolved = mode === "auto" ? (darkMql && darkMql.matches ? "dark" : "light") : mode;
+    var root = document.documentElement;
+    root.setAttribute("data-theme-switching", "1");
+    root.setAttribute("data-theme", resolved);
+    root.setAttribute("data-theme-pref", mode);
+    void root.offsetHeight;
+    requestAnimationFrame(function () { root.removeAttribute("data-theme-switching"); });
+    if (persist) {
+      try { localStorage.setItem("colab_console_theme", mode); } catch (_) {}
+    }
+    syncThemeUi(resolved);
+  }
+
+  syncThemeUi(document.documentElement.getAttribute("data-theme") || "light");
+
+  document.getElementById("inPageThemeToggle").addEventListener("click", function () {
+    var cur = document.documentElement.getAttribute("data-theme") || "light";
+    applyLoginTheme(cur === "dark" ? "light" : "dark", true);
+  });
+
+  if (darkMql) {
+    darkMql.addEventListener("change", function () {
+      var pref = document.documentElement.getAttribute("data-theme-pref") || "auto";
+      if (pref === "auto") applyLoginTheme("auto", false);
+    });
+  }
+
+  // ===== 密码显隐小眼睛（所有密码框统一处理） =====
+  document.querySelectorAll("[data-eye-target]").forEach(function (btn) {
+    btn.addEventListener("click", function () {
+      var el = document.getElementById(btn.getAttribute("data-eye-target"));
+      if (!el) return;
+      var show = el.type === "password";
+      el.type = show ? "text" : "password";
+      var svg = btn.querySelector("svg");
+      if (svg) svg.innerHTML = show ? EYE_OFF : EYE_OPEN;
+      btn.title = show ? "隐藏密码" : "显示密码";
+    });
+  });
+
+  // ===== CapsLock 检测 =====
+  function bindCapsLock(inputEl, badgeEl) {
+    if (!inputEl || !badgeEl) return;
+    var handler = function (e) {
+      if (!e || typeof e.getModifierState !== "function") return;
+      badgeEl.classList.toggle("show", Boolean(e.getModifierState("CapsLock")));
+    };
+    inputEl.addEventListener("keydown", handler);
+    inputEl.addEventListener("keyup", handler);
+    inputEl.addEventListener("blur", function () { badgeEl.classList.remove("show"); });
+  }
+  bindCapsLock(inputPass, document.getElementById("capsBadge"));
+  bindCapsLock(newPassInput, document.getElementById("hardenCapsBadge"));
+  bindCapsLock(confirmPassInput, document.getElementById("hardenCapsBadge"));
+
+  // ===== 忘记密码折叠抽屉 =====
+  document.getElementById("btnForgot").addEventListener("click", function () {
+    resetDrawer.classList.toggle("open");
+  });
+
+  // ===== 429 防爆破倒计时管理 =====
+  function clearLockTimer() {
+    if (lockIntervalId) {
+      clearInterval(lockIntervalId);
+      lockIntervalId = null;
+    }
+    lockRemainingSec = 0;
+    lockTotalSec = 0;
+    alertLocked.classList.remove("show");
+    inputUser.disabled = false;
+    inputPass.disabled = false;
+    btnLoginSubmit.disabled = false;
+    btnLoginText.textContent = "安全登录驾驶舱";
+    if (lockProgressFill) lockProgressFill.style.width = "100%";
+  }
+
+  function startLockCountdown(retryAfterSec) {
+    clearLockTimer();
+    var sec = Math.max(1, Math.ceil(Number(retryAfterSec) || 60));
+    lockTotalSec = sec;
+    lockRemainingSec = sec;
+
+    var renderTick = function () {
+      var text = formatCountdownSeconds(lockRemainingSec);
+      lockTimerEl.textContent = text;
+      btnLoginText.textContent = "防爆破冷却中（" + text + "）";
+      var pct = lockTotalSec > 0 ? Math.max(0, Math.min(100, (lockRemainingSec / lockTotalSec) * 100)) : 0;
+      if (lockProgressFill) lockProgressFill.style.width = pct.toFixed(1) + "%";
+    };
+
+    alertWrong.classList.remove("show");
+    alertSuccess.classList.remove("show");
+    alertLocked.classList.add("show");
+    inputUser.disabled = true;
+    inputPass.disabled = true;
+    btnLoginSubmit.disabled = true;
+    renderTick();
+
+    lockIntervalId = setInterval(function () {
+      lockRemainingSec -= 1;
+      if (lockRemainingSec <= 0) {
+        clearLockTimer();
+        inputPass.focus();
+        return;
+      }
+      renderTick();
+    }, 1000);
+  }
+
+  function showLoginError(title, detail) {
+    alertLocked.classList.remove("show");
+    alertSuccess.classList.remove("show");
+    alertWrongTitle.textContent = title || "用户名或密码不正确";
+    alertWrongDetail.textContent = detail || "请核对后重试（连续失败将触发防爆破临时锁定）。";
+    alertWrong.classList.add("show");
+    inputPass.classList.add("error-ring");
+  }
+
+  // ===== 切换至首登默认密码加固视图 =====
+  function enterHardenView(username, usedPassword) {
+    pendingCurrentPassword = String(usedPassword || "");
+    panelLogin.classList.remove("active");
+    panelHarden.classList.add("active");
+    inputPass.value = "";
+    newUserInput.value = username || "admin";
+    newPassInput.value = "";
+    confirmPassInput.value = "";
+    hardenErrorBox.classList.remove("show");
+    hardenSuccessBox.classList.remove("show");
+    renderStrength("");
+    updateConfirmHint();
+    requestAnimationFrame(function () { newPassInput.focus(); });
+  }
+
+  // ===== 提交登录 POST /api/auth/login =====
+  document.getElementById("loginForm").addEventListener("submit", async function (e) {
+    e.preventDefault();
+    if (btnLoginSubmit.disabled || lockRemainingSec > 0) return;
+
+    var username = String(inputUser.value || "").trim();
+    var password = String(inputPass.value || "");
+    var remember = Boolean(rememberDevice.checked);
+
+    alertWrong.classList.remove("show");
+    alertSuccess.classList.remove("show");
+    inputPass.classList.remove("error-ring");
+
+    if (!username || !password) {
+      showLoginError("请输入完整的账号和密码", "管理员账号与登录密码均不能为空。");
+      if (!username) inputUser.focus();
+      else inputPass.focus();
+      return;
+    }
+
+    btnLoginSubmit.disabled = true;
+    btnLoginText.textContent = "正在验证安全凭据…";
+
+    try {
+      var resp = await fetch("/api/auth/login", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        credentials: "same-origin",
+        body: JSON.stringify({ username: username, password: password, remember: remember })
+      });
+      var data = await resp.json().catch(function () { return {}; });
+
+      if (resp.status === 429) {
+        var hdrRetry = Number(resp.headers.get("Retry-After") || 0);
+        var retryAfter = Number(data.retry_after || hdrRetry || 60);
+        startLockCountdown(retryAfter);
+        return;
+      }
+
+      if (resp.ok && data.ok) {
+        if (data.must_change_default === true) {
+          btnLoginSubmit.disabled = false;
+          btnLoginText.textContent = "安全登录驾驶舱";
+          enterHardenView(data.username || username, password);
+          return;
+        }
+        alertSuccess.classList.add("show");
+        btnLoginText.textContent = "验证通过，正在进入…";
+        setTimeout(function () {
+          window.location.replace("/");
+        }, 260);
+        return;
+      }
+
+      btnLoginSubmit.disabled = false;
+      btnLoginText.textContent = "安全登录驾驶舱";
+
+      if (resp.status === 401) {
+        var remain = (typeof data.remaining_attempts === "number" && data.remaining_attempts >= 0)
+          ? data.remaining_attempts
+          : null;
+        var detail = remain !== null
+          ? ("请核对后重试（剩余 " + remain + " 次机会，连续失败将临时锁定）。")
+          : "请核对后重试（连续失败将触发防爆破临时锁定）。";
+        showLoginError(data.msg || "用户名或密码不正确", detail);
+        inputPass.select();
+        inputPass.focus();
+        return;
+      }
+
+      showLoginError("登录请求失败", data.msg || ("服务返回异常状态（HTTP " + resp.status + "）"));
+    } catch (err) {
+      btnLoginSubmit.disabled = false;
+      btnLoginText.textContent = "安全登录驾驶舱";
+      showLoginError("无法连接到控制台服务", "请检查网络或确认本地服务正常运行后重试。");
+    }
+  });
+
+  // ===== 首登加固视图：实时强度条 & 确认校验 =====
+  function renderStrength(val) {
+    var st = evaluatePasswordStrength(val);
+    var bars = document.querySelectorAll("#strengthBars .strength-seg");
+    bars.forEach(function (bar, idx) {
+      bar.className = "strength-seg" + (idx < st.score ? (" " + st.cls) : "");
+    });
+    document.getElementById("strengthText").textContent = st.label;
+    document.getElementById("strengthLen").textContent = st.length + " 字符";
+  }
+
+  function updateConfirmHint() {
+    var np = newPassInput.value || "";
+    var cp = confirmPassInput.value || "";
+    if (!cp) {
+      confirmMatchHint.textContent = "两次输入需保持一致";
+      confirmMatchHint.style.color = "";
+      confirmPassInput.classList.remove("error-ring");
+      return;
+    }
+    if (np === cp) {
+      confirmMatchHint.textContent = "✓ 两次密码输入一致";
+      confirmMatchHint.style.color = "var(--ok-text)";
+      confirmPassInput.classList.remove("error-ring");
+    } else {
+      confirmMatchHint.textContent = "两次输入的新密码不一致";
+      confirmMatchHint.style.color = "var(--danger-text)";
+      confirmPassInput.classList.add("error-ring");
+    }
+  }
+
+  newPassInput.addEventListener("input", function () {
+    renderStrength(newPassInput.value);
+    updateConfirmHint();
+  });
+  confirmPassInput.addEventListener("input", updateConfirmHint);
+
+  function showHardenError(msg) {
+    hardenSuccessBox.classList.remove("show");
+    hardenErrorText.textContent = msg;
+    hardenErrorBox.classList.add("show");
+  }
+
+  document.getElementById("hardenForm").addEventListener("submit", async function (e) {
+    e.preventDefault();
+    if (btnHardenSubmit.disabled) return;
+    hardenErrorBox.classList.remove("show");
+
+    var u = String(newUserInput.value || "").trim();
+    var np = String(newPassInput.value || "");
+    var cp = String(confirmPassInput.value || "");
+
+    if (!validateUsernameFormat(u)) {
+      showHardenError("管理员账号需为 3~32 位字母、数字、点、短横线或下划线。");
+      newUserInput.focus();
+      return;
+    }
+    if (np.length < 8 || np.length > 128 || !np.trim() || /[\x00-\x1f\x7f]/.test(np)) {
+      showHardenError("新密码长度须为 8~128 位，且不能为纯空白或包含控制字符。");
+      newPassInput.focus();
+      return;
+    }
+    if (np !== cp) {
+      showHardenError("两次输入的新密码不一致，请重新核对。");
+      confirmPassInput.focus();
+      return;
+    }
+
+    btnHardenSubmit.disabled = true;
+    btnHardenText.textContent = "正在原子写入哈希凭据…";
+
+    try {
+      var resp = await fetch("/api/auth/credentials", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        credentials: "same-origin",
+        body: JSON.stringify({
+          current_password: pendingCurrentPassword,
+          username: u,
+          new_password: np,
+          revoke_other_sessions: true
+        })
+      });
+      var data = await resp.json().catch(function () { return {}; });
+      if (!resp.ok || data.ok === false) {
+        btnHardenSubmit.disabled = false;
+        btnHardenText.textContent = "保存新凭据并进入驾驶舱";
+        showHardenError(data.msg || ("保存失败（HTTP " + resp.status + "）"));
+        return;
+      }
+
+      pendingCurrentPassword = "";
+      newPassInput.value = "";
+      confirmPassInput.value = "";
+      hardenSuccessBox.classList.add("show");
+      btnHardenText.textContent = "已更新凭据，正在进入…";
+      setTimeout(function () {
+        window.location.replace("/");
+      }, 300);
+    } catch (err) {
+      btnHardenSubmit.disabled = false;
+      btnHardenText.textContent = "保存新凭据并进入驾驶舱";
+      showHardenError("网络请求异常，请重试或点击下方按钮先进入控制台。");
+    }
+  });
+
+  document.getElementById("btnSkipHarden").addEventListener("click", function () {
+    pendingCurrentPassword = "";
+    window.location.replace("/");
+  });
+})();
+</script>
+</body>
+</html>

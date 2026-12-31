@@ -46,6 +46,7 @@ if _APP_DIR not in sys.path:
     sys.path.insert(0, _APP_DIR)
 
 import account_pool  # noqa: E402
+import console_auth  # noqa: E402
 import gateway  # noqa: E402
 import github_star  # noqa: E402
 import model_catalog  # noqa: E402
@@ -103,8 +104,17 @@ _BEARER_SECRET_RE = re.compile(r"\b(Bearer)\s+[^\s\"',}]+", re.I)
 _HF_TOKEN_SECRET_RE = re.compile(r"hf_[A-Za-z0-9]{10,}")
 _GH_TOKEN_SECRET_RE = re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{10,}|github_pat_[A-Za-z0-9_]{20,})\b")
 _GOOGLE_OAUTH_SECRET_RE = re.compile(r"ya29\.[A-Za-z0-9._-]{8,}")
+_CGC_PAT_SECRET_RE = re.compile(r"\bcgc_pat_[A-Za-z0-9_-]{8,}\b")
+_SK_COLAB_SECRET_RE = re.compile(r"\bsk-colab-[A-Za-z0-9_-]{8,}\b")
+_CONSOLE_SID_SECRET_RE = re.compile(r"(\bcolab_console_sid\s*=\s*)[^\s;\"',}]+", re.I)
+_SCRYPT_HASH_SECRET_RE = re.compile(r"\bscrypt\$\d+\$\d+\$\d+\$[A-Za-z0-9+/=]+\$[A-Za-z0-9+/=]+")
+_PBKDF2_HASH_SECRET_RE = re.compile(r"\bpbkdf2_sha256\$\d+\$[A-Za-z0-9+/=]+\$[A-Za-z0-9+/=]+")
+_QUOTED_KV_SECRET_RE = re.compile(
+    r"([\"']?(?:api[_-]?key|token|authorization|session_secret|console_pat_hash|secret|password_hash|current_password|new_password|password|colab_console_sid)[\"']?\s*[:=]\s*)([\"'])(?:\\.|(?!\2)[^\\\r\n])*\2",
+    re.I,
+)
 _KV_SECRET_RE = re.compile(
-    r"([\"']?(?:api[_-]?key|token|authorization|secret|password)[\"']?(?:\s*[:=]\s*|\s+)[\"']?)[^\s\"',}]+",
+    r"([\"']?(?:api[_-]?key|token|authorization|session_secret|console_pat_hash|secret|password_hash|current_password|new_password|password|colab_console_sid)[\"']?(?:\s*[:=]\s*|\s+)[\"']?)[^\s\"',};]+",
     re.I,
 )
 
@@ -117,6 +127,12 @@ def redact_secrets(text):
     s = _HF_TOKEN_SECRET_RE.sub("hf_***", s)
     s = _GH_TOKEN_SECRET_RE.sub("gh_***", s)
     s = _GOOGLE_OAUTH_SECRET_RE.sub("ya29.***", s)
+    s = _CGC_PAT_SECRET_RE.sub("cgc_pat_***", s)
+    s = _SK_COLAB_SECRET_RE.sub("sk-colab-***", s)
+    s = _CONSOLE_SID_SECRET_RE.sub(r"\1***", s)
+    s = _SCRYPT_HASH_SECRET_RE.sub("scrypt$***", s)
+    s = _PBKDF2_HASH_SECRET_RE.sub("pbkdf2_sha256$***", s)
+    s = _QUOTED_KV_SECRET_RE.sub(r"\1\2***\2", s)
     return _KV_SECRET_RE.sub(r"\1***", s)
 
 
@@ -1026,6 +1042,8 @@ def read_env_kv(path):
             line = raw.strip()
             if not line or line.startswith("#") or "=" not in line:
                 continue
+            if line.startswith("export ") and "=" in line[7:]:
+                line = line[7:].lstrip()
             k, val = line.split("=", 1)
             k = k.strip()
             val = val.strip().strip('"').strip("'")
@@ -2078,21 +2096,92 @@ def _mask_hf_token(token):
     return f"{tok[:5]}***{tok[-3:]}"
 
 
-def _resolve_gateway_api_token():
-    """按统一优先级读取推理 API_TOKEN：环境变量 → ninfer.env → api.env → local-api.token。"""
+_CONSOLE_AUTH_LOCK = threading.Lock()
+_CONSOLE_AUTH_MANAGERS = {}
+_CONSOLE_AUTH_BOOTSTRAPPED = False
+
+
+def get_console_auth():
+    """按当前 PRIVATE_DIR 动态获取并缓存 ConsoleAuthManager（隔离单测补丁 PRIVATE_DIR 时完全隔离）。"""
+    pdir = Path(PRIVATE_DIR).expanduser().resolve()
+    key = str(pdir)
+    with _CONSOLE_AUTH_LOCK:
+        mgr = _CONSOLE_AUTH_MANAGERS.get(key)
+        if mgr is None:
+            if len(_CONSOLE_AUTH_MANAGERS) >= 32:
+                _CONSOLE_AUTH_MANAGERS.clear()
+            mgr = console_auth.ConsoleAuthManager(pdir)
+            _CONSOLE_AUTH_MANAGERS[key] = mgr
+        return mgr
+
+
+def _is_console_login_active():
+    """判断当前是否启用控制台内置登录门禁（兼顾生产默认 Fail-Closed 与裸 Handler 历史单测兼容）。"""
+    if console_auth.is_auth_disabled_by_env():
+        return False
+    mgr = get_console_auth()
+    if _CONSOLE_AUTH_BOOTSTRAPPED:
+        cfg = mgr.ensure_initialized()
+        return bool(cfg.get("enabled", True))
+    if mgr.has_existing_config_or_env():
+        cfg = mgr.ensure_initialized()
+        return bool(cfg.get("enabled", True))
+    return False
+
+
+def _summarize_user_agent(ua):
+    raw = str(ua or "").strip()
+    if not raw:
+        return ""
+    low = raw.lower()
+    if "edg/" in low:
+        browser = "Edge"
+    elif "chrome/" in low or "crios/" in low:
+        browser = "Chrome"
+    elif "firefox/" in low or "fxios/" in low:
+        browser = "Firefox"
+    elif "safari/" in low:
+        browser = "Safari"
+    elif "curl/" in low:
+        browser = "curl"
+    else:
+        browser = "Client"
+    if "mac os" in low or "macintosh" in low:
+        os_name = "macOS"
+    elif "iphone" in low or "ipad" in low:
+        os_name = "iOS"
+    elif "android" in low:
+        os_name = "Android"
+    elif "windows" in low:
+        os_name = "Windows"
+    elif "linux" in low:
+        os_name = "Linux"
+    else:
+        os_name = ""
+    return f"{browser} / {os_name}" if os_name else browser
+
+
+def _resolve_gateway_api_token_info():
+    """按统一优先级读取推理 API_TOKEN 及其来源：env → ninfer.env → api.env → local-api.token → none。"""
     tok = os.environ.get("API_TOKEN", "").strip()
     if tok:
-        return tok
+        return {"token": tok, "source": "env", "rotatable": False, "configured": True}
     for env_name in ("ninfer.env", "api.env"):
         env_file = PRIVATE_DIR / "credentials" / env_name
         if env_file.is_file():
             kv = read_env_kv(env_file)
-            if kv.get("API_TOKEN"):
-                return str(kv["API_TOKEN"]).strip()
+            val = str(kv.get("API_TOKEN") or "").strip()
+            if val:
+                return {"token": val, "source": env_name, "rotatable": True, "configured": True}
     local_tok = resolve_local_api_token()
     if local_tok:
-        return local_tok
-    return ""
+        return {"token": local_tok, "source": "local-api.token", "rotatable": True, "configured": True}
+    return {"token": "", "source": "none", "rotatable": True, "configured": False}
+
+
+def _resolve_gateway_api_token():
+    """按统一优先级读取推理 API_TOKEN：环境变量 → ninfer.env → api.env → local-api.token。"""
+    return _resolve_gateway_api_token_info()["token"]
 
 
 def _sync_running_gateway_api_token():
@@ -2101,6 +2190,59 @@ def _sync_running_gateway_api_token():
     with _MODEL_GATEWAY_LOCK:
         if _MODEL_GATEWAY is not None:
             _MODEL_GATEWAY.api_token = tok
+
+
+def rotate_gateway_api_token():
+    """轮换推理网关 API_TOKEN（环境变量来源只读拒绝 400；文件来源 0600 原子写回并热同步运行中网关）。"""
+    with _NINFER_ENV_LOCK:
+        info = _resolve_gateway_api_token_info()
+        if info["source"] == "env":
+            return {
+                "ok": False,
+                "status": 400,
+                "msg": "当前 API_TOKEN 由只读环境变量注入，不支持网页轮换；请在容器或宿主机环境变量中修改后重启服务",
+            }
+        new_token = console_auth.generate_gateway_api_token()
+        src = info["source"]
+        cred_dir = PRIVATE_DIR / "credentials"
+        if src in ("ninfer.env", "api.env"):
+            env_path = cred_dir / src
+            raw_lines = []
+            if env_path.is_file():
+                try:
+                    raw_lines = env_path.read_text(encoding="utf-8", errors="ignore").splitlines()
+                except OSError:
+                    raw_lines = []
+            replaced = False
+            out_lines = []
+            api_line_re = re.compile(r"^(\s*(?:export\s+)?)API_TOKEN\s*=")
+            for line in raw_lines:
+                m = api_line_re.match(line)
+                if m:
+                    if not replaced:
+                        out_lines.append(f"{m.group(1)}API_TOKEN='{new_token}'")
+                        replaced = True
+                    # 若历史文件存在重复 API_TOKEN 定义行则一并收口去重
+                else:
+                    out_lines.append(line)
+            if not replaced:
+                out_lines.append(f"API_TOKEN='{new_token}'")
+            _write_private_file_0600(env_path, "\n".join(out_lines) + "\n")
+            target_source = src
+        else:
+            tok_path = cred_dir / "local-api.token"
+            _write_private_file_0600(tok_path, new_token + "\n")
+            target_source = "local-api.token"
+    _sync_running_gateway_api_token()
+    _append_window_log(f"已轮换推理网关 API_TOKEN（来源：{target_source}）并热同步至运行中网关")
+    return {
+        "ok": True,
+        "status": 200,
+        "source": target_source,
+        "masked_key": console_auth.mask_secret_key(new_token),
+        "key": new_token,
+        "msg": f"已生成新的推理 API 密钥并写入 {target_source}，网关已热生效",
+    }
 
 
 def _resolve_local_llm_port():
@@ -10007,11 +10149,20 @@ def _write_private_file_0600(path, content):
     """原子写入 0600 权限敏感凭据文件，并立即清理相关文件缓存。"""
     p = Path(path)
     p.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(p.parent, 0o700)
+    except OSError:
+        pass
     tmp = p.with_name(f".{p.name}.tmp.{os.getpid()}.{threading.get_ident()}")
     fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fh.write(content)
+            fh.flush()
+            try:
+                os.fsync(fh.fileno())
+            except OSError:
+                pass
         os.chmod(tmp, 0o600)
         os.replace(tmp, p)
         os.chmod(p, 0o600)
@@ -11731,6 +11882,112 @@ class ConsoleHandler(http.server.BaseHTTPRequestHandler):
         self.send_header("X-Frame-Options", "DENY")
         self.send_header("Referrer-Policy", "same-origin")
 
+    def _strict_trust_proxy_headers(self):
+        """仅当显式开启 COLAB_TRUST_PROXY_HEADERS=1 时信任代理 IP/协议头（防止回环或直连伪造 XFF 绕过限流）。"""
+        return (os.environ.get("COLAB_TRUST_PROXY_HEADERS") or "").strip().lower() in ("1", "true", "yes", "on")
+
+    @staticmethod
+    def _normalize_client_ip(raw_ip):
+        val = str(raw_ip or "").strip().strip("[]")
+        if not val or len(val) > 64 or _has_control_or_newline(val):
+            return ""
+        try:
+            ip_obj = ipaddress.ip_address(val)
+            if getattr(ip_obj, "ipv4_mapped", None) is not None:
+                ip_obj = ip_obj.ipv4_mapped
+            return str(ip_obj)
+        except ValueError:
+            return ""
+
+    def _get_client_ip(self):
+        peer_ip = ""
+        try:
+            peer_ip = self._normalize_client_ip(self.client_address[0] or "") or str(self.client_address[0] or "").strip()
+        except Exception:
+            peer_ip = "unknown"
+        if self._strict_trust_proxy_headers():
+            # 优先使用可信反代覆写的 X-Real-IP，否则合并多条 X-Forwarded-For 并取最右侧可信反代追加项
+            xri_all = self.headers.get_all("X-Real-IP") if hasattr(self.headers, "get_all") else None
+            xri_raw = (xri_all[-1] if xri_all else (self.headers.get("X-Real-IP") or ""))
+            xri = self._normalize_client_ip(xri_raw)
+            if xri:
+                return xri
+            xff_all = self.headers.get_all("X-Forwarded-For") if hasattr(self.headers, "get_all") else None
+            xff = ",".join(xff_all) if xff_all else (self.headers.get("X-Forwarded-For") or "")
+            xff = xff.strip()
+            if xff:
+                for part in reversed(xff.split(",")):
+                    norm = self._normalize_client_ip(part)
+                    if norm:
+                        return norm
+        return peer_ip or "unknown"
+
+    def _is_https_request(self):
+        if hasattr(self.connection, "cipher"):
+            return True
+        if self._strict_trust_proxy_headers():
+            proto_all = self.headers.get_all("X-Forwarded-Proto") if hasattr(self.headers, "get_all") else None
+            raw_proto = ",".join(proto_all) if proto_all else (self.headers.get("X-Forwarded-Proto") or "")
+            raw_p = raw_proto.rsplit(",", 1)[-1].strip().lower()
+            if raw_p == "https":
+                return True
+        return False
+
+    def _get_cookie(self, name):
+        cookie_hdrs = self.headers.get_all("Cookie") if hasattr(self.headers, "get_all") else None
+        if not cookie_hdrs:
+            single = self.headers.get("Cookie")
+            cookie_hdrs = [single] if single else []
+        for cookie_hdr in cookie_hdrs:
+            for part in str(cookie_hdr or "").split(";"):
+                k, sep, v = part.strip().partition("=")
+                if sep and k.strip() == name:
+                    return urllib.parse.unquote(v.strip())
+        return ""
+
+    def _build_session_cookie_header(self, token, max_age):
+        parts = [
+            f"{console_auth.SESSION_COOKIE_NAME}={token}",
+            "HttpOnly",
+            "SameSite=Lax",
+            "Path=/",
+            f"Max-Age={int(max_age)}",
+        ]
+        if self._is_https_request():
+            parts.append("Secure")
+        return "; ".join(parts)
+
+    def _build_clear_session_cookie_header(self):
+        parts = [
+            f"{console_auth.SESSION_COOKIE_NAME}=",
+            "HttpOnly",
+            "SameSite=Lax",
+            "Path=/",
+            "Max-Age=0",
+        ]
+        if self._is_https_request():
+            parts.append("Secure")
+        return "; ".join(parts)
+
+    def _build_clear_legacy_token_cookie_header(self):
+        parts = [
+            "colab_console_token=",
+            "SameSite=Lax",
+            "Path=/",
+            "Max-Age=0",
+        ]
+        if self._is_https_request():
+            parts.append("Secure")
+        return "; ".join(parts)
+
+    def _send_redirect(self, location, status=302):
+        self.send_response(status)
+        self.send_security_headers()
+        self.send_header("Location", location)
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
     def _trust_proxy_headers(self):
         if (os.environ.get("COLAB_TRUST_PROXY_HEADERS") or "").strip().lower() in ("1", "true", "yes", "on"):
             return True
@@ -11797,13 +12054,14 @@ class ConsoleHandler(http.server.BaseHTTPRequestHandler):
 
         # 入口层强制校验推理 API_TOKEN：
         # 1) 已配置 API_TOKEN（含 ninfer.env / api.env / local-api.token）则强制 Bearer 或 x-api-key 校验；
-        # 2) 公网已启用控制台口令（CONSOLE_AUTH_TOKEN 非空）但尚未配任何 API_TOKEN 时，Fail-Closed 拒绝匿名裸奔访问。
+        # 2) 公网已启用控制台口令（CONSOLE_AUTH_TOKEN 非空）或控制台内置登录门禁激活但尚未配任何 API_TOKEN 时，Fail-Closed 拒绝匿名裸奔访问。
         api_token = _resolve_gateway_api_token()
-        if not api_token and CONSOLE_AUTH_TOKEN:
+        console_token = (os.environ.get("COLAB_CONSOLE_AUTH_TOKEN") or CONSOLE_AUTH_TOKEN or "").strip()
+        if not api_token and (console_token or _is_console_login_active()):
             self.send_json(
                 {
                     "error": {
-                        "message": "公网反代 /v1 接口尚未配置推理 API_TOKEN，请先在控制台第 3 步配置 API_TOKEN 后再调用",
+                        "message": "公网反代 /v1 接口尚未配置推理 API_TOKEN，请先在控制台第 3 步或安全与密钥设置中配置 API_TOKEN 后再调用",
                         "type": "authentication_error",
                     }
                 },
@@ -12041,7 +12299,7 @@ class ConsoleHandler(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    def send_json(self, data, status=200, etag=None, cache_control="no-store", close_conn=False):
+    def send_json(self, data, status=200, etag=None, cache_control="no-store", close_conn=False, extra_headers=None):
         raw = json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         self._send_encoded_bytes(
             raw,
@@ -12049,42 +12307,76 @@ class ConsoleHandler(http.server.BaseHTTPRequestHandler):
             status=status,
             cache_control=cache_control,
             etag=etag,
+            extra_headers=extra_headers,
             close_conn=close_conn,
         )
 
-    def check_console_auth(self, close_on_fail=False):
-        """可选控制台访问令牌校验（仅当设置 COLAB_CONSOLE_AUTH_TOKEN 时启用）。"""
+    def _authenticate_request(self):
+        """统一校验请求身份：colab_console_sid Session Cookie → 控制台 PAT → COLAB_CONSOLE_AUTH_TOKEN。"""
+        login_active = _is_console_login_active()
         expected = (os.environ.get("COLAB_CONSOLE_AUTH_TOKEN") or CONSOLE_AUTH_TOKEN or "").strip()
-        if not expected:
-            return True
+
+        if login_active:
+            sid = self._get_cookie(console_auth.SESSION_COOKIE_NAME)
+            if sid:
+                sess = get_console_auth().validate_session(sid)
+                if sess is not None:
+                    return True, "session", sess
+
         auth_hdr = (self.headers.get("Authorization") or "").strip()
-        candidate = ""
+        bearer_or_hdr = ""
         if auth_hdr.lower().startswith("bearer "):
-            candidate = auth_hdr[7:].strip()
-        if not candidate:
-            candidate = (self.headers.get("X-Console-Token") or "").strip()
-        if not candidate:
-            cookie_hdr = self.headers.get("Cookie") or ""
-            for part in cookie_hdr.split(";"):
-                k, _, v = part.strip().partition("=")
-                if k == "colab_console_token" and v:
-                    candidate = urllib.parse.unquote(v.strip())
-                    break
-        if candidate and hmac.compare_digest(candidate.encode("utf-8"), expected.encode("utf-8")):
+            bearer_or_hdr = auth_hdr[7:].strip()
+        if not bearer_or_hdr:
+            bearer_or_hdr = (self.headers.get("X-Console-Token") or "").strip()
+
+        if login_active and bearer_or_hdr:
+            if get_console_auth().verify_pat(bearer_or_hdr):
+                return True, "pat", None
+
+        if expected:
+            candidate = bearer_or_hdr
+            if not candidate:
+                candidate = self._get_cookie("colab_console_token")
+            if candidate and hmac.compare_digest(candidate.encode("utf-8"), expected.encode("utf-8")):
+                return True, "env_token", None
+
+        if not login_active and not expected:
+            return True, "open", None
+
+        return False, "none", None
+
+    def check_console_auth(self, close_on_fail=False):
+        """控制台统一鉴权：Session Cookie → 控制台 PAT → COLAB_CONSOLE_AUTH_TOKEN。"""
+        ok, kind, sess = self._authenticate_request()
+        if ok:
+            self._auth_kind = kind
+            self._auth_session = sess
             return True
+        expected = (os.environ.get("COLAB_CONSOLE_AUTH_TOKEN") or CONSOLE_AUTH_TOKEN or "").strip()
+        login_active = _is_console_login_active()
+        if expected and not login_active:
+            msg = "未授权：请提供有效的控制台访问令牌（COLAB_CONSOLE_AUTH_TOKEN）"
+        else:
+            msg = "未授权：请先登录控制台或提供有效的控制台访问令牌"
         self.send_json(
-            {"ok": False, "msg": "未授权：请提供有效的控制台访问令牌（COLAB_CONSOLE_AUTH_TOKEN）"},
+            {
+                "ok": False,
+                "msg": msg,
+                "login_required": bool(login_active),
+                "auth_mode": "session" if login_active else "token",
+            },
             status=401,
             close_conn=close_on_fail,
         )
         return False
 
-    def validate_write_request(self):
+    def validate_write_request(self, require_auth=True):
         """写接口鉴权、CSRF 与内容类型防护；提前拒绝时关闭持久连接防止未消费请求体串包。"""
         if _SERVER_REEXEC_REQUESTED.is_set():
             self.send_json({"ok": False, "msg": "控制台正在执行在线更新热重启，请稍候重试"}, status=503, close_conn=True)
             return False
-        if not self.check_console_auth(close_on_fail=True):
+        if require_auth and not self.check_console_auth(close_on_fail=True):
             return False
         ctype = (self.headers.get("Content-Type") or "").lower()
         if not ctype.startswith("application/json"):
@@ -12115,7 +12407,37 @@ class ConsoleHandler(http.server.BaseHTTPRequestHandler):
         url = urllib.parse.urlparse(self.path)
         path = url.path
 
+        if path == "/login":
+            if not _is_console_login_active():
+                self._send_redirect("/", status=302)
+                return
+            ok_auth, _, _ = self._authenticate_request()
+            if ok_auth:
+                self._send_redirect("/", status=302)
+                return
+            login_html = ROOT / "web" / "login.html"
+            if not login_html.is_file():
+                self.send_json({"ok": False, "msg": "找不到登录页面 web/login.html"}, status=500, cache_control="no-store")
+                return
+            try:
+                raw_login = login_html.read_bytes()
+            except OSError:
+                self.send_json({"ok": False, "msg": "读取登录页面 web/login.html 失败"}, status=500, cache_control="no-store")
+                return
+            self._send_encoded_bytes(
+                raw_login,
+                "text/html; charset=utf-8",
+                status=200,
+                cache_control="no-store",
+            )
+            return
+
         if path in ("/", "/index.html", "/console"):
+            if _is_console_login_active():
+                ok_auth, _, _ = self._authenticate_request()
+                if not ok_auth:
+                    self._send_redirect("/login", status=302)
+                    return
             target_html = ROOT / "web" / "index.html"
             sig = _file_sig(target_html)
             if sig is None:
@@ -12176,6 +12498,61 @@ class ConsoleHandler(http.server.BaseHTTPRequestHandler):
             return
 
         if path.startswith("/api/") and not self.check_console_auth():
+            return
+
+        if path == "/api/auth/me":
+            if _is_console_login_active():
+                payload = get_console_auth().get_public_status(session_info=getattr(self, "_auth_session", None))
+            else:
+                payload = {
+                    "ok": True,
+                    "auth_enabled": False,
+                    "username": "",
+                    "using_default_password": False,
+                    "session_expires_at": 0,
+                    "config_path": "credentials/console_auth.json",
+                    "rate_limit": {
+                        "max_failures": console_auth.RATE_LIMIT_MAX_FAILURES,
+                        "lockout_min": console_auth.RATE_LIMIT_LOCKOUT_SEC // 60,
+                    },
+                }
+            self.send_json(payload, status=200, cache_control="no-store")
+            return
+
+        if path == "/api/auth/api-keys":
+            qs = urllib.parse.parse_qs(url.query)
+            reveal = str((qs.get("reveal") or ["0"])[0]).strip().lower() in ("1", "true", "yes")
+            gw_info = _resolve_gateway_api_token_info()
+            gw_tok = gw_info["token"]
+            gateway_payload = {
+                "configured": gw_info["configured"],
+                "source": gw_info["source"],
+                "rotatable": gw_info["rotatable"],
+                "masked_key": console_auth.mask_secret_key(gw_tok) if gw_tok else "",
+                "base_url_path": "/v1",
+            }
+            if reveal:
+                gateway_payload["key"] = gw_tok
+            mgr = get_console_auth()
+            if _is_console_login_active() or mgr.auth_file.is_file():
+                pat_info = mgr.get_pat_status()
+            else:
+                pat_info = {"enabled": False, "prefix": "", "created_at": 0}
+            env_token_active = bool((os.environ.get("COLAB_CONSOLE_AUTH_TOKEN") or CONSOLE_AUTH_TOKEN or "").strip())
+            self.send_json(
+                {
+                    "ok": True,
+                    "gateway": gateway_payload,
+                    "console_pat": {
+                        "enabled": bool(pat_info.get("enabled", False)),
+                        "prefix": str(pat_info.get("prefix") or ""),
+                        "created_at": int(pat_info.get("created_at") or 0),
+                        "env_token_active": env_token_active,
+                    },
+                },
+                status=200,
+                cache_control="no-store",
+            )
             return
 
         if path == "/api/setup/status":
@@ -12292,7 +12669,8 @@ class ConsoleHandler(http.server.BaseHTTPRequestHandler):
             self._proxy_v1_to_local_gateway("POST")
             return
 
-        if not self.validate_write_request():
+        require_auth = url.path not in ("/api/auth/login", "/api/auth/logout")
+        if not self.validate_write_request(require_auth=require_auth):
             return
 
         if (self.headers.get("Transfer-Encoding") or "").strip():
@@ -12319,6 +12697,175 @@ class ConsoleHandler(http.server.BaseHTTPRequestHandler):
                 raise ValueError("body must be JSON object")
         except Exception:
             self.send_json({"ok": False, "msg": "请求体不是合法 JSON 对象"}, status=400)
+            return
+
+        if url.path == "/api/auth/login":
+            if not _is_console_login_active():
+                self.send_json({"ok": False, "msg": "控制台内置登录门禁当前未启用"}, status=400, cache_control="no-store")
+                return
+            username = data.get("username", "")
+            password = data.get("password", "")
+            remember = bool(data.get("remember", False))
+            client_ip = self._get_client_ip()
+            mgr = get_console_auth()
+            res = mgr.verify_login(username, password, client_ip)
+            if res["status"] == 429:
+                retry_after = int(res.get("retry_after") or 60)
+                self.send_json(
+                    {"ok": False, "msg": res["msg"], "retry_after": retry_after},
+                    status=429,
+                    cache_control="no-store",
+                    extra_headers=[("Retry-After", str(retry_after))],
+                )
+                return
+            if not res["ok"]:
+                self.send_json(
+                    {
+                        "ok": False,
+                        "msg": res["msg"],
+                        "remaining_attempts": int(res.get("remaining_attempts", 0)),
+                    },
+                    status=401,
+                    cache_control="no-store",
+                )
+                return
+            old_sid = self._get_cookie(console_auth.SESSION_COOKIE_NAME)
+            if old_sid:
+                mgr.revoke_session(old_sid)
+            ua_hint = _summarize_user_agent(self.headers.get("User-Agent") or "")
+            sess = mgr.create_session(res["username"], remember=remember, ua_hint=ua_hint)
+            cookie_hdr = self._build_session_cookie_header(sess["token"], sess["max_age"])
+            self.send_json(
+                {
+                    "ok": True,
+                    "username": res["username"],
+                    "must_change_default": bool(res["using_default_password"]),
+                    "expires_at": int(sess["expires_at"]),
+                },
+                status=200,
+                cache_control="no-store",
+                extra_headers=[("Set-Cookie", cookie_hdr)],
+            )
+            return
+
+        if url.path == "/api/auth/logout":
+            sid = self._get_cookie(console_auth.SESSION_COOKIE_NAME)
+            if sid:
+                get_console_auth().revoke_session(sid)
+            self.send_json(
+                {"ok": True},
+                status=200,
+                cache_control="no-store",
+                extra_headers=[
+                    ("Set-Cookie", self._build_clear_session_cookie_header()),
+                    ("Set-Cookie", self._build_clear_legacy_token_cookie_header()),
+                ],
+            )
+            return
+
+        if url.path == "/api/auth/logout-all":
+            if not _is_console_login_active():
+                self.send_json({"ok": False, "msg": "控制台内置登录门禁当前未启用"}, status=400, cache_control="no-store")
+                return
+            include_current = bool(data.get("include_current", False))
+            cur_sid = self._get_cookie(console_auth.SESSION_COOKIE_NAME)
+            revoked = get_console_auth().revoke_all_sessions(except_token="" if include_current else cur_sid)
+            extra = (
+                [
+                    ("Set-Cookie", self._build_clear_session_cookie_header()),
+                    ("Set-Cookie", self._build_clear_legacy_token_cookie_header()),
+                ]
+                if include_current
+                else None
+            )
+            self.send_json(
+                {"ok": True, "revoked": revoked},
+                status=200,
+                cache_control="no-store",
+                extra_headers=extra,
+            )
+            return
+
+        if url.path == "/api/auth/credentials":
+            if not _is_console_login_active():
+                self.send_json({"ok": False, "msg": "控制台内置登录门禁当前未启用"}, status=400, cache_control="no-store")
+                return
+            cur_sid = self._get_cookie(console_auth.SESSION_COOKIE_NAME)
+            res = get_console_auth().update_credentials(
+                current_password=data.get("current_password", ""),
+                new_username=data.get("username"),
+                new_password=data.get("new_password"),
+                revoke_other_sessions=bool(data.get("revoke_other_sessions", True)),
+                current_token=cur_sid,
+                client_ip=self._get_client_ip(),
+            )
+            if not res["ok"]:
+                st_err = int(res.get("status") or 400)
+                extra_err = None
+                payload_err = {"ok": False, "msg": res["msg"]}
+                if st_err == 429:
+                    ra = int(res.get("retry_after") or 60)
+                    payload_err["retry_after"] = ra
+                    extra_err = [("Retry-After", str(ra))]
+                self.send_json(
+                    payload_err,
+                    status=st_err,
+                    cache_control="no-store",
+                    extra_headers=extra_err,
+                )
+                return
+            extra = None
+            ns = res.get("new_session")
+            if isinstance(ns, dict) and ns.get("token"):
+                extra = [("Set-Cookie", self._build_session_cookie_header(ns["token"], ns["max_age"]))]
+            self.send_json(
+                {
+                    "ok": True,
+                    "username": res["username"],
+                    "using_default_password": bool(res["using_default_password"]),
+                    "msg": res["msg"],
+                },
+                status=200,
+                cache_control="no-store",
+                extra_headers=extra,
+            )
+            return
+
+        if url.path == "/api/auth/api-keys/rotate-gateway":
+            res = rotate_gateway_api_token()
+            st_code = int(res.pop("status", 200))
+            self.send_json(res, status=st_code, cache_control="no-store")
+            return
+
+        if url.path == "/api/auth/api-keys/pat":
+            if not _is_console_login_active():
+                self.send_json({"ok": False, "msg": "控制台内置登录门禁当前未启用"}, status=400, cache_control="no-store")
+                return
+            action = str(data.get("action") or "").strip().lower()
+            mgr = get_console_auth()
+            if action == "generate":
+                res = mgr.generate_pat()
+                self.send_json(
+                    {
+                        "ok": True,
+                        "enabled": True,
+                        "token": res["token"],
+                        "prefix": res["prefix"],
+                        "created_at": res["created_at"],
+                    },
+                    status=200,
+                    cache_control="no-store",
+                )
+                return
+            if action == "revoke":
+                mgr.revoke_pat()
+                self.send_json({"ok": True, "enabled": False}, status=200, cache_control="no-store")
+                return
+            self.send_json(
+                {"ok": False, "msg": "无效的操作类型（仅支持 generate 或 revoke）"},
+                status=400,
+                cache_control="no-store",
+            )
             return
 
         if url.path == "/api/history/retention":
@@ -15280,8 +15827,17 @@ def _startup_history_housekeep():
         pass
 
 
-if __name__ == "__main__":
+def main():
+    global _ACTIVE_HTTPD, _CONSOLE_AUTH_BOOTSTRAPPED
     ensure_ssh_keypair()
+    _CONSOLE_AUTH_BOOTSTRAPPED = True
+    if not console_auth.is_auth_disabled_by_env():
+        auth_cfg = get_console_auth().ensure_initialized()
+        if not auth_cfg.get("enabled", True) and HOST not in ("127.0.0.1", "localhost", "::1"):
+            print("[安全告警] 当前监听非回环地址且 console_auth.json 已关闭登录门禁，请确保仅通过受控内网或带认证反向代理访问。", flush=True)
+    elif HOST not in ("127.0.0.1", "localhost", "::1"):
+        print("[安全告警] 当前监听非回环地址且已通过 COLAB_CONSOLE_AUTH_DISABLED=1 禁用控制台登录门禁，请确认仅用于受控测试环境。", flush=True)
+
     with ReusableThreadingTCPServer((HOST, PORT), ConsoleHandler) as httpd:
         _ACTIVE_HTTPD = httpd
 
@@ -15302,8 +15858,12 @@ if __name__ == "__main__":
         threading.Thread(target=_auto_start_daemon, daemon=True).start()
         threading.Thread(target=_update_check_daemon, daemon=True).start()
         print(f"Colab GPU Console v{APP_VERSION} 已启动: http://{HOST}:{PORT}", flush=True)
-        if HOST not in ("127.0.0.1", "localhost", "::1") and not (os.environ.get("COLAB_CONSOLE_AUTH_TOKEN") or CONSOLE_AUTH_TOKEN):
-            print("[安全提示] 当前监听非回环地址且未设置 COLAB_CONSOLE_AUTH_TOKEN，请确保仅通过宿主机 127.0.0.1 端口映射或带认证的反向代理访问。", flush=True)
+        if (
+            HOST not in ("127.0.0.1", "localhost", "::1")
+            and not _is_console_login_active()
+            and not (os.environ.get("COLAB_CONSOLE_AUTH_TOKEN") or CONSOLE_AUTH_TOKEN)
+        ):
+            print("[安全提示] 当前监听非回环地址且未启用控制台登录门禁或 COLAB_CONSOLE_AUTH_TOKEN，请确保仅通过宿主机 127.0.0.1 端口映射或带认证的反向代理访问。", flush=True)
         try:
             httpd.serve_forever()
         except KeyboardInterrupt:
@@ -15314,3 +15874,7 @@ if __name__ == "__main__":
     if _SERVER_REEXEC_REQUESTED.is_set():
         print("[updater] 端口已释放，正在执行原地无感热重启以加载新版本...", flush=True)
         os.execv(sys.executable, [sys.executable, "-B", str(Path(__file__).resolve()), *sys.argv[1:]])
+
+
+if __name__ == "__main__":
+    main()

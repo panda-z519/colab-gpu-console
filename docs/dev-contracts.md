@@ -22,7 +22,7 @@
 ## 2. 架构与依赖边界契约
 
 ### 2.1 零框架与最小依赖
-- **纯标准库优先**：`app/gateway.py`、`app/model_catalog.py`、`app/timing_history.py`、`app/updater.py` 以及除 `colab_api_assign.py` 外的全部 `scripts/ninfer/*.py` 必须 100% 仅使用 Python 3.12 标准库与仓内模块；仅 `app/server.py`、`app/account_pool.py` 与 `scripts/ninfer/colab_api_assign.py` 允许按需导入 `requirements.txt` 批准的 3 包生态（`colab_cli` / `keyring` / `google_auth_oauthlib`），由 `tests/test_dev_contracts.py` AST 守卫强制拦截。
+- **纯标准库优先**：`app/console_auth.py`、`app/gateway.py`、`app/model_catalog.py`、`app/timing_history.py`、`app/updater.py` 以及除 `colab_api_assign.py` 外的全部 `scripts/ninfer/*.py` 必须 100% 仅使用 Python 3.12 标准库与仓内模块；仅 `app/server.py`、`app/account_pool.py` 与 `scripts/ninfer/colab_api_assign.py` 允许按需导入 `requirements.txt` 批准的 3 包生态（`colab_cli` / `keyring` / `google_auth_oauthlib`），由 `tests/test_dev_contracts.py` AST 守卫强制拦截。
 - **固定 `requirements.txt`**：当前仅包含 `google-colab-cli==0.8.1`、`keyring==25.7.0`、`keyrings.alt==5.0.1`。未经明确确认不得新增第三方包；若确需变更 `requirements.txt`，必须同时评估对 `app/updater.py` 依赖变更拦截逻辑与 Docker 镜像构建的影响。
 - **前端零构建链**：`web/index.html` 是单一原生 HTML/CSS/JS 文件，严禁引入需要 `npm build` / bundler 的框架或外部运行时 CDN 脚本。
 - **宿主机隔离环境兼容**：调用 `colab` CLI 的辅助脚本（如 `colab_api_assign.py`、`account_pool.py`）需兼容 `uv` / `pipx` 等隔离虚拟环境（按 `colab` 首行 shebang 识别对应 Python 解释器），报错时输出清晰单行原因而非截断原始 Traceback。
@@ -182,10 +182,11 @@
 
 ## 7. 安全、鉴权与脱敏契约
 
-### 7.1 控制台与同端口 `/v1/*` 反代安全
-- **默认回环监听**：`docker-compose.yml` 与默认配置仅监听/映射 `127.0.0.1`；暴露非回环网络时要求配置 `COLAB_CONSOLE_AUTH_TOKEN`。
-- **同端口 `/v1/*` Fail-Closed**：当启用了 `COLAB_CONSOLE_AUTH_TOKEN` 且未配置任何有效 `API_TOKEN` 时，`app/server.py` 的 `/v1/*` 反代必须 Fail-Closed 返回 `401`，严禁匿名放行；同时受 `_V1_PROXY_SEM`（上限 `32`）并发限流保护。
-- **反代头信任边界**：`COLAB_TRUST_PROXY_HEADERS` 默认关闭，仅在确认控制台位于受信任反向代理之后才开启。
+### 7.1 控制台内置登录门禁与同端口 `/v1/*` 反代安全
+- **默认回环监听与内置登录门禁（`app/console_auth.py` + `web/login.html`）**：`docker-compose.yml` 默认仅映射 `127.0.0.1`；服务端启动默认初始化 `${COLAB_PRIVATE_DIR}/credentials/console_auth.json`（`0600`）开启内置账号密码登录门禁（默认凭据 `admin` / `colab-admin`，支持在配置文件中直接填明文 `password` 自动迁移为 `scrypt` 加盐哈希并清除明文，或通过设置页「安全与密钥」二次验密修改）；未登录前严禁泄露默认密码状态或账号是否存在；连续失败 5 次按客户端 IP 触发 15 分钟锁定（`429 Retry-After`）；会话摘要持久化于 `console_sessions.json`（`0600`），Cookie 强制 `HttpOnly; SameSite=Lax`（HTTPS / 可信反代 TLS 自动附加 `Secure`）；同时兼容脚本 PAT（`cgc_pat_*` 仅存哈希）与既有 `COLAB_CONSOLE_AUTH_TOKEN`。
+- **同端口 `/v1/*` Fail-Closed**：当启用了内置登录门禁或 `COLAB_CONSOLE_AUTH_TOKEN` 且未配置任何有效 `API_TOKEN` 时，`app/server.py` 的 `/v1/*` 反代必须 Fail-Closed 返回 `401`，严禁匿名放行；同时受 `_V1_PROXY_SEM`（上限 `32`）并发限流保护。
+- **反代头信任边界**：`COLAB_TRUST_PROXY_HEADERS` 默认关闭，仅在确认控制台位于受信任反向代理之后才开启；未开启时严禁信任 `X-Forwarded-For` / `X-Forwarded-Proto`。
+- **后台「安全与密钥」API 密钥获取与热轮换**：`GET /api/auth/api-keys` 默认仅返回掩码与来源，按需 `?reveal=1`（`Cache-Control: no-store`）返回明文；前端全部密码框与密钥展示框统一使用框内无边框小眼睛图标（`eye` ↔ `eye-off`）显隐，禁止文字显隐按钮；文件托管 `API_TOKEN` 轮换后 `0600` 原子写回并热同步运行中网关，环境变量托管密钥保持只读拒绝网页轮换。
 
 ### 7.2 写接口防跨站、防 SSRF 与原子落盘
 - **写接口校验**：所有状态变更 POST 接口校验 `Content-Type: application/json`、请求体大小不超过 `MAX_POST_BYTES`（`65536` 字节），并在携带 `Origin` / `Referer` 时强制同源校验。
@@ -246,6 +247,7 @@
 | 测试文件 | 覆盖的核心契约范围 |
 | --- | --- |
 | `tests/test_dev_contracts.py` | 机器契约守卫（AST 标准库导入边界、`requirements.txt` 锁版本、远端零 `rclone`、`COLAB_PRIVATE_DIR`、SHA-256、零外链 CDN、版本号同步、无凭据/路径泄露、契约文档链接与指令预算 + 反例自检） |
+| `tests/test_console_auth.py` | 内置安全登录门禁（`0600` 原子凭据与明文自动转 `scrypt`、防枚举、IP 防爆破限流、反代边界、`HttpOnly/Secure` 会话持久化、改账号/改密码、推理 `API_TOKEN` 显隐与热轮换、脚本 PAT、`/v1/*` Fail-Closed、脱敏与 Node `vm` 前端小眼睛校验） |
 | `tests/test_console_server.py` | 主控台路由、鉴权、`/v1/*` Fail-Closed 反代、脱敏、日志解析、保活续抢、CSS 嵌套 `@media` 守卫 |
 | `tests/test_multi_account.py` | 多账号沙箱隔离、1 账号 1 机拦截、`OCCUPIED` 停抢、账号登出/删除与凭据清理 |
 | `tests/test_save_readiness_and_multi_account_ui.py` | 配置保存、账号准入与槽位 Fail-Fast 阻断过期自愈（`blocker_gpu`、旧版 `last_error` 解析、重检/清登/停槽清理）及多账号 UI 回归 |

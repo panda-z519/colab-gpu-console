@@ -30,6 +30,7 @@ APPROVED_EXTERNAL_IMPORTS = {
 
 # 必须 100% 仅使用 Python 标准库与仓内模块（零第三方导入）的核心文件
 STRICT_STDLIB_ONLY_FILES = (
+    "app/console_auth.py",
     "app/engine_capabilities.py",
     "app/gateway.py",
     "app/github_star.py",
@@ -643,8 +644,8 @@ class DevContractsGuardTest(unittest.TestCase):
         )
 
     def test_web_index_has_zero_external_cdn_assets(self):
-        """契约 2.1：web/index.html 与 web/maintenance.html 必须保持单文件零外部 CDN JS/CSS 依赖。"""
-        for rel in ("web/index.html", "web/maintenance.html"):
+        """契约 2.1：web/index.html、web/login.html 与 web/maintenance.html 必须保持单文件零外部 CDN JS/CSS 依赖。"""
+        for rel in ("web/index.html", "web/login.html", "web/maintenance.html"):
             html = (ROOT / rel).read_text(encoding="utf-8")
             hits = find_external_web_assets(html)
             self.assertEqual(
@@ -697,6 +698,7 @@ class DevContractsGuardTest(unittest.TestCase):
         scan_files = [
             *(ROOT / "app").glob("*.py"),
             ROOT / "web" / "index.html",
+            ROOT / "web" / "login.html",
             ROOT / "web" / "maintenance.html",
             ROOT / "colab.sh",
             ROOT / "scripts" / "dev-local.sh",
