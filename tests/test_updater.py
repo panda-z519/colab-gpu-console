@@ -5,6 +5,7 @@ import io
 import json
 import os
 import shutil
+import subprocess
 import sys
 import tarfile
 import tempfile
@@ -514,6 +515,156 @@ class UpdaterServerIntegrationTests(unittest.TestCase):
             "/api/update/apply",
         ):
             self.assertIn(token, html)
+
+
+class UpdaterFrontendSandboxTests(unittest.TestCase):
+    """纯前端热更新轮询与防缓存刷新逻辑的 Node vm 真执行单测（不启停 HTTP 服务）。"""
+
+    def test_frontend_update_restart_probe_rejects_false_success_and_cache_busts(self):
+        """Node vm 真执行验证：502/503/504 反代断连、sawDisconnect=false 反例、防缓存 URL 与轮询状态机。"""
+        if not shutil.which("node"):
+            self.skipTest("缺少 node 运行时")
+        node_code = r"""
+            const fs = require("fs");
+            const vm = require("vm");
+            const html = fs.readFileSync(process.argv[1], "utf8");
+            const extractFn = name => {
+              const idx = html.indexOf(`function ${name}(`);
+              if (idx < 0) throw new Error(`未找到函数 ${name}`);
+              let depth = 0, started = false, end = -1;
+              for (let i = idx; i < html.length; i += 1) {
+                const ch = html[i];
+                if (ch === "{") { depth += 1; started = true; }
+                else if (ch === "}") {
+                  depth -= 1;
+                  if (started && depth === 0) { end = i + 1; break; }
+                }
+              }
+              if (end < 0) throw new Error(`函数 ${name} 大括号未闭合`);
+              return html.slice(idx, end);
+            };
+            const src = [
+              extractFn("evaluateUpdateRestartProbe"),
+              extractFn("buildCacheBustedReloadUrl"),
+              extractFn("isUpdateTransientError"),
+              extractFn("watchServerRestartAfterUpdate"),
+              extractFn("startUpdateProgressPolling"),
+            ].join("\n");
+
+            const toasts = [];
+            const replacedUrls = [];
+            let timerFn = null;
+            const sandbox = {
+              URL,
+              Date,
+              Number,
+              String,
+              Boolean,
+              App: { version: "6.8.3", updatePollTimer: 0, updateRestartWatchTimer: 0, updateReloadPending: false },
+              stopUpdatePolling: () => { timerFn = null; sandbox.App.updatePollTimer = 0; sandbox.App.updateRestartWatchTimer = 0; },
+              showToast: msg => toasts.push(String(msg)),
+              fetchUpdateStatus: async () => { throw new Error("HTTP 502 Bad Gateway"); },
+              setInterval: fn => { timerFn = fn; return 1; },
+              clearInterval: () => { timerFn = null; },
+              setTimeout: fn => { fn(); return 1; },
+              clearTimeout: () => {},
+              window: {
+                location: {
+                  href: "https://vps.example.com/sub/?tab=1&_upd=old_1#sec",
+                  replace: u => replacedUrls.push(String(u)),
+                  reload: () => replacedUrls.push("RELOAD"),
+                },
+              },
+              fetch: null,
+            };
+            vm.createContext(sandbox);
+            vm.runInContext(src, sandbox);
+
+            // 1. 反例：sawDisconnect=false 时连续 3 次返回旧版本仍必须 wait（绝不误报 stale_failed）
+            let s0 = 0;
+            const noDisc = [];
+            for (let i = 0; i < 3; i += 1) {
+              const r = sandbox.evaluateUpdateRestartProbe({ version: "6.8.3" }, "6.9.0", "6.8.3", false, s0);
+              s0 = r.nextSameVerStreak;
+              noDisc.push(r.action);
+            }
+
+            // 2. 反例：断连后连续 3 次返回旧版本 -> wait, wait, stale_failed
+            const r1 = sandbox.evaluateUpdateRestartProbe({ version: "6.8.3" }, "6.9.0", "6.8.3", true, 0);
+            const r2 = sandbox.evaluateUpdateRestartProbe({ version: "6.8.3" }, "6.9.0", "6.8.3", true, r1.nextSameVerStreak);
+            const r3 = sandbox.evaluateUpdateRestartProbe({ version: "6.8.3" }, "6.9.0", "6.8.3", true, r2.nextSameVerStreak);
+            const rOk = sandbox.evaluateUpdateRestartProbe({ version: "6.9.0" }, "6.9.0", "6.8.3", true, 0);
+
+            // 3. buildCacheBustedReloadUrl：保留原参数与 #hash、覆写旧 _upd、过滤特殊字符
+            const bustHash = sandbox.buildCacheBustedReloadUrl("https://vps.example.com/?tab=1&_upd=old_0#usage", "6.9.0<script>", 1700000000);
+
+            // 4. isUpdateTransientError：502/503/504 与网络错为 true，401/403/500 为 false
+            const transientChecks = {
+              n502: sandbox.isUpdateTransientError(502),
+              n503: sandbox.isUpdateTransientError(503),
+              n504: sandbox.isUpdateTransientError(504),
+              e502: sandbox.isUpdateTransientError(new Error("HTTP 502 Bad Gateway")),
+              eNet: sandbox.isUpdateTransientError(new TypeError("Failed to fetch")),
+              e401: sandbox.isUpdateTransientError(new Error("未授权访问，请先配置令牌")),
+              e403: sandbox.isUpdateTransientError(new Error("HTTP 403 Forbidden")),
+              e500: sandbox.isUpdateTransientError(new Error("HTTP 500 Internal Server Error")),
+            };
+
+            // 5. 端到端沙盒：startUpdateProgressPolling 遇反代 HTTP 502 -> 切入重启监测 -> 502 后收到 6.9.1 -> 带 _upd 刷新
+            (async () => {
+              const responses = [
+                { ok: false, status: 502, json: async () => ({}) },
+                { ok: true, status: 200, json: async () => ({ version: "6.9.1" }) },
+              ];
+              sandbox.fetch = async () => responses.shift();
+              sandbox.startUpdateProgressPolling("6.9.1", "6.8.3");
+              // tick 1: fetchUpdateStatus 抛 HTTP 502 -> 必须切入 watchServerRestartAfterUpdate 而非中止
+              await timerFn();
+              const enteredWatch = Boolean(sandbox.App.updateRestartWatchTimer);
+              // tick 2: /healthz 502
+              await timerFn();
+              // tick 3: /healthz 200 version=6.9.1 -> 触发防缓存跳转
+              await timerFn();
+              console.log(JSON.stringify({
+                noDisc,
+                r1, r2, r3, rOk,
+                bustHash,
+                transientChecks,
+                enteredWatch,
+                reloadPending: sandbox.App.updateReloadPending,
+                replacedUrls,
+                toasts,
+              }));
+            })().catch(e => { console.error(e); process.exit(1); });
+        """
+        proc = subprocess.run(
+            ["node", "-e", node_code, str(ROOT_DIR / "web" / "index.html")],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, msg=f"Node vm 执行失败: {proc.stderr}")
+        res = json.loads(proc.stdout.strip())
+        self.assertEqual(res["noDisc"], ["wait", "wait", "wait"])
+        self.assertEqual(res["r1"]["action"], "wait")
+        self.assertEqual(res["r2"]["action"], "wait")
+        self.assertEqual(res["r3"]["action"], "stale_failed")
+        self.assertIn("旧版本", res["r3"]["msg"])
+        self.assertEqual(res["rOk"]["action"], "reload")
+        self.assertIn("tab=1", res["bustHash"])
+        self.assertIn("_upd=6.9.0script_1700000000", res["bustHash"])
+        self.assertTrue(res["bustHash"].endswith("#usage"))
+        self.assertNotIn("old_0", res["bustHash"])
+        self.assertNotIn("<", res["bustHash"])
+        tc = res["transientChecks"]
+        self.assertTrue(tc["n502"] and tc["n503"] and tc["n504"] and tc["e502"] and tc["eNet"])
+        self.assertFalse(tc["e401"] or tc["e403"] or tc["e500"])
+        self.assertTrue(res["enteredWatch"])
+        self.assertTrue(res["reloadPending"])
+        self.assertEqual(len(res["replacedUrls"]), 1)
+        self.assertIn("_upd=6.9.1_", res["replacedUrls"][0])
+        self.assertTrue(res["replacedUrls"][0].endswith("#sec"))
 
 
 if __name__ == "__main__":

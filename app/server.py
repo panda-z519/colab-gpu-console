@@ -8,7 +8,12 @@
 import atexit
 import base64
 import configparser
+import contextlib
 import gzip
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
 import hashlib
 import hmac
 import http.client
@@ -50,7 +55,7 @@ import updater  # noqa: E402
 
 MAX_MACHINES = account_pool.MAX_MACHINES
 
-APP_VERSION = "6.9.0"
+APP_VERSION = "6.9.1"
 HOST = os.environ.get("COLAB_CONSOLE_HOST", "127.0.0.1")
 PORT = int(os.environ.get("COLAB_CONSOLE_PORT", "18888"))
 CONSOLE_AUTH_TOKEN = os.environ.get("COLAB_CONSOLE_AUTH_TOKEN", "").strip()
@@ -2090,6 +2095,15 @@ def _resolve_local_llm_port():
 
 _REMOTE_USAGE_SYNC_LOCK = threading.Lock()
 _REMOTE_USAGE_SEEN_B64 = {}
+_REMOTE_USAGE_SEEN_ST = {}
+_REMOTE_PROXY_UPGRADE_LOCK = threading.Lock()
+_REMOTE_PROXY_UPGRADE_COOLDOWN = {}
+_REMOTE_PROXY_UPGRADE_INFLIGHT = set()
+_KEEPALIVE_RELOAD_LOCK = threading.Lock()
+_KEEPALIVE_RELOAD_COOLDOWN = {}
+_KEEPALIVE_RELOAD_INFLIGHT = set()
+REMOTE_PROXY_AUTO_UPGRADE_COOLDOWN_SEC = 600.0
+KEEPALIVE_AUTO_RELOAD_COOLDOWN_SEC = 180.0
 
 
 def _resolve_gateway_usage_options():
@@ -2177,17 +2191,749 @@ def _record_gateway_usage_event(event):
         pass
 
 
+def _prune_cooldown_dict_locked(cooldown_map, now_m, max_size=64, max_age_sec=3600.0):
+    """清理过期的冷却时间戳条目并控制上限，防止长期运行字典无限增长。"""
+    if len(cooldown_map) < max_size:
+        return
+    expired = [k for k, ts in cooldown_map.items() if ts <= 0.0 or (now_m - ts) >= max_age_sec]
+    for k in expired:
+        cooldown_map.pop(k, None)
+    if len(cooldown_map) >= max_size:
+        oldest = sorted(cooldown_map.items(), key=lambda kv: kv[1])[: max(1, len(cooldown_map) - max_size // 2)]
+        for k, _ in oldest:
+            cooldown_map.pop(k, None)
+
+
+def _split_keepalive_scoped_key(ka_key):
+    """安全拆分 keepalive 隔离键：仅当 `--` 前缀属于已注册的非默认账号时拆分，防止主账号含 `--` 会话名被误拆并创建孤儿沙箱。"""
+    key = str(ka_key or "").strip()
+    if not key:
+        return None, ""
+    if "--" in key:
+        aid_cand, sess_cand = key.split("--", 1)
+        aid_norm, ok_id = account_pool.parse_account_id(aid_cand)
+        if ok_id and aid_norm != account_pool.DEFAULT_ACCOUNT_ID and SESSION_NAME_RE.match(sess_cand):
+            try:
+                known_non_default = {
+                    str(a.get("id") or "").strip().lower()
+                    for a in account_pool.list_accounts(PRIVATE_DIR)
+                    if isinstance(a, dict) and str(a.get("id") or "").strip().lower() != account_pool.DEFAULT_ACCOUNT_ID
+                }
+            except Exception:
+                known_non_default = set()
+            if aid_norm in known_non_default:
+                return aid_norm, sess_cand
+    if SESSION_NAME_RE.match(key):
+        return account_pool.DEFAULT_ACCOUNT_ID, key
+    return None, ""
+
+
+@contextlib.contextmanager
+def _keepalive_flock_context(ka_key):
+    """与 slot_worker.py 共享的按会话文件锁，消除杀旧保活与巡检拉新保活之间的跨进程双跑竞态。"""
+    if fcntl is None or not ka_key:
+        yield
+        return
+    PRIVATE_DIR.mkdir(parents=True, exist_ok=True)
+    lock_path = PRIVATE_DIR / f".keepalive-{ka_key}.lock"
+    fh = None
+    try:
+        fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+        fh = os.fdopen(fd, "a+", encoding="utf-8")
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+    except OSError:
+        if fh is not None:
+            try:
+                fh.close()
+            except OSError:
+                pass
+            fh = None
+    try:
+        yield
+    finally:
+        if fh is not None:
+            try:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                pass
+            try:
+                fh.close()
+            except OSError:
+                pass
+
+
+def _resolve_frozen_keepalive_params(session_name, account_id="default"):
+    """优先从活跃槽位冻结计划 slot-<sid>.plan.json 读取保活参数，避免重载时被全局配置漂移覆盖。"""
+    cfg = load_config()
+    params = {
+        "interval": clamp_int(cfg.get("interval", 120), 10, 1800, 120),
+        "keepaliveMode": "readonly" if str(cfg.get("keepaliveMode", "dual")).lower() == "readonly" else "dual",
+        "keepaliveTorchEnabled": bool(cfg.get("keepaliveTorchEnabled", True)),
+        "keepaliveTorchInterval": clamp_int(cfg.get("keepaliveTorchInterval", 300), 60, 1800, 300),
+    }
+    meta = _resolve_slot_meta_for_session(session_name, account_id=account_id)
+    sid = int(meta.get("slot_id") or 0)
+    if 1 <= sid <= MAX_MACHINES:
+        plan_path = PRIVATE_DIR / f"slot-{sid}.plan.json"
+        if plan_path.is_file():
+            try:
+                plan = json.loads(plan_path.read_text(encoding="utf-8"))
+                if isinstance(plan, dict):
+                    if plan.get("keepaliveInterval") is not None or plan.get("interval") is not None:
+                        params["interval"] = clamp_int(
+                            plan.get("keepaliveInterval", plan.get("interval", params["interval"])),
+                            10,
+                            1800,
+                            params["interval"],
+                        )
+                    if "keepaliveMode" in plan:
+                        params["keepaliveMode"] = (
+                            "readonly" if str(plan.get("keepaliveMode") or "dual").lower() == "readonly" else "dual"
+                        )
+                    if "keepaliveTorchEnabled" in plan:
+                        params["keepaliveTorchEnabled"] = bool(plan.get("keepaliveTorchEnabled"))
+                    if "keepaliveTorchInterval" in plan:
+                        params["keepaliveTorchInterval"] = clamp_int(
+                            plan.get("keepaliveTorchInterval"),
+                            60,
+                            1800,
+                            params["keepaliveTorchInterval"],
+                        )
+            except Exception:
+                pass
+    return params
+
+
+def _is_vps_frp_mode():
+    try:
+        return resolve_endpoint_info().get("access_mode") != "local_forward"
+    except Exception:
+        return False
+
+
+def _collect_online_non_keepalive_sessions():
+    """收集当前所有处于在线态且非「仅保活」的会话列表，用于 VPS+FRP 远端用量同步与代理热升级。"""
+    seen = set()
+    excluded_keepalive_only = set()
+    sessions = []
+
+    def _mark_excluded(aid_raw, sess_raw):
+        sess = str(sess_raw or "").strip()
+        if not sess or not SESSION_NAME_RE.match(sess):
+            return
+        aid, ok = account_pool.parse_account_id(aid_raw)
+        if not ok:
+            return
+        excluded_keepalive_only.add(account_pool.account_scoped_key(aid, sess))
+
+    def _add(aid_raw, sess_raw, slot_meta=None):
+        sess = str(sess_raw or "").strip()
+        if not sess or not SESSION_NAME_RE.match(sess):
+            return
+        aid, ok = account_pool.parse_account_id(aid_raw)
+        if not ok:
+            return
+        skey = account_pool.account_scoped_key(aid, sess)
+        if skey in seen or skey in excluded_keepalive_only:
+            return
+        seen.add(skey)
+        meta = dict(slot_meta) if isinstance(slot_meta, dict) else _resolve_slot_meta_for_session(sess, account_id=aid)
+        meta["session_name"] = sess
+        meta["account_id"] = aid
+        sessions.append((aid, sess, meta))
+
+    for sid in range(1, MAX_MACHINES + 1):
+        st_path = PRIVATE_DIR / f"slot-{sid}.status.json"
+        if not st_path.is_file():
+            continue
+        try:
+            s = json.loads(st_path.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if not isinstance(s, dict):
+            continue
+        sess = str(s.get("session") or "").strip()
+        aid = s.get("account_id") or account_pool.DEFAULT_ACCOUNT_ID
+        if s.get("keepalive_only"):
+            _mark_excluded(aid, sess)
+            continue
+        if str(s.get("state") or "").strip().lower() != "online":
+            continue
+        if not sess:
+            continue
+        if get_slot_worker_pid(sid) or is_keepalive_running(sess, account_id=aid):
+            _add(aid, sess, {
+                "slot_id": sid,
+                "run_id": str(s.get("run_id") or "").strip(),
+                "engine": str(s.get("engine") or "").strip(),
+                "model_id": str(s.get("model_id") or s.get("model_name") or "").strip(),
+            })
+
+    if SLOTS_FILE.is_file():
+        try:
+            raw = json.loads(SLOTS_FILE.read_text(encoding="utf-8"))
+            for s in (raw.get("slots") or []):
+                if not isinstance(s, dict):
+                    continue
+                sess = str(s.get("session") or "").strip()
+                aid = s.get("account_id") or account_pool.DEFAULT_ACCOUNT_ID
+                if s.get("keepalive_only"):
+                    _mark_excluded(aid, sess)
+                    continue
+                if str(s.get("state") or "").strip().lower() != "online":
+                    continue
+                if sess and is_keepalive_running(sess, account_id=aid):
+                    _add(aid, sess, {
+                        "slot_id": clamp_int(s.get("slot_id"), 1, MAX_MACHINES, 0),
+                        "run_id": str(s.get("run_id") or "").strip(),
+                        "engine": str(s.get("engine") or "").strip(),
+                        "model_id": str(s.get("model_id") or s.get("model_name") or "").strip(),
+                    })
+        except Exception:
+            pass
+
+    # 兼容传统单机或独立接管保活在线会话（仅在确有运行中保活进程且未被标记为仅保活时纳入）
+    if PRIVATE_DIR.is_dir():
+        for pid_path in sorted(PRIVATE_DIR.glob("keepalive-*.pid")):
+            ka_key = pid_path.name[len("keepalive-"):-len(".pid")]
+            if not ka_key or ka_key in excluded_keepalive_only:
+                continue
+            aid_norm, sess_p = _split_keepalive_scoped_key(ka_key)
+            if not aid_norm or not sess_p:
+                continue
+            if is_keepalive_running(sess_p, account_id=aid_norm):
+                _add(aid_norm, sess_p)
+    return sessions
+
+
+def _is_keepalive_pid_for_session(pid_val, session_name):
+    """精确校验 PID 为存活中的目标会话 keepalive.sh 进程（按首位置参数严格匹配，杜绝跨会话或宽泛 bash 误杀）。"""
+    try:
+        kp = int(pid_val)
+    except (TypeError, ValueError):
+        return False
+    sess = str(session_name or "").strip()
+    if kp <= 1 or not sess or not SESSION_NAME_RE.match(sess):
+        return False
+    sess_pat = re.compile(rf"(?:^|[\s/])keepalive\.sh\s+{re.escape(sess)}(?:\s|$)")
+    procfs_info = _procfs_read_pid_state_cmd(kp)
+    if procfs_info is not None:
+        state, command = procfs_info
+        return state != "MISSING" and "Z" not in state and "X" not in state and bool(sess_pat.search(command))
+    try:
+        proc = subprocess.run(
+            ["ps", "-o", "stat=,args=", "-p", str(kp)],
+            stdin=subprocess.DEVNULL,
+            text=True,
+            capture_output=True,
+            timeout=2,
+        )
+        out = (proc.stdout or "").strip()
+        if not out:
+            return False
+        parts = out.split(None, 1)
+        st_str = parts[0].upper() if parts else ""
+        cmd_str = parts[1] if len(parts) > 1 else ""
+        return ("Z" not in st_str) and ("X" not in st_str) and bool(sess_pat.search(cmd_str))
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def _terminate_pid_safely(kp, sig):
+    """安全终止目标进程组或单进程，绝不向控制台自身进程组发信号。"""
+    try:
+        my_pgid = os.getpgrp()
+    except OSError:
+        my_pgid = -1
+    try:
+        target_pgid = os.getpgid(kp)
+    except OSError:
+        target_pgid = -1
+    if target_pgid > 1 and target_pgid != my_pgid:
+        try:
+            os.killpg(target_pgid, sig)
+            return True
+        except OSError:
+            pass
+    try:
+        os.kill(kp, sig)
+        return True
+    except OSError:
+        return False
+
+
+def _reload_stale_keepalive_for_session(session_name, account_id="default", force=False, pre_claimed=False):
+    """无损重载过旧的 keepalive.sh 进程（持锁防 TOCTOU、跨进程 flock 防双跑、继承槽位冻结参数、绝不释放 GPU 或撤防续抢）。"""
+    sess = str(session_name or "").strip()
+    if not sess or not SESSION_NAME_RE.match(sess):
+        return False, "invalid_session"
+    aid, ok_id = account_pool.parse_account_id(account_id)
+    if not ok_id:
+        return False, "invalid_account"
+    ka_script = ROOT / "scripts" / "ninfer" / "keepalive.sh"
+    if not ka_script.is_file():
+        return False, "missing_script"
+    ka_key = account_pool.account_scoped_key(aid, sess)
+    pid_path = PRIVATE_DIR / f"keepalive-{ka_key}.pid"
+
+    now_m = time.monotonic()
+    claimed = bool(pre_claimed)
+    with _KEEPALIVE_RELOAD_LOCK:
+        if not claimed:
+            if ka_key in _KEEPALIVE_RELOAD_INFLIGHT:
+                return False, "in_progress"
+            last_ts = _KEEPALIVE_RELOAD_COOLDOWN.get(ka_key, 0.0)
+            if not force and last_ts > 0.0 and (now_m - last_ts) < KEEPALIVE_AUTO_RELOAD_COOLDOWN_SEC:
+                return False, "cooldown"
+            _prune_cooldown_dict_locked(_KEEPALIVE_RELOAD_COOLDOWN, now_m)
+            _KEEPALIVE_RELOAD_INFLIGHT.add(ka_key)
+            claimed = True
+
+    try:
+        if is_stopping() or _is_explicit_stop_active():
+            return False, "stopping"
+
+        with _keepalive_flock_context(ka_key):
+            if is_stopping() or _is_explicit_stop_active():
+                return False, "stopping"
+            if not pid_path.is_file():
+                return False, "not_running"
+            try:
+                kp = int(pid_path.read_text(encoding="utf-8").strip())
+            except (OSError, ValueError):
+                return False, "bad_pid"
+            if not _is_keepalive_pid_for_session(kp, sess):
+                return False, "not_keepalive"
+
+            if not force:
+                try:
+                    script_mtime = ka_script.stat().st_mtime
+                    pid_mtime = pid_path.stat().st_mtime
+                    if pid_mtime + 1.5 >= script_mtime:
+                        # 兜底：仅当健康探活已是 health=200 且仍完全缺少 usage_b64/usage_st 时判为旧版脚本，避免模型加载中/仅保活反复重载
+                        st_path = PRIVATE_DIR / f"keepalive-{ka_key}.status"
+                        st_txt = st_path.read_text(encoding="utf-8", errors="ignore") if st_path.is_file() else ""
+                        is_legacy_healthy_line = (
+                            st_txt.startswith("ALIVE ")
+                            and ("health=200" in st_txt)
+                            and ("usage_b64=" not in st_txt)
+                            and ("usage_st=" not in st_txt)
+                        )
+                        if not is_legacy_healthy_line:
+                            return False, "already_fresh"
+                except OSError:
+                    pass
+
+            with _KEEPALIVE_RELOAD_LOCK:
+                _KEEPALIVE_RELOAD_COOLDOWN[ka_key] = time.monotonic()
+
+            if not _terminate_pid_safely(kp, signal.SIGTERM):
+                return False, "kill_failed"
+
+            # 等待 5.5s 覆盖 keepalive.sh 内部 run_with_hard_timeout (3s+2s) 优雅清理窗口，避免遗留孤儿 colab exec 与 .ka-out.*
+            deadline = time.monotonic() + 5.5
+            while time.monotonic() < deadline:
+                if not _is_keepalive_pid_for_session(kp, sess):
+                    break
+                time.sleep(0.15)
+            if _is_keepalive_pid_for_session(kp, sess):
+                _terminate_pid_safely(kp, signal.SIGKILL)
+                kill_deadline = time.monotonic() + 1.5
+                while time.monotonic() < kill_deadline:
+                    if not _is_keepalive_pid_for_session(kp, sess):
+                        break
+                    time.sleep(0.1)
+            if _is_keepalive_pid_for_session(kp, sess):
+                return False, "old_still_alive"
+
+            try:
+                if pid_path.is_file():
+                    cur_txt = pid_path.read_text(encoding="utf-8", errors="ignore").strip()
+                    if cur_txt == str(kp):
+                        pid_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+            if is_stopping() or _is_explicit_stop_active():
+                return False, "stopping"
+
+            ka_params = _resolve_frozen_keepalive_params(sess, account_id=aid)
+            interval = ka_params["interval"]
+            env = account_pool.build_account_env(PRIVATE_DIR, aid) if aid != account_pool.DEFAULT_ACCOUNT_ID else os.environ.copy()
+            env["COLAB_PRIVATE_DIR"] = str(PRIVATE_DIR)
+            env["COLAB_ACCOUNT_ID"] = aid
+            env["KEEPALIVE_MODE"] = ka_params["keepaliveMode"]
+            env["KEEPALIVE_TORCH_ENABLED"] = "true" if ka_params["keepaliveTorchEnabled"] else "false"
+            env["KEEPALIVE_TORCH_INTERVAL"] = str(ka_params["keepaliveTorchInterval"])
+            LOG_DIR.mkdir(parents=True, exist_ok=True)
+            try:
+                child = subprocess.Popen(
+                    ["bash", str(ka_script), sess, str(interval)],
+                    cwd=str(ROOT),
+                    env=env,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    start_new_session=True,
+                )
+                # 后台轻量收割退出态，避免由 server.py 派生的保活进程退出后残留 <defunct> 僵尸
+                threading.Thread(target=child.wait, daemon=True, name=f"ka-reap-{ka_key[:20]}").start()
+            except OSError as exc:
+                return False, f"spawn_failed:{exc}"
+
+            # 持锁短等新版 keepalive.sh 落盘新 PID 文件，彻底封闭 slot_worker 并发双拉窗口
+            pid_wait_end = time.monotonic() + 0.6
+            child_pid_str = str(getattr(child, "pid", "") or "")
+            while child_pid_str and time.monotonic() < pid_wait_end:
+                try:
+                    if pid_path.is_file() and pid_path.read_text(encoding="utf-8", errors="ignore").strip() == child_pid_str:
+                        break
+                except OSError:
+                    pass
+                if child.poll() is not None:
+                    break
+                time.sleep(0.05)
+
+        with _REMOTE_USAGE_SYNC_LOCK:
+            _REMOTE_USAGE_SEEN_B64.pop(ka_key, None)
+            _REMOTE_USAGE_SEEN_ST.pop(ka_key, None)
+        _append_window_log(f"热更新后已无损重载会话「{sess}」（账号：{aid}）的保活脚本（未释放显卡）")
+        return True, "reloaded"
+    finally:
+        if claimed:
+            with _KEEPALIVE_RELOAD_LOCK:
+                _KEEPALIVE_RELOAD_INFLIGHT.discard(ka_key)
+
+
+def _reload_stale_keepalives_after_restart(force_all=False):
+    """启动/热重启后扫描并无损重载所有过旧的 keepalive.sh 进程（绝不释放 GPU 或撤销续抢布防）。"""
+    reloaded = []
+    if not PRIVATE_DIR.is_dir():
+        return reloaded
+    for pid_path in sorted(PRIVATE_DIR.glob("keepalive-*.pid")):
+        ka_key = pid_path.name[len("keepalive-"):-len(".pid")]
+        if not ka_key:
+            continue
+        aid_p, sess_p = _split_keepalive_scoped_key(ka_key)
+        if not aid_p or not sess_p:
+            continue
+        ok, _reason = _reload_stale_keepalive_for_session(sess_p, account_id=aid_p, force=force_all)
+        if ok:
+            reloaded.append(ka_key)
+    return reloaded
+
+
+def _parse_remote_usage_probe_output(raw_out):
+    """从远端探针标准输出解析 USAGE_SYNC_JSON={...} 或 USAGE_SYNC_STATUS=<code>。"""
+    snap = None
+    status_code = ""
+    for line in str(raw_out or "").splitlines():
+        s = line.strip()
+        if s.startswith("USAGE_SYNC_JSON="):
+            try:
+                obj = json.loads(s[len("USAGE_SYNC_JSON="):])
+                if isinstance(obj, dict):
+                    snap = obj
+            except Exception:
+                pass
+        elif s.startswith("USAGE_SYNC_STATUS="):
+            status_code = s[len("USAGE_SYNC_STATUS="):].strip()
+    return snap, status_code
+
+
+def _sync_or_upgrade_remote_compat_proxy(session_name, account_id="default", force=False, allow_upgrade=True):
+    """探测远端 /_compat/usage-stats；若为 200 直接入账，若为 404 且允许则无感热升 /content/compat_proxy.py（绝不重启推理引擎）。"""
+    sess = str(session_name or "").strip()
+    if not sess or not SESSION_NAME_RE.match(sess):
+        return {"ok": False, "action": "invalid_session", "msg": "会话名称无效"}
+    aid, ok_id = account_pool.parse_account_id(account_id)
+    if not ok_id:
+        return {"ok": False, "action": "invalid_account", "msg": "账号标识无效"}
+    sync_key = account_pool.account_scoped_key(aid, sess)
+    now_m = time.monotonic()
+
+    with _REMOTE_PROXY_UPGRADE_LOCK:
+        if sync_key in _REMOTE_PROXY_UPGRADE_INFLIGHT:
+            return {"ok": False, "action": "in_progress", "msg": f"会话「{sess}」正在同步远端统计代理，请稍候"}
+        last_ts = _REMOTE_PROXY_UPGRADE_COOLDOWN.get(sync_key, 0.0)
+        if not force and last_ts > 0.0 and (now_m - last_ts) < REMOTE_PROXY_AUTO_UPGRADE_COOLDOWN_SEC:
+            return {"ok": False, "action": "cooldown", "msg": "自动热升级冷却中"}
+        _prune_cooldown_dict_locked(_REMOTE_PROXY_UPGRADE_COOLDOWN, now_m)
+        _REMOTE_PROXY_UPGRADE_INFLIGHT.add(sync_key)
+        _REMOTE_PROXY_UPGRADE_COOLDOWN[sync_key] = now_m
+
+    try:
+        env = account_pool.build_account_env(PRIVATE_DIR, aid) if aid != account_pool.DEFAULT_ACCOUNT_ID else os.environ.copy()
+        env["COLAB_PRIVATE_DIR"] = str(PRIVATE_DIR)
+        env["COLAB_ACCOUNT_ID"] = aid
+
+        probe_py = (
+            "import json, os, urllib.error, urllib.request\n"
+            "spec = {}\n"
+            "if os.path.isfile('/content/deploy-spec.json'):\n"
+            "    try:\n"
+            "        spec = json.loads(open('/content/deploy-spec.json', encoding='utf-8').read())\n"
+            "    except Exception:\n"
+            "        spec = {}\n"
+            "if isinstance(spec, dict) and spec and spec.get('compat_proxy') is not True:\n"
+            "    print('USAGE_SYNC_STATUS=proxy_disabled')\n"
+            "    raise SystemExit(0)\n"
+            "try:\n"
+            "    with urllib.request.urlopen('http://127.0.0.1:18080/_compat/usage-stats', timeout=3) as r:\n"
+            "        raw = r.read(32768).decode('utf-8', 'replace')\n"
+            "        parsed = json.loads(raw)\n"
+            "        print('USAGE_SYNC_STATUS=200')\n"
+            "        print('USAGE_SYNC_JSON=' + json.dumps(parsed, ensure_ascii=False, separators=(',', ':')))\n"
+            "except urllib.error.HTTPError as e:\n"
+            "    print(f'USAGE_SYNC_STATUS=http{e.code}')\n"
+            "except Exception as e:\n"
+            "    print(f'USAGE_SYNC_STATUS=err:{type(e).__name__}')\n"
+        )
+        probe_b64 = base64.b64encode(probe_py.encode("utf-8")).decode("ascii")
+        probe_cmd = [
+            "colab", "ssh", "-s", sess, "--",
+            f"python3 -c \"import base64;exec(base64.b64decode('{probe_b64}'))\"",
+        ]
+        p1 = subprocess.run(probe_cmd, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=28, check=False)
+        snap, st_code = _parse_remote_usage_probe_output(p1.stdout)
+        if st_code == "proxy_disabled":
+            return {
+                "ok": True,
+                "action": "skipped_no_proxy",
+                "session": sess,
+                "account_id": aid,
+                "msg": f"会话「{sess}」当前推理引擎未启用 compat_proxy（如 vLLM-Omni），无需同步远端统计代理",
+            }
+        if snap and str(snap.get("boot_id") or "").strip():
+            meta = _resolve_slot_meta_for_session(sess, account_id=aid)
+            meta["session_name"] = sess
+            meta["account_id"] = aid
+            res = token_usage.apply_remote_usage_snapshot(
+                sync_key=sync_key,
+                boot_id=str(snap.get("boot_id") or ""),
+                snapshot=snap,
+                meta=meta,
+                db_path=timing_history.get_db_path(PRIVATE_DIR),
+            )
+            return {
+                "ok": bool(res.get("ok")),
+                "action": "synced",
+                "session": sess,
+                "account_id": aid,
+                "applied": bool(res.get("applied")),
+                "msg": f"会话「{sess}」已同步远端用量快照" if res.get("ok") else f"会话「{sess}」远端快照落库降级：{redact_secrets(res.get('error') or '')[:80]}",
+            }
+
+        if st_code != "http404" or not allow_upgrade:
+            err_detail = st_code or f"ssh_rc={p1.returncode}"
+            err_msg = f"远端节点「{sess}」用量探活未就绪（{redact_secrets(err_detail)[:80]}）"
+            token_usage.record_remote_sync_error(sync_key, err_msg, db_path=timing_history.get_db_path(PRIVATE_DIR))
+            return {"ok": False, "action": "probe_failed", "session": sess, "account_id": aid, "msg": err_msg}
+
+        local_proxy = ROOT / "scripts" / "ninfer" / "compat_proxy.py"
+        if not local_proxy.is_file():
+            err_msg = "本地缺少 scripts/ninfer/compat_proxy.py，无法同步远端统计代理"
+            token_usage.record_remote_sync_error(sync_key, err_msg, db_path=timing_history.get_db_path(PRIVATE_DIR))
+            return {"ok": False, "action": "missing_local_proxy", "session": sess, "account_id": aid, "msg": err_msg}
+
+        # 原子上传新版 compat_proxy.py 至临时文件，绝不覆盖半成品
+        up = subprocess.run(
+            ["colab", "upload", "-s", sess, str(local_proxy), "/content/.compat_proxy.py.new"],
+            env=env,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=35,
+            check=False,
+        )
+        if up.returncode != 0:
+            err_msg = f"上传新版 compat_proxy.py 到「{sess}」失败：{redact_secrets(up.stderr or up.stdout or '')[:100]}"
+            token_usage.record_remote_sync_error(sync_key, err_msg, db_path=timing_history.get_db_path(PRIVATE_DIR))
+            return {"ok": False, "action": "upload_failed", "session": sess, "account_id": aid, "msg": err_msg}
+
+        # 远端语法预检 + 核验 compat_proxy 与 supervise.py 存活 + 强制备份成功才覆写 + 先验 JSON 与 boot_id 再删备份（超时自动回滚）
+        swap_py = (
+            "import json, os, py_compile, shutil, subprocess, sys, time, urllib.error, urllib.request\n"
+            "tmp = '/content/.compat_proxy.py.new'\n"
+            "dst = '/content/compat_proxy.py'\n"
+            "bak = '/content/.compat_proxy.py.bak'\n"
+            "spec_p = '/content/deploy-spec.json'\n"
+            "try:\n"
+            "    py_compile.compile(tmp, doraise=True)\n"
+            "except Exception as e:\n"
+            "    try: os.unlink(tmp)\n"
+            "    except OSError: pass\n"
+            "    print(f'USAGE_SYNC_STATUS=compile_err:{type(e).__name__}')\n"
+            "    raise SystemExit(2)\n"
+            "try:\n"
+            "    spec = json.loads(open(spec_p, encoding='utf-8').read())\n"
+            "except Exception:\n"
+            "    spec = {}\n"
+            "if not isinstance(spec, dict) or spec.get('compat_proxy') is not True:\n"
+            "    try: os.unlink(tmp)\n"
+            "    except OSError: pass\n"
+            "    print('USAGE_SYNC_STATUS=proxy_disabled')\n"
+            "    raise SystemExit(3)\n"
+            "sup = subprocess.run(['pgrep', '-f', '[p]ython3 /content/supervise\\\\.py'], capture_output=True)\n"
+            "if sup.returncode != 0:\n"
+            "    try: os.unlink(tmp)\n"
+            "    except OSError: pass\n"
+            "    print('USAGE_SYNC_STATUS=no_supervise')\n"
+            "    raise SystemExit(4)\n"
+            "has_bak = False\n"
+            "if os.path.isfile(dst):\n"
+            "    try:\n"
+            "        shutil.copy2(dst, bak)\n"
+            "        has_bak = True\n"
+            "    except OSError:\n"
+            "        try: os.unlink(tmp)\n"
+            "        except OSError: pass\n"
+            "        print('USAGE_SYNC_STATUS=backup_err')\n"
+            "        raise SystemExit(6)\n"
+            "os.replace(tmp, dst)\n"
+            "subprocess.run(['pkill', '-TERM', '-f', '[p]ython3 /content/compat_proxy\\\\.py'], check=False)\n"
+            "deadline = time.monotonic() + 22.0\n"
+            "last_st = 'wait_timeout'\n"
+            "while time.monotonic() < deadline:\n"
+            "    time.sleep(1.0)\n"
+            "    try:\n"
+            "        with urllib.request.urlopen('http://127.0.0.1:18080/_compat/usage-stats', timeout=2) as r:\n"
+            "            if getattr(r, 'status', 200) == 200:\n"
+            "                raw = r.read(32768).decode('utf-8', 'replace')\n"
+            "                parsed = json.loads(raw)\n"
+            "                if isinstance(parsed, dict) and str(parsed.get('boot_id') or '').strip():\n"
+            "                    if has_bak:\n"
+            "                        try: os.unlink(bak)\n"
+            "                        except OSError: pass\n"
+            "                    print('USAGE_SYNC_STATUS=200')\n"
+            "                    print('USAGE_SYNC_JSON=' + json.dumps(parsed, ensure_ascii=False, separators=(',', ':')))\n"
+            "                    raise SystemExit(0)\n"
+            "                last_st = 'invalid_json'\n"
+            "    except urllib.error.HTTPError as e:\n"
+            "        last_st = f'http{e.code}'\n"
+            "    except Exception as e:\n"
+            "        last_st = f'err:{type(e).__name__}'\n"
+            "if has_bak and os.path.isfile(bak):\n"
+            "    try:\n"
+            "        os.replace(bak, dst)\n"
+            "        subprocess.run(['pkill', '-TERM', '-f', '[p]ython3 /content/compat_proxy\\\\.py'], check=False)\n"
+            "    except OSError:\n"
+            "        pass\n"
+            "print(f'USAGE_SYNC_STATUS={last_st}')\n"
+            "raise SystemExit(5)\n"
+        )
+        swap_b64 = base64.b64encode(swap_py.encode("utf-8")).decode("ascii")
+        sw = subprocess.run(
+            [
+                "colab", "ssh", "-s", sess, "--",
+                f"python3 -c \"import base64;exec(base64.b64decode('{swap_b64}'))\"",
+            ],
+            env=env,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=45,
+            check=False,
+        )
+        snap2, st2 = _parse_remote_usage_probe_output(sw.stdout)
+        if st2 == "proxy_disabled":
+            return {
+                "ok": True,
+                "action": "skipped_no_proxy",
+                "session": sess,
+                "account_id": aid,
+                "msg": f"会话「{sess}」当前推理引擎未启用 compat_proxy，已跳过",
+            }
+        if snap2 and str(snap2.get("boot_id") or "").strip():
+            meta = _resolve_slot_meta_for_session(sess, account_id=aid)
+            meta["session_name"] = sess
+            meta["account_id"] = aid
+            res2 = token_usage.apply_remote_usage_snapshot(
+                sync_key=sync_key,
+                boot_id=str(snap2.get("boot_id") or ""),
+                snapshot=snap2,
+                meta=meta,
+                db_path=timing_history.get_db_path(PRIVATE_DIR),
+            )
+            if not res2.get("ok"):
+                err_db = f"远端「{sess}」统计代理已热升，但本地落库降级：{redact_secrets(res2.get('error') or '')[:80]}"
+                return {"ok": False, "action": "db_degraded", "session": sess, "account_id": aid, "msg": err_db}
+            _append_window_log(f"已为在线实例「{sess}」无感热升级远端统计代理 compat_proxy.py（推理引擎零中断）")
+            return {"ok": True, "action": "upgraded", "session": sess, "account_id": aid, "msg": f"已为「{sess}」无感热升级远端统计代理，后续公网请求将自动采集 AI 用量"}
+
+        err_msg = f"远端「{sess}」热升级统计代理未完成（{redact_secrets(st2 or f'rc={sw.returncode}')[:80]}），可稍后重试或重新部署该机器"
+        token_usage.record_remote_sync_error(sync_key, err_msg, db_path=timing_history.get_db_path(PRIVATE_DIR))
+        return {"ok": False, "action": "upgrade_failed", "session": sess, "account_id": aid, "msg": err_msg}
+    except Exception as exc:
+        err_msg = f"同步远端统计代理异常：{redact_secrets(str(exc))[:120]}"
+        token_usage.record_remote_sync_error(sync_key, err_msg, db_path=timing_history.get_db_path(PRIVATE_DIR))
+        return {"ok": False, "action": "error", "session": sess, "account_id": aid, "msg": err_msg}
+    finally:
+        with _REMOTE_PROXY_UPGRADE_LOCK:
+            _REMOTE_PROXY_UPGRADE_INFLIGHT.discard(sync_key)
+
+
 def _sync_remote_usage_from_keepalive_detail(detail, session_name, account_id="default", slot_meta=None):
-    """从保活状态尾段解析 usage_b64=... 并按 boot_id 单调差值入账（仅补录 VPS+FRP 未经本地网关的流量）。"""
+    """从保活状态尾段解析 usage_b64=... 或 usage_st=... 并按 boot_id 单调差值入账（仅补录 VPS+FRP 未经本地网关的流量）。"""
     if not detail or not session_name:
         return None
-    m_u = re.search(r"\busage_b64=([A-Za-z0-9_-]{8,16384}={0,2})(?![A-Za-z0-9_=-])", str(detail))
-    if not m_u:
+    detail_str = str(detail)
+    aid, ok_id = account_pool.parse_account_id(account_id)
+    if not ok_id:
         return None
-    b64_tok = m_u.group(1)
-    aid = account_pool.normalize_account_id(account_id)
     sync_key = account_pool.account_scoped_key(aid, session_name)
+
+    m_u = re.search(r"\busage_b64=([A-Za-z0-9_-]{8,16384}={0,2})(?![A-Za-z0-9_=-])", detail_str)
+    if not m_u:
+        m_st = re.search(r"\busage_st=([a-zA-Z0-9_.-]{1,32})\b", detail_str)
+        if not m_st:
+            return None
+        st_val = m_st.group(1).lower()
+        # wait/empty 属正常过渡态或零请求空态，不告警、不触发降级
+        if st_val in ("wait", "empty"):
+            return None
+        if not _is_vps_frp_mode():
+            return None
+        if st_val == "http404":
+            meta_check = slot_meta if isinstance(slot_meta, dict) else _resolve_slot_meta_for_session(session_name, account_id=aid)
+            if str((meta_check or {}).get("engine") or "").strip().lower() == "vllm-omni":
+                return None
+        with _REMOTE_USAGE_SYNC_LOCK:
+            if _REMOTE_USAGE_SEEN_ST.get(sync_key) == st_val:
+                return None
+            if len(_REMOTE_USAGE_SEEN_ST) >= 64:
+                _REMOTE_USAGE_SEEN_ST.clear()
+            _REMOTE_USAGE_SEEN_ST[sync_key] = st_val
+        if st_val == "http404":
+            token_usage.record_remote_sync_error(
+                sync_key,
+                f"远端节点「{session_name}」运行着热更新前的旧版 compat_proxy（缺少 /_compat/usage-stats），正在后台无感热升级统计代理（不中断模型）或可点击右侧立即同步",
+                db_path=timing_history.get_db_path(PRIVATE_DIR),
+            )
+            threading.Thread(
+                target=_sync_or_upgrade_remote_compat_proxy,
+                args=(session_name,),
+                kwargs={"account_id": aid, "force": False, "allow_upgrade": True},
+                daemon=True,
+                name=f"remote-proxy-upgrade-{sync_key[:24]}",
+            ).start()
+        elif st_val == "readonly":
+            token_usage.record_remote_sync_error(
+                sync_key,
+                "当前保活为「纯只读」模式，VPS + FRP 公网流量不会回传 AI 用量；请前往「设置」切换为「双保险真保活」",
+                db_path=timing_history.get_db_path(PRIVATE_DIR),
+            )
+        else:
+            token_usage.record_remote_sync_error(
+                sync_key,
+                f"远端节点「{session_name}」用量回传暂不可用（状态：{st_val}），请点击右侧「同步远端代理」排查",
+                db_path=timing_history.get_db_path(PRIVATE_DIR),
+            )
+        return None
+
+    b64_tok = m_u.group(1)
     with _REMOTE_USAGE_SYNC_LOCK:
+        _REMOTE_USAGE_SEEN_ST.pop(sync_key, None)
         if _REMOTE_USAGE_SEEN_B64.get(sync_key) == b64_tok:
             return None
         if len(_REMOTE_USAGE_SEEN_B64) >= 64:
@@ -2264,6 +3010,28 @@ def _resolve_current_round_cu(round_usage=None):
     return None
 
 
+def _decorate_remote_sync_status(remote_sync):
+    """在 VPS+FRP 模式下，若存在在线模型机器但尚未收到任何远端统计快照，补充清晰可操作的降级提示。"""
+    out = dict(remote_sync) if isinstance(remote_sync, dict) else {
+        "degraded": False,
+        "message": "",
+        "last_sync_at": 0,
+        "entries": [],
+    }
+    if out.get("degraded"):
+        return out
+    if _is_vps_frp_mode() and int(out.get("last_sync_at") or 0) <= 0:
+        online_sessions = _collect_online_non_keepalive_sessions()
+        if online_sessions:
+            sess_names = "、".join(s for _, s, _ in online_sessions[:3])
+            out["degraded"] = True
+            out["message"] = (
+                f"检测到 VPS + FRP 在线实例（{sess_names}）尚未回传 AI 用量（热更新前启动的保活或远端 compat_proxy 为旧版本），"
+                "请点击右侧「同步远端代理」无感升级（不中断模型），或等待下一轮心跳"
+            )
+    return out
+
+
 def build_token_usage_status_snapshot(cluster_info=None, round_usage=None):
     """构建 /api/status 返回的轻量 token_usage 实时摘要（合并 SQLite 本轮统计与网关内存并发）。"""
     active_rids = _collect_active_usage_run_ids(cluster_info)
@@ -2323,7 +3091,7 @@ def build_token_usage_status_snapshot(cluster_info=None, round_usage=None):
             pass
 
     totals["in_flight"] = in_flight_total
-    remote_sync = summary.get("remote_sync") if isinstance(summary.get("remote_sync"), dict) else {}
+    remote_sync = _decorate_remote_sync_status(summary.get("remote_sync"))
     return {
         "available": True,
         "active_run_ids": active_rids,
@@ -3317,8 +4085,34 @@ def parse_keepalive_info(active_sess, pid, cfg, account_id="default"):
             info["mode"] = "双保险真保活（内核+通道）"
     m_up = re.search(r"\buptime=(\d+)\b", detail)
     parsed_uptime_sec = int(m_up.group(1)) if m_up else 0
-    if kind == "ALIVE" and "usage_b64=" in detail:
-        _sync_remote_usage_from_keepalive_detail(detail, session_name, account_id=aid)
+    if kind == "ALIVE":
+        if "usage_b64=" in detail or "usage_st=" in detail:
+            _sync_remote_usage_from_keepalive_detail(detail, active_sess, account_id=aid)
+        elif running_proc and ("health=200" in detail) and _is_vps_frp_mode():
+            # 热更新前启动的旧版 keepalive.sh 在 health=200 时仍不输出 usage_b64/usage_st，锁内先占位再启线程防并发多建与开机前 180s 假冷却
+            now_m = time.monotonic()
+            can_spawn = False
+            with _KEEPALIVE_RELOAD_LOCK:
+                last_ts = _KEEPALIVE_RELOAD_COOLDOWN.get(ka_key, 0.0)
+                if ka_key not in _KEEPALIVE_RELOAD_INFLIGHT and (
+                    last_ts <= 0.0 or (now_m - last_ts) >= KEEPALIVE_AUTO_RELOAD_COOLDOWN_SEC
+                ):
+                    _prune_cooldown_dict_locked(_KEEPALIVE_RELOAD_COOLDOWN, now_m)
+                    _KEEPALIVE_RELOAD_INFLIGHT.add(ka_key)
+                    _KEEPALIVE_RELOAD_COOLDOWN[ka_key] = now_m
+                    can_spawn = True
+            if can_spawn:
+                try:
+                    threading.Thread(
+                        target=_reload_stale_keepalive_for_session,
+                        args=(active_sess,),
+                        kwargs={"account_id": aid, "force": False, "pre_claimed": True},
+                        daemon=True,
+                        name=f"ka-reload-{ka_key[:24]}",
+                    ).start()
+                except Exception:
+                    with _KEEPALIVE_RELOAD_LOCK:
+                        _KEEPALIVE_RELOAD_INFLIGHT.discard(ka_key)
 
     cnt_match = re.search(r"第\s*(\d+)\s*次", detail)
     count = int(cnt_match.group(1)) if cnt_match else 0
@@ -11244,6 +12038,10 @@ class ConsoleHandler(http.server.BaseHTTPRequestHandler):
             self.handle_api_usage_prune(data)
             return
 
+        if url.path == "/api/usage/sync-remote":
+            self.handle_api_usage_sync_remote(data)
+            return
+
         if url.path == "/api/config":
             cfg = load_config()
             patch = data.get("config") if isinstance(data.get("config"), dict) else data
@@ -12943,6 +13741,7 @@ class ConsoleHandler(http.server.BaseHTTPRequestHandler):
                             item["in_flight"] = int((live_by_slot.get(sk) or {}).get("in_flight") or 0)
                 except Exception:
                     pass
+            data["remote_sync"] = _decorate_remote_sync_status(data.get("remote_sync"))
             self.send_json({"ok": True, **data})
         except Exception as exc:
             self.send_json({"ok": False, "msg": f"Token 用量汇总读取失败：{redact_secrets(str(exc))[:160]}"}, status=503)
@@ -13026,6 +13825,99 @@ class ConsoleHandler(http.server.BaseHTTPRequestHandler):
                 if dry_run
                 else f"清理完成：已删除 {res['deleted']} 条明细"
             ),
+        })
+
+    def handle_api_usage_sync_remote(self, data):
+        """手动无损重载旧版保活脚本，并对 VPS+FRP 在线实例并发同步/无感热升远端 compat_proxy.py（绝不重启推理引擎）。"""
+        if not _is_vps_frp_mode():
+            self.send_json({
+                "ok": True,
+                "reloaded_keepalives": [],
+                "upgraded": 0,
+                "synced": 0,
+                "skipped": 0,
+                "failed": 0,
+                "results": [],
+                "msg": "当前为本机/同域名直连转发模式，AI 用量由本地统一网关实时采集，无需同步远端代理",
+            })
+            return
+        try:
+            self.connection.settimeout(120.0)
+        except OSError:
+            pass
+        force_reload = bool(isinstance(data, dict) and data.get("force_reload_keepalive", False))
+        reloaded = _reload_stale_keepalives_after_restart(force_all=force_reload)
+        online_sessions = _collect_online_non_keepalive_sessions()
+        results = []
+        upgraded = 0
+        synced = 0
+        skipped = 0
+        failed = 0
+        if len(online_sessions) == 1:
+            aid, sess, _meta = online_sessions[0]
+            results.append(_sync_or_upgrade_remote_compat_proxy(sess, account_id=aid, force=True, allow_upgrade=True))
+        elif len(online_sessions) > 1:
+            with ThreadPoolExecutor(max_workers=min(MAX_MACHINES, len(online_sessions)), thread_name_prefix="usage-sync") as pool:
+                futs = [
+                    pool.submit(_sync_or_upgrade_remote_compat_proxy, sess, account_id=aid, force=True, allow_upgrade=True)
+                    for aid, sess, _meta in online_sessions
+                ]
+                for fut in futs:
+                    try:
+                        results.append(fut.result())
+                    except Exception as exc:
+                        results.append({"ok": False, "action": "error", "msg": f"并发同步异常：{redact_secrets(str(exc))[:120]}"})
+        for r in results:
+            if r.get("ok"):
+                act = r.get("action")
+                if act == "upgraded":
+                    upgraded += 1
+                elif act == "skipped_no_proxy":
+                    skipped += 1
+                else:
+                    synced += 1
+            else:
+                failed += 1
+        if not online_sessions:
+            msg = (
+                f"已重载 {len(reloaded)} 个旧版保活进程；当前暂无在线模型实例需要同步远端代理"
+                if reloaded
+                else "当前暂无在线模型实例，发起推理请求后将自动记录 AI 用量"
+            )
+            self.send_json({
+                "ok": True,
+                "reloaded_keepalives": reloaded,
+                "upgraded": 0,
+                "synced": 0,
+                "skipped": 0,
+                "failed": 0,
+                "results": results,
+                "msg": msg,
+            })
+            return
+        parts = []
+        if reloaded:
+            parts.append(f"重载 {len(reloaded)} 个旧版保活")
+        if upgraded:
+            parts.append(f"无感热升 {upgraded} 台远端统计代理")
+        if synced:
+            parts.append(f"立即同步 {synced} 台用量快照")
+        if skipped:
+            parts.append(f"跳过 {skipped} 台非代理引擎")
+        if failed:
+            parts.append(f"{failed} 台未就绪")
+        summary_msg = "；".join(parts) if parts else "远端同步完成"
+        if upgraded > 0:
+            summary_msg += "（推理引擎未中断，后续公网请求将实时入账）"
+        self.send_json({
+            "ok": failed == 0 or (upgraded + synced + skipped) > 0,
+            "reloaded_keepalives": reloaded,
+            "upgraded": upgraded,
+            "synced": synced,
+            "skipped": skipped,
+            "failed": failed,
+            "results": results,
+            "msg": summary_msg,
         })
 
     def handle_api_model_upgrade(self, data):
@@ -14076,6 +14968,7 @@ if __name__ == "__main__":
         signal.signal(signal.SIGTERM, _on_sigterm)
         threading.Thread(target=ensure_unified_gateway, daemon=True).start()
         threading.Thread(target=_auto_resume_after_restart, daemon=True).start()
+        threading.Thread(target=_reload_stale_keepalives_after_restart, daemon=True).start()
         threading.Thread(target=_startup_history_housekeep, daemon=True).start()
         threading.Thread(target=fetch_status_probes, daemon=True).start()
         threading.Thread(target=model_catalog.scan_drive_files, args=(PRIVATE_DIR, True), daemon=True).start()

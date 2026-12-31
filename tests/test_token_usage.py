@@ -18,6 +18,8 @@ import tempfile
 import threading
 import time
 import unittest
+import urllib.error
+import urllib.request
 from unittest import mock
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -1109,6 +1111,500 @@ console.log(JSON.stringify(out));
         self.assertIn("并发 3路", res["kpiDualPeak"]["subTxt"])
         self.assertEqual(res["kpiEmptyPeak"]["avgTxt"], "--")
         self.assertEqual(res["kpiEmptyPeak"]["badgeTxt"], "集群峰 --")
+
+    def _patch_server_private_dir(self):
+        return mock.patch.multiple(
+            server,
+            PRIVATE_DIR=self.private_dir,
+            LOG_DIR=self.private_dir / "logs",
+            SLOTS_FILE=self.private_dir / "cluster-slots.json",
+            CONFIG_FILE=self.private_dir / "console_config.json",
+        )
+
+    def test_vps_frp_usage_st_404_and_readonly_degraded_and_auto_upgrade(self):
+        """验证 VPS+FRP 模式下 keepalive 输出 usage_st=http404/readonly 会透出明确降级并触发热升，local_forward 不误报。"""
+        with self._patch_server_private_dir(), \
+             mock.patch.object(server, "_REMOTE_USAGE_SEEN_B64", {}), \
+             mock.patch.object(server, "_REMOTE_USAGE_SEEN_ST", {}), \
+             mock.patch.object(server, "_sync_or_upgrade_remote_compat_proxy") as m_upg:
+            # 反例：local_forward 模式不误报远端降级，也不触发远端热升
+            with mock.patch.object(server, "_is_vps_frp_mode", return_value=False):
+                server._sync_remote_usage_from_keepalive_detail(
+                    "第 2 次双保险真保活在线（mode=dual health=200 usage_st=http404）",
+                    "sess-local",
+                    account_id="default",
+                )
+            self.assertEqual(m_upg.call_count, 0)
+            s_local = token_usage.query_usage_summary(range_key="all", db_path=self.db_path)
+            self.assertFalse(s_local["remote_sync"]["degraded"])
+
+            # 正例 1：VPS+FRP 模式下 http404 记录明确提示并异步触发无感热升
+            done_ev = threading.Event()
+            m_upg.side_effect = lambda *a, **kw: done_ev.set()
+            with mock.patch.object(server, "_is_vps_frp_mode", return_value=True):
+                server._sync_remote_usage_from_keepalive_detail(
+                    "第 3 次双保险真保活在线（mode=dual health=200 usage_st=http404）",
+                    "sess-vps-old",
+                    account_id="default",
+                )
+                self.assertTrue(done_ev.wait(timeout=2.0), "http404 未触发后台远端代理热升级")
+                s_404 = token_usage.query_usage_summary(range_key="all", db_path=self.db_path)
+                self.assertTrue(s_404["remote_sync"]["degraded"])
+                self.assertIn("compat_proxy", s_404["remote_sync"]["message"])
+
+                # 正例 2：纯只读保活模式明确提示切换双保险真保活
+                server._sync_remote_usage_from_keepalive_detail(
+                    "第 4 次只读巡检在线（mode=readonly usage_st=readonly 会话仍在分配列表）",
+                    "sess-vps-ro",
+                    account_id="default",
+                )
+                s_ro = token_usage.query_usage_summary(range_key="all", db_path=self.db_path)
+                self.assertTrue(s_ro["remote_sync"]["degraded"])
+                ro_entry = next((e for e in s_ro["remote_sync"]["entries"] if e.get("sync_key") == "sess-vps-ro"), None)
+                self.assertIsNotNone(ro_entry)
+                self.assertIn("纯只读", ro_entry["last_error"])
+
+        # 回归：直接调用 parse_keepalive_info 解析含 usage_b64= 的状态文件绝不触发 NameError 且正确入账
+        snap_payload = {
+            "boot_id": "boot-parse-ka-1",
+            "requests": 3,
+            "errors": 0,
+            "input_tokens": 900,
+            "cache_read_tokens": 450,
+            "cache_creation_tokens": 50,
+            "output_tokens": 200,
+            "reasoning_tokens": 0,
+            "cache_hit_requests": 2,
+            "fallback_retries": 0,
+            "by_model": {
+                "Qwen/Qwen3-32B": {
+                    "requests": 3,
+                    "errors": 0,
+                    "input_tokens": 900,
+                    "cache_read_tokens": 450,
+                    "cache_creation_tokens": 50,
+                    "output_tokens": 200,
+                    "reasoning_tokens": 0,
+                    "cache_hit_requests": 2,
+                    "fallback_retries": 0,
+                }
+            },
+        }
+        tok_b64 = base64.urlsafe_b64encode(
+            json.dumps(snap_payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        ).decode("ascii")
+        (self.private_dir / "keepalive-sess-ka-b64.status").write_text(
+            f"ALIVE 2026-12-31 18:30:00 第 6 次双保险真保活在线（mode=dual health=200 usage_b64={tok_b64}）\n",
+            encoding="utf-8",
+        )
+        with self._patch_server_private_dir(), \
+             mock.patch.object(server, "_REMOTE_USAGE_SEEN_B64", {}), \
+             mock.patch.object(server, "is_keepalive_running", return_value=True):
+            ka_info = server.parse_keepalive_info("sess-ka-b64", None, {"interval": 120}, account_id="default")
+        self.assertEqual(ka_info["status"], "ONLINE")
+        summ_ka = token_usage.query_usage_summary(range_key="all", db_path=self.db_path)
+        self.assertEqual(summ_ka["totals"]["requests"], 3)
+        self.assertEqual(summ_ka["totals"]["input_tokens"], 900)
+
+    def test_sync_or_upgrade_remote_compat_proxy_direct_200_and_404_hot_upgrade(self):
+        """验证远端代理已是新版 200 时直接入账零重启；旧版 404 时原子上传并热切后入账且清零告警。"""
+        snap_200 = {
+            "boot_id": "boot-ready-1",
+            "requests": 2,
+            "errors": 0,
+            "input_tokens": 1200,
+            "cache_read_tokens": 600,
+            "cache_creation_tokens": 100,
+            "output_tokens": 300,
+            "reasoning_tokens": 0,
+            "cache_hit_requests": 1,
+            "fallback_retries": 0,
+            "by_model": {
+                "Qwen/Qwen3-32B": {
+                    "requests": 2,
+                    "errors": 0,
+                    "input_tokens": 1200,
+                    "cache_read_tokens": 600,
+                    "cache_creation_tokens": 100,
+                    "output_tokens": 300,
+                    "reasoning_tokens": 0,
+                    "cache_hit_requests": 1,
+                    "fallback_retries": 0,
+                }
+            },
+        }
+        calls = []
+
+        def fake_run_200(cmd, **kwargs):
+            calls.append(cmd)
+            out = f"USAGE_SYNC_STATUS=200\nUSAGE_SYNC_JSON={json.dumps(snap_200)}\n"
+            return subprocess.CompletedProcess(cmd, 0, stdout=out, stderr="")
+
+        with self._patch_server_private_dir(), \
+             mock.patch.object(server, "_REMOTE_PROXY_UPGRADE_COOLDOWN", {}), \
+             mock.patch.object(server, "_REMOTE_PROXY_UPGRADE_INFLIGHT", set()), \
+             mock.patch.object(server.subprocess, "run", side_effect=fake_run_200):
+            r1 = server._sync_or_upgrade_remote_compat_proxy("sess-new", account_id="default", force=True)
+        self.assertTrue(r1["ok"])
+        self.assertEqual(r1["action"], "synced")
+        self.assertEqual(len(calls), 1, "远端已是新版时不得额外上传或重启代理")
+        summ1 = token_usage.query_usage_summary(range_key="all", db_path=self.db_path)
+        self.assertEqual(summ1["totals"]["requests"], 2)
+        self.assertEqual(summ1["totals"]["input_tokens"], 1200)
+
+        # 路径 B：首次探活 404 -> 原子上传至 .compat_proxy.py.new -> 热切后返回 200 并清零历史错误
+        token_usage.record_remote_sync_error("sess-old", "旧版 compat_proxy 404", db_path=self.db_path)
+        snap_upgraded = dict(snap_200, boot_id="boot-upgraded-2", requests=1)
+        upgrade_calls = []
+
+        def fake_run_404_then_upgrade(cmd, **kwargs):
+            upgrade_calls.append(cmd)
+            if len(upgrade_calls) == 1:
+                return subprocess.CompletedProcess(cmd, 0, stdout="USAGE_SYNC_STATUS=http404\n", stderr="")
+            if len(upgrade_calls) == 2:
+                return subprocess.CompletedProcess(cmd, 0, stdout="uploaded\n", stderr="")
+            out = f"USAGE_SYNC_STATUS=200\nUSAGE_SYNC_JSON={json.dumps(snap_upgraded)}\n"
+            return subprocess.CompletedProcess(cmd, 0, stdout=out, stderr="")
+
+        with self._patch_server_private_dir(), \
+             mock.patch.object(server, "_REMOTE_PROXY_UPGRADE_COOLDOWN", {}), \
+             mock.patch.object(server, "_REMOTE_PROXY_UPGRADE_INFLIGHT", set()), \
+             mock.patch.object(server.subprocess, "run", side_effect=fake_run_404_then_upgrade):
+            r2 = server._sync_or_upgrade_remote_compat_proxy("sess-old", account_id="default", force=True)
+        self.assertTrue(r2["ok"])
+        self.assertEqual(r2["action"], "upgraded")
+        self.assertEqual(len(upgrade_calls), 3)
+        self.assertIn("upload", upgrade_calls[1])
+        self.assertIn("/content/.compat_proxy.py.new", upgrade_calls[1])
+        summ2 = token_usage.query_usage_summary(range_key="all", db_path=self.db_path)
+        self.assertFalse(summ2["remote_sync"]["degraded"])
+
+    def test_reload_stale_keepalive_preserves_reapply_meta_and_reloads_script(self):
+        """验证热更新后重载旧版 keepalive.sh 绝不撤销自动续抢布防且拉起新版脚本。"""
+        sess = "sess-ka-stale"
+        pid_path = self.private_dir / f"keepalive-{sess}.pid"
+        st_path = self.private_dir / f"keepalive-{sess}.status"
+        meta_path = self.private_dir / f"keepalive-{sess}.meta.json"
+        pid_path.write_text("43210\n", encoding="utf-8")
+        st_path.write_text("ALIVE 2026-12-31 12:00:00 第 5 次双保险真保活在线（mode=dual health=200）\n", encoding="utf-8")
+        meta_path.write_text(json.dumps({"reapply": True, "slot_id": 1}), encoding="utf-8")
+        # 人为把 pid_path 时间戳调旧，模拟热更新覆盖 keepalive.sh 之前的旧保活进程
+        old_ts = (ROOT / "scripts" / "ninfer" / "keepalive.sh").stat().st_mtime - 600
+        os.utime(pid_path, (old_ts, old_ts))
+
+        killed = []
+        spawned = []
+
+        def fake_killpg(pgid, sig):
+            killed.append((pgid, sig))
+
+        def fake_popen(cmd, **kwargs):
+            spawned.append((cmd, kwargs.get("env", {})))
+            return mock.MagicMock(pid=54321)
+
+        with self._patch_server_private_dir(), \
+             mock.patch.object(server, "_KEEPALIVE_RELOAD_COOLDOWN", {}), \
+             mock.patch.object(server, "_KEEPALIVE_RELOAD_INFLIGHT", set()), \
+             mock.patch.object(server, "_is_keepalive_pid_for_session", side_effect=lambda *a: len(killed) == 0), \
+             mock.patch.object(server.os, "getpgid", return_value=43210), \
+             mock.patch.object(server.os, "getpgrp", return_value=11111), \
+             mock.patch.object(server.os, "killpg", side_effect=fake_killpg), \
+             mock.patch.object(server.subprocess, "Popen", side_effect=fake_popen):
+            ok, reason = server._reload_stale_keepalive_for_session(sess, account_id="default", force=False)
+
+        self.assertTrue(ok)
+        self.assertEqual(reason, "reloaded")
+        self.assertEqual(len(killed), 1)
+        self.assertEqual(len(spawned), 1)
+        self.assertIn("keepalive.sh", " ".join(spawned[0][0]))
+        self.assertEqual(spawned[0][1].get("COLAB_PRIVATE_DIR"), str(self.private_dir))
+        # 自动续抢布防文件必须保持原样，绝不被误撤防
+        self.assertTrue(meta_path.is_file())
+        self.assertTrue(json.loads(meta_path.read_text(encoding="utf-8"))["reapply"])
+
+        # 反例 1：PID 被系统复用给无关 bash 进程（如 deploy-unified.sh）时，必须拒绝杀掉进程
+        pid_path.write_text("43210\n", encoding="utf-8")
+        killed_unrelated = []
+        with self._patch_server_private_dir(), \
+             mock.patch.object(server, "_KEEPALIVE_RELOAD_COOLDOWN", {}), \
+             mock.patch.object(server, "_KEEPALIVE_RELOAD_INFLIGHT", set()), \
+             mock.patch.object(server, "_procfs_read_pid_state_cmd", return_value=("S", "bash scripts/ninfer/deploy-unified.sh")), \
+             mock.patch.object(server.os, "killpg", side_effect=lambda *a: killed_unrelated.append(a)), \
+             mock.patch.object(server.os, "kill", side_effect=lambda *a: killed_unrelated.append(a)):
+            ok_bad, reason_bad = server._reload_stale_keepalive_for_session(sess, account_id="default", force=True)
+        self.assertFalse(ok_bad)
+        self.assertEqual(reason_bad, "not_keepalive")
+        self.assertEqual(killed_unrelated, [])
+
+        # 反例 2：keepalive_only 槽位即使有运行中 keepalive-*.pid，也不得混入在线模型同步列表
+        (self.private_dir / "slot-2.status.json").write_text(
+            json.dumps({
+                "slot_id": 2,
+                "state": "online",
+                "session": "sess-ka-only",
+                "account_id": "default",
+                "keepalive_only": True,
+            }),
+            encoding="utf-8",
+        )
+        (self.private_dir / "keepalive-sess-ka-only.pid").write_text("43211\n", encoding="utf-8")
+        with self._patch_server_private_dir(), \
+             mock.patch.object(server, "is_keepalive_running", return_value=True), \
+             mock.patch.object(server, "get_slot_worker_pid", return_value=0):
+            online_list = server._collect_online_non_keepalive_sessions()
+        self.assertNotIn("sess-ka-only", [s for _, s, _ in online_list])
+
+        # 反例 3：usage_st=wait（模型加载中 health!=200）不得触发降级告警或循环重载
+        with self._patch_server_private_dir(), \
+             mock.patch.object(server, "_is_vps_frp_mode", return_value=True), \
+             mock.patch.object(server, "_REMOTE_USAGE_SEEN_ST", {}):
+            server._sync_remote_usage_from_keepalive_detail(
+                "第 1 次双保险真保活在线（mode=dual health=503 usage_st=wait）",
+                "sess-loading",
+                account_id="default",
+            )
+        summ_wait = token_usage.query_usage_summary(range_key="all", db_path=self.db_path)
+        self.assertFalse(summ_wait["remote_sync"]["degraded"])
+
+    def test_keepalive_ssh_fallback_inline_python_compiles_and_handles_non_200(self):
+        """验证 keepalive.sh 中内核与 SSH 降级心跳内联 Python 展开编译通过、读上限 32KB 且含 empty/wait 兜底。"""
+        ka_text = (ROOT / "scripts" / "ninfer" / "keepalive.sh").read_text(encoding="utf-8")
+        # 1. 验证 run_ssh_heartbeat_fallback 真实 bash 展开与语法编译
+        m = __import__("re").search(r'b64_code="\$\(python3 -c \'([\s\S]*?)\'\)"', ka_text)
+        self.assertIsNotNone(m, "未找到 run_ssh_heartbeat_fallback 的内联 Python 块")
+        proc = subprocess.run(
+            ["bash", "-c", f"python3 -c '{m.group(1)}'"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, msg=f"bash 展开失败: {proc.stderr}")
+        decoded_src = base64.b64decode(proc.stdout.strip()).decode("utf-8")
+        compile(decoded_src, "<keepalive-ssh-fallback>", "exec")
+        self.assertNotIn("getattr(ur, status", decoded_src)
+        self.assertIn('getattr(ur, "status", 0)', decoded_src)
+        self.assertIn("ur.read(32768)", decoded_src)
+        self.assertIn("usage_st=empty", decoded_src)
+        self.assertIn("usage_st=wait", decoded_src)
+
+        # 2. 验证 run_kernel_heartbeat 内联 Python 真实展开编译通过
+        m_kern = __import__("re").search(r'run_kernel_heartbeat\(\) \{[\s\S]*?py_code="([\s\S]*?)"\n  # google-colab-cli', ka_text)
+        self.assertIsNotNone(m_kern, "未找到 run_kernel_heartbeat 的内联 Python 块")
+        kern_py = m_kern.group(1).replace("${do_torch}", "False").replace("${min_free}", "1536").replace('\\"', '"')
+        compile(kern_py, "<keepalive-kernel-hb>", "exec")
+        self.assertIn("ur.read(32768)", kern_py)
+        self.assertIn("usage_st=empty", kern_py)
+        self.assertIn("usage_st=wait", kern_py)
+
+    def test_keepalive_pid_matching_scoped_split_frozen_plan_and_early_boot_reload(self):
+        """回归 B1/B2/B3/M2/M3/M4/L5：精确首参匹配、防 -- 误拆伪造账号、冻结参数继承、停机守卫与开机前 180s 重载。"""
+        # B1：严格首位置参数匹配，杜绝 other-sess-1 / gpu--prod / interval=120 跨会话误匹配
+        with mock.patch.object(server, "_procfs_read_pid_state_cmd", return_value=("S", "bash /app/scripts/ninfer/keepalive.sh other-sess-1 120")):
+            self.assertFalse(server._is_keepalive_pid_for_session(20001, "sess-1"))
+            self.assertFalse(server._is_keepalive_pid_for_session(20001, "120"))
+            self.assertTrue(server._is_keepalive_pid_for_session(20001, "other-sess-1"))
+        with mock.patch.object(server, "_procfs_read_pid_state_cmd", return_value=("S", "bash /app/scripts/ninfer/keepalive.sh gpu--prod 120")):
+            self.assertFalse(server._is_keepalive_pid_for_session(20002, "prod"))
+            self.assertTrue(server._is_keepalive_pid_for_session(20002, "gpu--prod"))
+
+        # B2：主账号含 -- 会话名绝不被误拆为伪造账号并创建孤儿沙箱；已注册非默认账号正常拆分
+        with self._patch_server_private_dir():
+            aid_def, sess_def = server._split_keepalive_scoped_key("gpu--prod")
+            self.assertEqual((aid_def, sess_def), ("default", "gpu--prod"))
+            self.assertFalse((self.private_dir / "accounts" / "gpu").exists())
+            accts_dir = self.private_dir / "accounts"
+            accts_dir.mkdir(parents=True, exist_ok=True)
+            (accts_dir / "accounts.json").write_text(
+                json.dumps({"accounts": [
+                    {"id": "default", "label": "默认账号", "is_default": True},
+                    {"id": "acct-2", "label": "二号", "is_default": False},
+                ]}),
+                encoding="utf-8",
+            )
+            aid_two, sess_two = server._split_keepalive_scoped_key("acct-2--gpu--prod")
+            self.assertEqual((aid_two, sess_two), ("acct-2", "gpu--prod"))
+
+        # B3：重载优先继承 slot-<sid>.plan.json 冻结保活参数，而非被全局配置覆盖
+        (self.private_dir / "slot-1.status.json").write_text(
+            json.dumps({"slot_id": 1, "state": "online", "session": "sess-frozen", "account_id": "default"}),
+            encoding="utf-8",
+        )
+        (self.private_dir / "slot-1.plan.json").write_text(
+            json.dumps({"keepaliveInterval": 75, "keepaliveMode": "dual", "keepaliveTorchEnabled": False, "keepaliveTorchInterval": 420}),
+            encoding="utf-8",
+        )
+        (self.private_dir / "console_config.json").write_text(
+            json.dumps({"interval": 180, "keepaliveMode": "readonly", "keepaliveTorchEnabled": True, "keepaliveTorchInterval": 300}),
+            encoding="utf-8",
+        )
+        with self._patch_server_private_dir():
+            fp = server._resolve_frozen_keepalive_params("sess-frozen", account_id="default")
+        self.assertEqual(fp["interval"], 75)
+        self.assertEqual(fp["keepaliveMode"], "dual")
+        self.assertFalse(fp["keepaliveTorchEnabled"])
+        self.assertEqual(fp["keepaliveTorchInterval"], 420)
+
+        # L5：全局停机期间禁止重载拉起新保活
+        with self._patch_server_private_dir(), \
+             mock.patch.object(server, "_KEEPALIVE_RELOAD_COOLDOWN", {}), \
+             mock.patch.object(server, "_KEEPALIVE_RELOAD_INFLIGHT", set()), \
+             mock.patch.object(server, "is_stopping", return_value=True):
+            ok_st, rsn_st = server._reload_stale_keepalive_for_session("sess-frozen", account_id="default", force=True)
+        self.assertFalse(ok_st)
+        self.assertEqual(rsn_st, "stopping")
+
+        # M4：容器/主机开机前 180s（monotonic=45s）首次自动重载不得被假冷却拦截，且二次并发不重复建线程
+        (self.private_dir / "keepalive-sess-boot.status").write_text(
+            "ALIVE 2026-12-31 18:30:00 第 1 次双保险真保活在线（mode=dual health=200）\n",
+            encoding="utf-8",
+        )
+        spawned_calls = []
+        done_boot = threading.Event()
+
+        def fake_reload_boot(*a, **kw):
+            spawned_calls.append((a, kw))
+            done_boot.set()
+
+        with self._patch_server_private_dir(), \
+             mock.patch.object(server, "_KEEPALIVE_RELOAD_COOLDOWN", {}), \
+             mock.patch.object(server, "_KEEPALIVE_RELOAD_INFLIGHT", set()), \
+             mock.patch.object(server, "_is_vps_frp_mode", return_value=True), \
+             mock.patch.object(server, "is_keepalive_running", return_value=True), \
+             mock.patch.object(server.time, "monotonic", return_value=45.0), \
+             mock.patch.object(server, "_reload_stale_keepalive_for_session", side_effect=fake_reload_boot):
+            server.parse_keepalive_info("sess-boot", None, {"interval": 120}, account_id="default")
+            server.parse_keepalive_info("sess-boot", None, {"interval": 120}, account_id="default")
+            self.assertTrue(done_boot.wait(timeout=2.0), "开机前 180s 首次自动重载被假冷却误拦")
+        self.assertEqual(len(spawned_calls), 1, "锁内预占位失败，并发触发了多次重载")
+        self.assertTrue(spawned_calls[0][1].get("pre_claimed"))
+
+        # M2：非 compat_proxy 引擎（probe 返回 proxy_disabled）直接跳过且不写降级报错
+        with self._patch_server_private_dir(), \
+             mock.patch.object(server, "_REMOTE_PROXY_UPGRADE_COOLDOWN", {}), \
+             mock.patch.object(server, "_REMOTE_PROXY_UPGRADE_INFLIGHT", set()), \
+             mock.patch.object(
+                 server.subprocess,
+                 "run",
+                 return_value=subprocess.CompletedProcess(["colab"], 0, stdout="USAGE_SYNC_STATUS=proxy_disabled\n", stderr=""),
+             ) as m_p_run:
+            r_skip = server._sync_or_upgrade_remote_compat_proxy("sess-vllm", account_id="default", force=True)
+        self.assertTrue(r_skip["ok"])
+        self.assertEqual(r_skip["action"], "skipped_no_proxy")
+        self.assertEqual(m_p_run.call_count, 1, "proxy_disabled 必须跳过上传")
+        summ_skip = token_usage.query_usage_summary(range_key="all", db_path=self.db_path)
+        self.assertFalse(summ_skip["remote_sync"]["degraded"])
+
+        # M3：local_forward 模式下 POST /api/usage/sync-remote 早退且绝不触发重载或 SSH
+        with self._patch_server_private_dir(), \
+             mock.patch.object(server, "_is_vps_frp_mode", return_value=False), \
+             mock.patch.object(server, "_reload_stale_keepalives_after_restart") as m_rel, \
+             mock.patch.object(server, "_sync_or_upgrade_remote_compat_proxy") as m_sy:
+            httpd = _ThreadedHTTPServer(("127.0.0.1", 0), server.ConsoleHandler)
+            port = httpd.server_address[1]
+            t = threading.Thread(target=httpd.serve_forever, daemon=True)
+            t.start()
+            try:
+                req = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/api/usage/sync-remote",
+                    data=b"{}",
+                    headers={"Content-Type": "application/json", "Origin": f"http://127.0.0.1:{port}"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=5) as r:
+                    loc_data = json.loads(r.read().decode("utf-8"))
+                self.assertTrue(loc_data["ok"])
+                self.assertEqual(loc_data["upgraded"], 0)
+                self.assertIn("无需同步远端代理", loc_data["msg"])
+                self.assertEqual(m_rel.call_count, 0)
+                self.assertEqual(m_sy.call_count, 0)
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
+
+    def test_api_usage_sync_remote_auth_csrf_and_vps_empty_hint(self):
+        """验证 POST /api/usage/sync-remote 鉴权/CSRF 与 VPS+FRP 尚未同步时的降级提示。"""
+        # 构造 VPS+FRP 在线槽位，但尚未有任何远端同步记录
+        (self.private_dir / "slot-1.status.json").write_text(
+            json.dumps({
+                "slot_id": 1,
+                "state": "online",
+                "session": "sess-vps-1",
+                "account_id": "default",
+                "run_id": "run-vps-1",
+                "keepalive_only": False,
+            }),
+            encoding="utf-8",
+        )
+        with self._patch_server_private_dir(), \
+             mock.patch.object(server, "CONSOLE_AUTH_TOKEN", "sync-secret-tok"), \
+             mock.patch.object(server, "_is_vps_frp_mode", return_value=True), \
+             mock.patch.object(server, "get_slot_worker_pid", return_value=99999):
+            httpd = _ThreadedHTTPServer(("127.0.0.1", 0), server.ConsoleHandler)
+            port = httpd.server_address[1]
+            t = threading.Thread(target=httpd.serve_forever, daemon=True)
+            t.start()
+            try:
+                def call(method, path, body=None, headers=None):
+                    req = urllib.request.Request(
+                        f"http://127.0.0.1:{port}{path}",
+                        data=body,
+                        headers=headers or {},
+                        method=method,
+                    )
+                    try:
+                        with urllib.request.urlopen(req, timeout=5) as r:
+                            return r.status, json.loads(r.read().decode("utf-8"))
+                    except urllib.error.HTTPError as exc:
+                        try:
+                            return exc.code, json.loads(exc.read().decode("utf-8"))
+                        finally:
+                            exc.close()
+
+                # 1. 未鉴权 401
+                st_u, _ = call("POST", "/api/usage/sync-remote", body=b"{}", headers={"Content-Type": "application/json"})
+                self.assertEqual(st_u, 401)
+                # 2. 跨站 CSRF 403
+                st_c, _ = call(
+                    "POST",
+                    "/api/usage/sync-remote",
+                    body=b"{}",
+                    headers={
+                        "Content-Type": "application/json",
+                        "X-Console-Token": "sync-secret-tok",
+                        "Origin": "https://evil.example.com",
+                    },
+                )
+                self.assertEqual(st_c, 403)
+                # 3. VPS+FRP 有在线机但 last_sync_at=0 -> /api/usage/summary 提示同步远端代理
+                st_sum, sum_data = call("GET", "/api/usage/summary?range=all", headers={"X-Console-Token": "sync-secret-tok"})
+                self.assertEqual(st_sum, 200)
+                self.assertTrue(sum_data["remote_sync"]["degraded"])
+                self.assertIn("同步远端代理", sum_data["remote_sync"]["message"])
+                # 4. 合法 POST /api/usage/sync-remote 调用重载保活与远端热升
+                with mock.patch.object(server, "_reload_stale_keepalives_after_restart", return_value=["sess-vps-1"]), \
+                     mock.patch.object(
+                         server,
+                         "_sync_or_upgrade_remote_compat_proxy",
+                         return_value={"ok": True, "action": "upgraded", "session": "sess-vps-1", "msg": "ok"},
+                     ) as m_sync:
+                    st_ok, ok_data = call(
+                        "POST",
+                        "/api/usage/sync-remote",
+                        body=b"{}",
+                        headers={
+                            "Content-Type": "application/json",
+                            "X-Console-Token": "sync-secret-tok",
+                            "Origin": f"http://127.0.0.1:{port}",
+                        },
+                    )
+                self.assertEqual(st_ok, 200)
+                self.assertTrue(ok_data["ok"])
+                self.assertEqual(ok_data["upgraded"], 1)
+                self.assertEqual(m_sync.call_count, 1)
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
 
 
 if __name__ == "__main__":

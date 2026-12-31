@@ -176,6 +176,18 @@ class MobileIosUiStaticContractsTest(unittest.TestCase):
         # 反例自检：低对比度浅灰字必须小于 4.5
         self.assertLess(contrast_ratio("#999999", "#ffffff"), 4.5)
 
+    def test_l1_mobile_prefs_include_token_usage_and_timing_history_entries(self):
+        """手机端账号与设置分组必须提供 AI 用量观测台与抢占耗时历史直达入口，且空态按钮组居中对齐。"""
+        self.assertIn('id="btnIosPrefTokenUsage"', self.html)
+        self.assertIn('id="btnIosPrefTimingHistory"', self.html)
+        self.assertIn("btnIosPrefTokenUsage", self.html)
+        self.assertIn("openTokenUsageWorkbench", self.html)
+        self.assertIn("btnIosPrefTimingHistory", self.html)
+        self.assertIn("openTimingHistoryModal", self.html)
+        m_empty = re.search(r"\.tuw-empty-actions\s*\{([^}]*)\}", self.css)
+        self.assertIsNotNone(m_empty)
+        self.assertIn("justify-content: center", m_empty.group(1))
+
     def test_l1_desktop_zero_pollution_and_accessibility_anchors(self):
         """S1/S4/S6/S11/S19：桌面端新增节点默认隐藏、viewport-fit=cover、降透明回退、零外链、脚本数 >= 2。"""
         self.assertIn("viewport-fit=cover", self.html)

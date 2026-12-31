@@ -9318,6 +9318,7 @@ main.container {
 .tuw-empty-actions {
   display: flex;
   align-items: center;
+  justify-content: center;
   gap: 8px;
   flex-wrap: wrap;
   margin-top: 4px;
@@ -11212,7 +11213,7 @@ main.container {
         <div>
           <div class="brand-title">
             Colab 算力驾驶舱
-            <button type="button" class="pill accent version-pill-btn" id="btnVersionUpdate" title="查看当前版本、检查更新或一键在线热更新">v6.9.0</button>
+            <button type="button" class="pill accent version-pill-btn" id="btnVersionUpdate" title="查看当前版本、检查更新或一键在线热更新">v6.9.1</button>
             <span class="pill warn dev-test-pill" id="devTestModeBadge" title="本地隔离测试环境：独立端口与数据目录，已硬禁在线热更新与发版"><span class="pill-dot"></span>本地测试版 · 禁发版</span>
           </div>
           <div class="brand-sub">双保险真保活 · 多机并行负载均衡 · 定时启停与归零重抢</div>
@@ -11549,6 +11550,20 @@ main.container {
               </div>
               <button type="button" class="ios-mob-switch on" id="iosMobSoundSwitch" role="switch" aria-checked="true" aria-label="切换提示音"></button>
             </div>
+            <button type="button" class="ios-mob-row" id="btnIosPrefTokenUsage">
+              <div class="ios-mob-row-body">
+                <span class="ios-mob-row-title">AI 用量与缓存观测台</span>
+                <span class="ios-mob-row-sub">Token 消耗 · 前缀缓存命中率 · 吞吐与请求日志</span>
+              </div>
+              <span class="ios-mob-row-trail">查看 ›</span>
+            </button>
+            <button type="button" class="ios-mob-row" id="btnIosPrefTimingHistory">
+              <div class="ios-mob-row-body">
+                <span class="ios-mob-row-title">抢占与部署耗时历史</span>
+                <span class="ios-mob-row-sub">各机型平均抢卡/部署耗时与保留清理策略</span>
+              </div>
+              <span class="ios-mob-row-trail">历史 ›</span>
+            </button>
             <button type="button" class="ios-mob-row" id="btnIosPrefDiag">
               <div class="ios-mob-row-body">
                 <span class="ios-mob-row-title">Colab 通道连通性自检</span>
@@ -11568,7 +11583,7 @@ main.container {
                 <span class="ios-mob-row-title">版本检查与在线热更新</span>
                 <span class="ios-mob-row-sub">自动备份 · 热重启不释放运行中 GPU</span>
               </div>
-              <span class="ios-mob-row-trail mono" id="iosMobVersionVal">v6.9.0 ›</span>
+              <span class="ios-mob-row-trail mono" id="iosMobVersionVal">v6.9.1 ›</span>
             </button>
             <button type="button" class="ios-mob-row" id="btnIosPrefGithubStar">
               <div class="ios-mob-row-body">
@@ -13298,7 +13313,7 @@ main.container {
     <div class="tuw-remote-alert" id="tuwRemoteAlert" role="alert">
       <div class="tuw-remote-alert-inner">
         <span id="tuwRemoteAlertText">远端公网同步暂有降级，当前展示本地网关实时数据。</span>
-        <button type="button" class="btn btn-warn" id="btnTuwRetrySync">立即重试同步</button>
+        <button type="button" class="btn btn-warn" id="btnTuwRetrySync">同步远端代理</button>
       </div>
     </div>
 
@@ -13311,10 +13326,11 @@ main.container {
             <svg class="icon" style="width:22px;height:22px;" viewBox="0 0 24 24"><path d="M3 3v18h18"/><rect x="7" y="12" width="3" height="6" rx="0.8"/><rect x="12" y="8" width="3" height="10" rx="0.8"/><rect x="17" y="5" width="3" height="13" rx="0.8"/></svg>
           </div>
           <div class="tuw-empty-title" id="tuwEmptyTitle">当前筛选条件下暂无推理用量记录</div>
-          <div class="tuw-empty-desc" id="tuwEmptyDesc">通过本地统一路由网关发起 Claude Code、Cursor 或 OpenAI 兼容请求后，此处将自动呈现 Token 消耗、前缀缓存命中率、双峰值吞吐与请求级排障日志。</div>
+          <div class="tuw-empty-desc" id="tuwEmptyDesc">通过本地统一路由网关或 VPS + FRP 公网入口发起 Claude Code、Cursor 或 OpenAI 兼容请求后，此处将自动呈现 Token 消耗、前缀缓存命中率、双峰值吞吐与请求级排障日志。若刚在 VPS 上热更新且已有在线机器，可点击「同步远端代理」无感升级统计代理。</div>
           <div class="tuw-empty-actions">
             <button type="button" class="btn btn-primary" id="btnTuwEmptyAll">查看全部历史</button>
             <button type="button" class="btn" id="btnTuwEmpty30d">查看近 30 天</button>
+            <button type="button" class="btn btn-warn" id="btnTuwEmptySyncRemote" style="display:none;">同步远端统计代理</button>
             <button type="button" class="btn" id="btnTuwEmptyReset" style="display:none;">重置筛选条件</button>
           </div>
         </div>
@@ -13684,7 +13700,10 @@ const App = {
   external: null,
   runtimeMeta: null,
   activePlan: null,
-  version: "6.9.0",
+  version: "6.9.1",
+  htmlVersion: "",
+  staleHtmlWarned: false,
+  updateReloadPending: false,
   updateInfo: null,
   updatePollTimer: 0,
   updateRestartWatchTimer: 0,
@@ -13844,6 +13863,7 @@ const App = {
   remoteLogSeq: 0,
   prevNotify: { init: false, pos: 0, acquired: false, hasMachine: false, publicOk: false, circuitOpen: false },
 };
+App.htmlVersion = String(App.version || "").trim();
 
 /* ===== Web Audio 提示音 + 页签标题 + 里程碑强提醒 ===== */
 let _audioCtx = null;
@@ -21007,7 +21027,21 @@ async function syncStatus() {
     App.acquireMetrics = s.acquire_metrics || null;
     App.acquireAlert = s.acquire_alert || null;
     App.external = s.external || null;
-    if (s.version) App.version = String(s.version);
+    if (s.version) {
+      const srvVer = String(s.version).trim();
+      App.version = srvVer;
+      const updatingNow = Boolean(App.updateReloadPending || App.updateRestartWatchTimer || App.updatePollTimer);
+      if (App.htmlVersion && srvVer && srvVer !== App.htmlVersion && !updatingNow) {
+        const pillBtn = document.getElementById("btnVersionUpdate");
+        if (pillBtn) {
+          pillBtn.title = `后端已升级至 v${srvVer}，当前页面仍为缓存旧版 v${App.htmlVersion}，请强刷页面加载新界面`;
+        }
+        if (!App.staleHtmlWarned) {
+          App.staleHtmlWarned = true;
+          showToast(`后端已升级至 v${srvVer}，当前页面仍为缓存旧版 v${App.htmlVersion}，请强制刷新页面加载新界面`);
+        }
+      }
+    }
     App.devTestMode = Boolean(s.dev_test_mode);
     if (typeof s.drive_configured === "boolean") App.driveConfigured = s.drive_configured;
     if (s.modality_meta && typeof s.modality_meta === "object") App.modalityMeta = s.modality_meta;
@@ -23615,6 +23649,8 @@ document.addEventListener("DOMContentLoaded", () => {
   document.getElementById("iosMobSoundSwitch")?.addEventListener("click", () => {
     document.getElementById("btnSoundToggle")?.click();
   });
+  document.getElementById("btnIosPrefTokenUsage")?.addEventListener("click", () => openTokenUsageWorkbench());
+  document.getElementById("btnIosPrefTimingHistory")?.addEventListener("click", () => openTimingHistoryModal("all"));
   document.getElementById("btnIosPrefDiag")?.addEventListener("click", () => openModal("diagModal"));
   document.getElementById("btnIosPrefOrb")?.addEventListener("click", () => {
     document.getElementById("btnTopStatusOrb")?.click();
@@ -25128,32 +25164,123 @@ document.addEventListener("DOMContentLoaded", () => {
     if (App.updateRestartWatchTimer) { clearInterval(App.updateRestartWatchTimer); App.updateRestartWatchTimer = 0; }
   }
 
-  function watchServerRestartAfterUpdate(targetVer, prevVer) {
+  function evaluateUpdateRestartProbe(healthData, targetVer, prevVer, sawDisconnect, sameVerStreak) {
+    const beforeVer = String(prevVer || "").trim();
+    const wantVer = String(targetVer || "").trim();
+    const ver = String((healthData && healthData.version) || "").trim();
+    const versionChanged = Boolean((wantVer && ver === wantVer) || (ver && beforeVer && ver !== beforeVer));
+    if (versionChanged) {
+      return {
+        action: "reload",
+        ver: ver || wantVer,
+        nextSameVerStreak: 0,
+        msg: `控制台已更新至 v${ver || wantVer}，正在刷新页面…`,
+      };
+    }
+    const nextStreak = (sawDisconnect && ver && beforeVer && ver === beforeVer)
+      ? (Number(sameVerStreak || 0) + 1)
+      : 0;
+    if (nextStreak >= 3) {
+      return {
+        action: "stale_failed",
+        ver,
+        nextSameVerStreak: nextStreak,
+        msg: `服务已恢复但仍为旧版本 v${ver}（目标 v${wantVer || "新版"}），请检查 console-update.log 或手动重建容器`,
+      };
+    }
+    return {
+      action: "wait",
+      ver,
+      nextSameVerStreak: nextStreak,
+      msg: "",
+    };
+  }
+
+  function buildCacheBustedReloadUrl(currentHref, ver, nowMs) {
+    try {
+      const u = new URL(String(currentHref || window.location.href));
+      const cleanVer = String(ver || "upd").replace(/[^0-9A-Za-z._-]/g, "");
+      u.searchParams.set("_upd", `${cleanVer}_${Number(nowMs || Date.now())}`);
+      return u.toString();
+    } catch (_) {
+      return "";
+    }
+  }
+
+  function isUpdateTransientError(errOrStatus) {
+    if (typeof errOrStatus === "number") {
+      return errOrStatus === 502 || errOrStatus === 503 || errOrStatus === 504;
+    }
+    const status = Number(errOrStatus && errOrStatus.status);
+    if (status === 502 || status === 503 || status === 504) return true;
+    const msg = String((errOrStatus && errOrStatus.message) || errOrStatus || "");
+    if (/HTTP\s+(?:502|503|504)\b/i.test(msg)) return true;
+    if (/HTTP\s+[45]\d\d|未授权/i.test(msg)) return false;
+    return true;
+  }
+
+  // 页面加载后清理热更新一次性防缓存参数，保持地址栏干净并保留既有 history.state
+  try {
+    const curUrl = new URL(window.location.href);
+    if (curUrl.searchParams.has("_upd")) {
+      curUrl.searchParams.delete("_upd");
+      window.history.replaceState(window.history.state, "", curUrl.toString());
+    }
+  } catch (_) {}
+
+  function watchServerRestartAfterUpdate(targetVer, prevVer, initialSawDisconnect = false) {
     stopUpdatePolling();
     const beforeVer = String(prevVer || App.version || "");
     let tries = 0;
-    let sawDisconnect = false;
+    let sawDisconnect = Boolean(initialSawDisconnect);
+    let sameVerStreak = 0;
+    let probeInFlight = false;
     App.updateRestartWatchTimer = setInterval(async () => {
+      if (probeInFlight) return;
+      probeInFlight = true;
       tries += 1;
+      const ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
+      const abortTimer = ctrl ? setTimeout(() => ctrl.abort(), 4000) : 0;
       try {
-        const resp = await fetch("/healthz", { cache: "no-store" });
+        const resp = await fetch(`/healthz?_t=${Date.now()}`, {
+          cache: "no-store",
+          ...(ctrl ? { signal: ctrl.signal } : {}),
+        });
         if (resp.ok) {
           const data = await resp.json().catch(() => ({}));
-          const ver = String(data.version || "");
-          const versionChanged = Boolean((targetVer && ver === targetVer) || (ver && beforeVer && ver !== beforeVer));
-          if (versionChanged || (sawDisconnect && tries >= 2)) {
+          const judge = evaluateUpdateRestartProbe(data, targetVer, beforeVer, sawDisconnect, sameVerStreak);
+          sameVerStreak = judge.nextSameVerStreak;
+          if (judge.action === "reload") {
+            App.updateReloadPending = true;
             stopUpdatePolling();
-            showToast(`控制台已更新至 v${ver || targetVer}，正在刷新页面…`);
-            setTimeout(() => window.location.reload(), 900);
+            showToast(judge.msg);
+            setTimeout(() => {
+              const bustUrl = buildCacheBustedReloadUrl(window.location.href, judge.ver || targetVer, Date.now());
+              if (bustUrl) window.location.replace(bustUrl);
+              else window.location.reload();
+            }, 900);
+            return;
           }
+          if (judge.action === "stale_failed") {
+            stopUpdatePolling();
+            showToast(judge.msg);
+            fetchUpdateStatus(false).catch(() => {});
+            return;
+          }
+        } else if (resp.status >= 500) {
+          // VPS 反代（Nginx/Caddy/Cloudflare）在后端热重启期间通常返回 502/503/504，计为有效断连
+          sawDisconnect = true;
         }
       } catch (_) {
-        // 服务正在热重启短暂断连属于正常现象
+        // 服务正在热重启短暂断连或超时属于正常现象
         sawDisconnect = true;
+      } finally {
+        if (abortTimer) clearTimeout(abortTimer);
+        probeInFlight = false;
       }
       if (tries >= 45) {
         stopUpdatePolling();
-        showToast("等待服务热重启超时，请手动刷新页面确认版本");
+        showToast("等待服务热重启超时，请手动强刷页面确认版本");
       }
     }, 1500);
   }
@@ -25161,12 +25288,15 @@ document.addEventListener("DOMContentLoaded", () => {
   function startUpdateProgressPolling(targetVer, prevVer) {
     stopUpdatePolling();
     const beforeVer = String(prevVer || App.version || "");
+    let pollInFlight = false;
     App.updatePollTimer = setInterval(async () => {
+      if (pollInFlight) return;
+      pollInFlight = true;
       try {
         const info = await fetchUpdateStatus(false);
         const st = info?.apply_state || {};
         if (st.stage === "restarting") {
-          watchServerRestartAfterUpdate(st.target_version || targetVer, beforeVer);
+          watchServerRestartAfterUpdate(st.target_version || targetVer, beforeVer, false);
         } else if (!st.in_progress) {
           stopUpdatePolling();
           if (st.stage === "failed" || st.stage === "requires_rebuild") {
@@ -25176,14 +25306,15 @@ document.addEventListener("DOMContentLoaded", () => {
           }
         }
       } catch (err) {
-        // 仅在网络层断连（服务进入原地热重启）时切入重启监测；401/500 等明确业务错误停止轮询并提示
-        const msg = String(err?.message || "");
-        if (/HTTP\s+[45]\d\d|未授权/i.test(msg)) {
-          stopUpdatePolling();
-          showToast(`更新进度查询失败：${msg}`);
+        // 网络层断连及反代 502/503/504 均属原地热重启过渡态，切入重启监测；401/403/500 等明确业务错误停止轮询并提示
+        if (isUpdateTransientError(err)) {
+          watchServerRestartAfterUpdate(targetVer, beforeVer, true);
         } else {
-          watchServerRestartAfterUpdate(targetVer, beforeVer);
+          stopUpdatePolling();
+          showToast(`更新进度查询失败：${String(err?.message || "请求失败")}`);
         }
+      } finally {
+        pollInFlight = false;
       }
     }, 1200);
   }
@@ -25877,6 +26008,8 @@ document.addEventListener("DOMContentLoaded", () => {
     eventsSeq: 0,
     loadingSummary: false,
     loadingEvents: false,
+    syncInFlight: false,
+    alertMode: "remote_sync",
     searchTimer: 0,
     resizeTimer: 0,
     eventsDirty: true,
@@ -26138,6 +26271,11 @@ document.addEventListener("DOMContentLoaded", () => {
     if (bdEl) bdEl.style.display = (TuwState.view === "breakdown" && !showEmpty) ? "flex" : "none";
     const resetBtn = document.getElementById("btnTuwEmptyReset");
     if (resetBtn) resetBtn.style.display = hasFilter ? "inline-flex" : "none";
+    const syncBtn = document.getElementById("btnTuwEmptySyncRemote");
+    if (syncBtn) {
+      const showSync = Boolean(sum?.remote_sync?.degraded || App.endpoint?.access_mode === "vps_frp");
+      syncBtn.style.display = showSync ? "inline-flex" : "none";
+    }
     const titleEl = document.getElementById("tuwEmptyTitle");
     if (titleEl) {
       const rangeLabels = { round: "本轮", today: "今日", "7d": "近 7 天", "30d": "近 30 天", all: "全部历史" };
@@ -27008,11 +27146,16 @@ document.addEventListener("DOMContentLoaded", () => {
 
     const alertEl = document.getElementById("tuwRemoteAlert");
     const alertTxt = document.getElementById("tuwRemoteAlertText");
+    const retryBtn = document.getElementById("btnTuwRetrySync");
     if (alertEl && alertTxt) {
       const degraded = Boolean(remote.degraded);
+      TuwState.alertMode = "remote_sync";
       alertEl.classList.toggle("show", degraded);
       if (degraded) {
         alertTxt.textContent = remote.message || "远端公网同步暂有降级，当前展示本地网关实时数据。";
+      }
+      if (retryBtn && !TuwState.syncInFlight) {
+        retryBtn.textContent = "同步远端代理";
       }
     }
 
@@ -27308,9 +27451,12 @@ document.addEventListener("DOMContentLoaded", () => {
       tuwSetLiveBadge("warn", "加载失败");
       const alertEl = document.getElementById("tuwRemoteAlert");
       const alertTxt = document.getElementById("tuwRemoteAlertText");
+      const retryBtn = document.getElementById("btnTuwRetrySync");
       if (alertEl && alertTxt) {
+        TuwState.alertMode = "load_error";
         alertTxt.textContent = `用量汇总加载失败：${err.message}`;
         alertEl.classList.add("show");
+        if (retryBtn && !TuwState.syncInFlight) retryBtn.textContent = "重新加载";
       }
       showToast(`读取用量统计失败：${err.message}`);
     } finally {
@@ -27487,8 +27633,53 @@ document.addEventListener("DOMContentLoaded", () => {
     });
   });
 
+  function syncTuwAlertButtonsUi() {
+    const retryBtn = document.getElementById("btnTuwRetrySync");
+    const emptyBtn = document.getElementById("btnTuwEmptySyncRemote");
+    if (retryBtn && !TuwState.syncInFlight) {
+      retryBtn.textContent = TuwState.alertMode === "load_error" ? "重新加载" : "同步远端代理";
+    }
+    if (emptyBtn && !TuwState.syncInFlight) {
+      emptyBtn.textContent = "同步远端统计代理";
+    }
+  }
+
+  async function triggerTuwRemoteProxySync() {
+    if (TuwState.syncInFlight) return;
+    TuwState.syncInFlight = true;
+    const btns = [
+      document.getElementById("btnTuwRetrySync"),
+      document.getElementById("btnTuwEmptySyncRemote"),
+    ].filter(Boolean);
+    btns.forEach(b => {
+      b.disabled = true;
+      b.textContent = "正在无感同步…";
+    });
+    try {
+      const res = await apiRequest("/api/usage/sync-remote", {
+        method: "POST",
+        body: JSON.stringify({}),
+      });
+      showToast(res?.msg || "远端代理与保活同步完成");
+      await refreshTuwData();
+    } catch (err) {
+      showToast(`远端同步失败：${err.message}`);
+    } finally {
+      TuwState.syncInFlight = false;
+      btns.forEach(b => { b.disabled = false; });
+      syncTuwAlertButtonsUi();
+    }
+  }
+
   document.getElementById("btnTuwRefresh")?.addEventListener("click", () => refreshTuwData());
-  document.getElementById("btnTuwRetrySync")?.addEventListener("click", () => refreshTuwData());
+  document.getElementById("btnTuwRetrySync")?.addEventListener("click", () => {
+    if (TuwState.alertMode === "load_error") {
+      refreshTuwData();
+    } else {
+      triggerTuwRemoteProxySync();
+    }
+  });
+  document.getElementById("btnTuwEmptySyncRemote")?.addEventListener("click", () => triggerTuwRemoteProxySync());
   document.getElementById("btnTuwExportJson")?.addEventListener("click", () => exportTuwFile("json"));
   document.getElementById("btnTuwExportCsv")?.addEventListener("click", () => exportTuwFile("csv"));
 

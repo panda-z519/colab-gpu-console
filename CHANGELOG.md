@@ -1,5 +1,23 @@
 # 更新日志（Changelog）
 
+## [6.9.1] - 2026-12-31
+
+### 问题修复与热更新加固
+
+- **修复 VPS+FRP 远端 AI 用量无法入账与页面热更新断链（`app/server.py`、`scripts/ninfer/keepalive.sh`、`scripts/ninfer/slot_worker.py`）**：
+  - 根治 `v6.9.0` 中 `parse_keepalive_info` 误引用未定义变量 `session_name`（应为 `active_sess`）导致的 `NameError`，恢复 VPS+FRP 模式下心跳 `usage_b64=` 差值增量入账。
+  - 取消 `keepalive.sh` 对 `/_compat/usage-stats` 失败的静默吞错，显式输出 `usage_st=http404` / `err` / `wait` / `empty` / `readonly`，并将响应读取上限统一扩至 `32 KiB`。
+  - 新增热重启后旧版 `keepalive.sh` 自动无损重载机制：按脚本首位置参数精确匹配 PID、仅按已注册非默认账号拆分 `--` 隔离键（杜绝主账号含 `--` 会话名误创孤儿沙箱）、与 `slot_worker.py` 共享按会话 `fcntl.flock` 跨进程锁防双跑、继承 `slot-<sid>.plan.json` 冻结保活参数、放宽 `SIGTERM` 优雅清理窗口至 `5.5s` 并加入 `is_stopping()` 停机守卫（全程不释放 GPU 且保留自动续抢布防）。
+  - 新增远端 `/content/compat_proxy.py` 原子热升级与手动同步端点 `POST /api/usage/sync-remote`（受鉴权与同源 CSRF 保护）：`local_forward` 模式自动早退，`vllm-omni` 等非代理引擎首轮跳过不报降级，替换前强制备份旧版且校验响应 JSON 与 `boot_id` 通过后才删除 `.bak`（超时或异常自动回滚，绝不重启推理引擎）。
+- **修复 VPS 反代热更新假成功、502/503/504 轮询中止与缓存残留（`web/index.html`）**：
+  - 抽离 `evaluateUpdateRestartProbe`、`isUpdateTransientError` 与 `buildCacheBustedReloadUrl`：将 Nginx/Caddy/Cloudflare 在 `os.execv` 过渡期返回的 `502/503/504` 视作有效重启断连（不再中止进度轮询），消除断连后仍返回旧版本却假报更新成功的误判，追加防缓存 `_upd` 参数刷新并在加载后无损清理且保留 `window.history.state`，为轮询补充 `inFlight` 护栏与 4s `AbortController` 超时。
+  - 新增 `App.htmlVersion` 前后端版本失配提醒（热更新 900ms 刷新窗口内不覆写提示）；观测台接入一键「同步远端代理」并按 `TuwState.alertMode` 同步按钮文案与共享互斥锁；移动端「账号与设置」分组补齐「AI 用量与缓存观测台」与「抢占与部署耗时历史」直达入口并居中对齐空态按钮组。
+
+### 升级说明与质量保障
+
+- **零依赖变更，支持一键在线热更新**：运行中 VPS/本机实例可直接通过控制台「检查更新 → 一键在线热更新」升级至 `v6.9.1`（不释放运行中 GPU）；升完后若 VPS+FRP 在线旧机尚未回传 AI 用量，系统将自动重载旧保活并无感热升远端 `compat_proxy.py`，也可在观测台点击「同步远端代理」立即触发。
+- 补齐 `tests/test_updater.py`（独立 `UpdaterFrontendSandboxTests` Node `vm` 真执行）、`tests/test_token_usage.py` 与 `tests/test_mobile_ios_ui.py` 全量隔离单测与反例回归用例，通过全量 `scripts/check.sh`（392 项隔离单测）。
+
 ## [6.9.0] - 2026-12-31
 
 ### 新功能与体验升级

@@ -152,7 +152,7 @@ usage_part = ''
 try:
     with urllib.request.urlopen('http://127.0.0.1:18080/_compat/usage-stats', timeout=2) as ur:
         if getattr(ur, 'status', 200) == 200:
-            raw_u = ur.read(16384)
+            raw_u = ur.read(32768)
             ud = json.loads(raw_u.decode('utf-8'))
             if isinstance(ud, dict) and (int(ud.get('requests') or 0) > 0 or str(ud.get('boot_id') or '').strip()):
                 slim = {
@@ -180,8 +180,15 @@ try:
                 ).decode('ascii')
                 if tok:
                     usage_part = f' usage_b64={tok}'
+            else:
+                usage_part = ' usage_st=empty'
+        else:
+            ur_st = getattr(ur, 'status', 0)
+            usage_part = f' usage_st=http{ur_st}'
+except urllib.error.HTTPError as ue:
+    usage_part = f' usage_st=http{ue.code}'
 except Exception:
-    usage_part = ''
+    usage_part = ' usage_st=err' if hcode == '200' else ' usage_st=wait'
 free_mb = -1
 free_tag = '-'
 try:
@@ -251,7 +258,7 @@ usage_part = ""
 try:
     with urllib.request.urlopen("http://127.0.0.1:18080/_compat/usage-stats", timeout=2) as ur:
         if getattr(ur, "status", 200) == 200:
-            raw_u = ur.read(16384)
+            raw_u = ur.read(32768)
             ud = json.loads(raw_u.decode("utf-8"))
             if isinstance(ud, dict) and (int(ud.get("requests") or 0) > 0 or str(ud.get("boot_id") or "").strip()):
                 slim = {
@@ -279,8 +286,15 @@ try:
                 ).decode("ascii")
                 if tok:
                     usage_part = f" usage_b64={tok}"
+            else:
+                usage_part = " usage_st=empty"
+        else:
+            ur_st = getattr(ur, "status", 0)
+            usage_part = f" usage_st=http{ur_st}"
+except urllib.error.HTTPError as ue:
+    usage_part = f" usage_st=http{ue.code}"
 except Exception:
-    usage_part = ""
+    usage_part = " usage_st=err" if h == "200" else " usage_st=wait"
 ft = "-"
 try:
     o = subprocess.check_output(
@@ -362,7 +376,7 @@ while true; do
           fi
         fi
       else
-        report ALIVE "第 ${count} 次只读巡检在线（mode=readonly 会话仍在分配列表）"
+        report ALIVE "第 ${count} 次只读巡检在线（mode=readonly usage_st=readonly 会话仍在分配列表）"
       fi
       ;;
     OFFLINE)

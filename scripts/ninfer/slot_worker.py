@@ -58,6 +58,41 @@ def _scoped_key(sess_name: str) -> str:
     return f"{ACCOUNT_ID}--{sess}"
 
 
+def _is_keepalive_pid_for_session(pid: int, sess_name: str) -> bool:
+    """精确校验 PID 为目标会话的存活 keepalive.sh 进程，避免宽泛 bash 匹配或跨会话误匹配。"""
+    if pid <= 1:
+        return False
+    sess = str(sess_name or "").strip()
+    if not sess:
+        return False
+    cmd = ""
+    proc_cmd = Path(f"/proc/{pid}/cmdline")
+    if proc_cmd.is_file():
+        try:
+            cmd = proc_cmd.read_bytes().replace(b"\x00", b" ").decode("utf-8", errors="ignore")
+        except OSError:
+            cmd = ""
+    if not cmd:
+        try:
+            p = subprocess.run(["ps", "-p", str(pid), "-o", "stat=,args="], capture_output=True, text=True, timeout=2)
+            out = (p.stdout or "").strip()
+            if not out:
+                return False
+            parts = out.split(None, 1)
+            st_str = parts[0].upper() if parts else ""
+            if "Z" in st_str or "X" in st_str:
+                return False
+            cmd = parts[1] if len(parts) > 1 else ""
+        except Exception:
+            return False
+    pat = re.compile(rf"(?:^|[\s/])keepalive\.sh\s+{re.escape(sess)}(?:\s|$)")
+    return bool(pat.search(cmd))
+
+
+def _keepalive_lock_path(ka_key: str) -> Path:
+    return PRIVATE_DIR / f".keepalive-{ka_key}.lock"
+
+
 def _pid_cmdline_matches(pid: int, keywords) -> bool:
     if pid <= 1:
         return False
@@ -540,72 +575,125 @@ class IndependentSlotWorker:
             return
         ka_key = _scoped_key(sess_name)
         pid_file = PRIVATE_DIR / f"keepalive-{ka_key}.pid"
-        if pid_file.is_file():
+        PRIVATE_DIR.mkdir(parents=True, exist_ok=True)
+        lock_file = _keepalive_lock_path(ka_key)
+        with open(lock_file, "a+", encoding="utf-8") as lfh:
+            fcntl.flock(lfh.fileno(), fcntl.LOCK_EX)
             try:
-                kp = int(pid_file.read_text(encoding="utf-8").strip())
-                if _pid_cmdline_matches(kp, ("keepalive.sh", "bash")):
-                    os.kill(kp, 0)
+                if self.keepalive_proc is not None and self.keepalive_proc.poll() is None:
                     return
-            except Exception:
-                pass
-        env = os.environ.copy()
-        env["COLAB_ACCOUNT_ID"] = ACCOUNT_ID
-        env["KEEPALIVE_MODE"] = self.keepalive_mode
-        env["KEEPALIVE_TORCH_ENABLED"] = "true" if self.keepalive_torch_enabled else "false"
-        env["KEEPALIVE_TORCH_INTERVAL"] = str(self.keepalive_torch_interval)
-        LOG_DIR.mkdir(parents=True, exist_ok=True)
-        with open(WINDOW_LOG, "a", encoding="utf-8") as lf:
-            self.keepalive_proc = subprocess.Popen(
-                ["bash", str(ROOT / "scripts" / "ninfer" / "keepalive.sh"), sess_name, str(self.keepalive_interval)],
-                cwd=str(ROOT),
-                env=env,
-                stdin=subprocess.DEVNULL,
-                stdout=lf,
-                stderr=subprocess.STDOUT,
-                start_new_session=True,
-            )
+                if pid_file.is_file():
+                    try:
+                        kp = int(pid_file.read_text(encoding="utf-8").strip())
+                        if _is_keepalive_pid_for_session(kp, sess_name):
+                            os.kill(kp, 0)
+                            return
+                    except Exception:
+                        pass
+                env = os.environ.copy()
+                env["COLAB_PRIVATE_DIR"] = str(PRIVATE_DIR)
+                env["COLAB_ACCOUNT_ID"] = ACCOUNT_ID
+                env["KEEPALIVE_MODE"] = self.keepalive_mode
+                env["KEEPALIVE_TORCH_ENABLED"] = "true" if self.keepalive_torch_enabled else "false"
+                env["KEEPALIVE_TORCH_INTERVAL"] = str(self.keepalive_torch_interval)
+                LOG_DIR.mkdir(parents=True, exist_ok=True)
+                with open(WINDOW_LOG, "a", encoding="utf-8") as lf:
+                    self.keepalive_proc = subprocess.Popen(
+                        ["bash", str(ROOT / "scripts" / "ninfer" / "keepalive.sh"), sess_name, str(self.keepalive_interval)],
+                        cwd=str(ROOT),
+                        env=env,
+                        stdin=subprocess.DEVNULL,
+                        stdout=lf,
+                        stderr=subprocess.STDOUT,
+                        start_new_session=True,
+                    )
+            finally:
+                fcntl.flock(lfh.fileno(), fcntl.LOCK_UN)
 
     def stop_keepalive(self, sess_name):
-        if self.keepalive_proc is not None:
+        ka_key = _scoped_key(sess_name) if sess_name else ""
+        lock_fh = None
+        if ka_key:
             try:
-                os.killpg(os.getpgid(self.keepalive_proc.pid), signal.SIGTERM)
+                PRIVATE_DIR.mkdir(parents=True, exist_ok=True)
+                lock_fh = open(_keepalive_lock_path(ka_key), "a+", encoding="utf-8")
+                fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
             except OSError:
+                if lock_fh is not None:
+                    try:
+                        lock_fh.close()
+                    except OSError:
+                        pass
+                lock_fh = None
+        try:
+            if self.keepalive_proc is not None:
                 try:
-                    self.keepalive_proc.terminate()
-                except OSError:
-                    pass
-            try:
-                self.keepalive_proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                try:
-                    os.killpg(os.getpgid(self.keepalive_proc.pid), signal.SIGKILL)
+                    os.killpg(os.getpgid(self.keepalive_proc.pid), signal.SIGTERM)
                 except OSError:
                     try:
-                        self.keepalive_proc.kill()
+                        self.keepalive_proc.terminate()
                     except OSError:
                         pass
                 try:
-                    self.keepalive_proc.wait(timeout=3)
+                    self.keepalive_proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    try:
+                        os.killpg(os.getpgid(self.keepalive_proc.pid), signal.SIGKILL)
+                    except OSError:
+                        try:
+                            self.keepalive_proc.kill()
+                        except OSError:
+                            pass
+                    try:
+                        self.keepalive_proc.wait(timeout=3)
+                    except Exception:
+                        pass
                 except Exception:
                     pass
-            except Exception:
-                pass
-            self.keepalive_proc = None
-        if not sess_name:
-            return
-        ka_key = _scoped_key(sess_name)
-        pid_file = PRIVATE_DIR / f"keepalive-{ka_key}.pid"
-        if pid_file.is_file():
-            try:
-                kp = int(pid_file.read_text(encoding="utf-8").strip())
-                if _pid_cmdline_matches(kp, ("keepalive.sh", "bash")):
-                    try:
-                        os.killpg(os.getpgid(kp), signal.SIGTERM)
-                    except OSError:
-                        os.kill(kp, signal.SIGTERM)
-            except Exception:
-                pass
-            pid_file.unlink(missing_ok=True)
+                self.keepalive_proc = None
+            if not sess_name:
+                return
+            pid_file = PRIVATE_DIR / f"keepalive-{ka_key}.pid"
+            if pid_file.is_file():
+                try:
+                    kp = int(pid_file.read_text(encoding="utf-8").strip())
+                    if _is_keepalive_pid_for_session(kp, sess_name):
+                        try:
+                            my_pgid = os.getpgrp()
+                            target_pgid = os.getpgid(kp)
+                        except OSError:
+                            my_pgid, target_pgid = -1, -1
+                        try:
+                            if target_pgid > 1 and target_pgid != my_pgid:
+                                os.killpg(target_pgid, signal.SIGTERM)
+                            else:
+                                os.kill(kp, signal.SIGTERM)
+                        except OSError:
+                            pass
+                        deadline = time.monotonic() + 5.0
+                        while time.monotonic() < deadline and _is_keepalive_pid_for_session(kp, sess_name):
+                            time.sleep(0.15)
+                        if _is_keepalive_pid_for_session(kp, sess_name):
+                            try:
+                                if target_pgid > 1 and target_pgid != my_pgid:
+                                    os.killpg(target_pgid, signal.SIGKILL)
+                                else:
+                                    os.kill(kp, signal.SIGKILL)
+                            except OSError:
+                                pass
+                except Exception:
+                    pass
+                pid_file.unlink(missing_ok=True)
+        finally:
+            if lock_fh is not None:
+                try:
+                    fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+                except OSError:
+                    pass
+                try:
+                    lock_fh.close()
+                except OSError:
+                    pass
 
     def stop_local_forward(self, sess_name):
         if not sess_name:
