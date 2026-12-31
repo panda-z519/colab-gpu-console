@@ -18,11 +18,14 @@ import hashlib
 import http.client
 import http.server
 import hmac
+import importlib.util
 import json
 import os
+from pathlib import Path
 import re
 import socket
 import socketserver
+import sys
 import threading
 import time
 import urllib.parse
@@ -74,6 +77,149 @@ _MODEL_CONTEXT_SUFFIX_RE = re.compile(r"\[[0-9]+[kKmM]\]$")
 _CHUNK_HEX_RE = re.compile(r"^[0-9a-fA-F]{1,16}$")
 _MAX_CHUNK_LINE_BYTES = 8192
 _MAX_CHUNK_TRAILERS = 64
+_MEDIA_ONLY_ENGINES = frozenset({"sd.cpp", "vllm-omni"})
+_COMPAT_PROXY_MOD_LOCK = threading.Lock()
+_COMPAT_PROXY_MOD = None
+_COMPAT_PROXY_RETRY_AFTER = 0.0
+_COMPAT_PROXY_RETRY_COOLDOWN_SEC = 30.0
+_TEXT_MEDIA_TYPES = frozenset({
+    "application/json",
+    "application/xml",
+    "application/javascript",
+    "application/ecmascript",
+    "application/typescript",
+    "application/x-javascript",
+    "application/x-yaml",
+    "application/yaml",
+    "application/toml",
+    "application/sql",
+    "application/graphql",
+    "application/x-sh",
+    "application/x-python-code",
+    "application/rtf",
+    "application/xhtml+xml",
+})
+_TEXT_FILE_EXTS = frozenset({
+    ".txt", ".md", ".markdown", ".json", ".jsonl", ".csv", ".tsv", ".xml", ".yaml", ".yml",
+    ".toml", ".ini", ".cfg", ".conf", ".log", ".sql", ".html", ".htm", ".css", ".js", ".ts",
+    ".tsx", ".jsx", ".py", ".sh", ".go", ".rs", ".java", ".c", ".h", ".cpp", ".rb", ".php",
+})
+
+
+def _load_compat_proxy_module():
+    """按需加载仓内 scripts/ninfer/compat_proxy.py 单一真相源清洗器（纯标准库，支持冷却重试并复用已加载模块）。"""
+    global _COMPAT_PROXY_MOD, _COMPAT_PROXY_RETRY_AFTER
+    if _COMPAT_PROXY_MOD is not None:
+        return _COMPAT_PROXY_MOD
+    now = time.monotonic()
+    if now < _COMPAT_PROXY_RETRY_AFTER:
+        return None
+    with _COMPAT_PROXY_MOD_LOCK:
+        if _COMPAT_PROXY_MOD is not None:
+            return _COMPAT_PROXY_MOD
+        now = time.monotonic()
+        if now < _COMPAT_PROXY_RETRY_AFTER:
+            return None
+        proxy_path = Path(__file__).resolve().parent.parent / "scripts" / "ninfer" / "compat_proxy.py"
+        real_proxy = os.path.realpath(str(proxy_path))
+        for mod_key in ("compat_proxy", "_colab_compat_proxy_shared"):
+            existing = sys.modules.get(mod_key)
+            if existing is not None:
+                ex_file = getattr(existing, "__file__", None)
+                if ex_file and os.path.realpath(str(ex_file)) == real_proxy:
+                    _COMPAT_PROXY_MOD = existing
+                    return _COMPAT_PROXY_MOD
+        if not proxy_path.is_file():
+            _COMPAT_PROXY_RETRY_AFTER = now + _COMPAT_PROXY_RETRY_COOLDOWN_SEC
+            sys.stderr.write(f"[gateway] warning: compat_proxy module not found at {proxy_path}\n")
+            sys.stderr.flush()
+            return None
+        try:
+            spec = importlib.util.spec_from_file_location("_colab_compat_proxy_shared", str(proxy_path))
+            if spec is None or spec.loader is None:
+                _COMPAT_PROXY_RETRY_AFTER = now + _COMPAT_PROXY_RETRY_COOLDOWN_SEC
+                return None
+            mod = importlib.util.module_from_spec(spec)
+            sys.modules["_colab_compat_proxy_shared"] = mod
+            spec.loader.exec_module(mod)
+            _COMPAT_PROXY_MOD = mod
+            _COMPAT_PROXY_RETRY_AFTER = 0.0
+            return _COMPAT_PROXY_MOD
+        except Exception as exc:
+            sys.modules.pop("_colab_compat_proxy_shared", None)
+            _COMPAT_PROXY_RETRY_AFTER = now + _COMPAT_PROXY_RETRY_COOLDOWN_SEC
+            sys.stderr.write(f"[gateway] warning: failed to load compat_proxy sanitizer: {exc}\n")
+            sys.stderr.flush()
+            return None
+
+
+def _rewrite_payload_model_for_route(payload, requested_model, route):
+    """内存中按路由改写顶层 model（不原地修改入参，无需改写时返回原对象）。"""
+    if not isinstance(payload, dict) or not isinstance(route, dict):
+        return payload
+    target_model = str(route.get("model_id") or "").strip()
+    req_raw = str(requested_model or "").strip()
+    if not target_model or not req_raw or req_raw == target_model:
+        return payload
+    req_stripped = strip_model_context_suffix(req_raw)
+    aliases_low = {str(a).strip().lower() for a in (route.get("aliases") or []) if str(a).strip()}
+    should_rewrite = (
+        req_stripped.lower() == target_model.lower()
+        or req_raw.lower() in aliases_low
+        or req_stripped.lower() in aliases_low
+    )
+    if not should_rewrite:
+        return payload
+    if isinstance(payload.get("model"), str) and payload["model"] != target_model:
+        updated = dict(payload)
+        updated["model"] = target_model
+        return updated
+    return payload
+
+
+def _sanitize_llm_payload(raw_path, payload, route=None):
+    """内存中复用双协议白名单规约（不原地修改入参，纯净请求返回原对象零复制）。"""
+    if not isinstance(payload, dict):
+        return payload
+    if is_media_v1_path(raw_path):
+        return payload
+    engine = str((route or {}).get("engine") or "").strip().lower()
+    if engine in _MEDIA_ONLY_ENGINES:
+        return payload
+    cp = _load_compat_proxy_module()
+    if cp is None:
+        return payload
+    is_anth = cp.is_anthropic_path(raw_path)
+    is_oai = (not is_anth) and cp.is_openai_llm_path(raw_path)
+    if not is_anth and not is_oai:
+        return payload
+    return cp.sanitize_messages_payload(payload) if is_anth else cp.sanitize_openai_payload(payload, path=raw_path)
+
+
+def sanitize_llm_request_body(raw_path, content_type, body, route=None):
+    """在本地统一网关侧复用双协议白名单规约（幂等、常规请求零改写原字节透传，不触碰媒体路由）。"""
+    if not body or not isinstance(body, (bytes, bytearray)):
+        return body
+    if is_media_v1_path(raw_path):
+        return body
+    engine = str((route or {}).get("engine") or "").strip().lower()
+    if engine in _MEDIA_ONLY_ENGINES:
+        return body
+    ct_low = str(content_type or "").lower()
+    if "multipart/form-data" in ct_low:
+        return body
+
+    try:
+        payload = json.loads(body.decode("utf-8"))
+    except Exception:
+        return body
+    if not isinstance(payload, dict):
+        return body
+
+    sanitized = _sanitize_llm_payload(raw_path, payload, route=route)
+    if sanitized is payload:
+        return body
+    return json.dumps(sanitized, ensure_ascii=False).encode("utf-8")
 
 
 def strip_model_context_suffix(model_name):
@@ -91,27 +237,14 @@ def rewrite_json_model_for_route(content_type, body, requested_model, route):
     ct_low = str(content_type or "").lower()
     if "multipart/form-data" in ct_low:
         return body
-    target_model = str(route.get("model_id") or "").strip()
-    req_raw = str(requested_model or "").strip()
-    if not target_model or not req_raw or req_raw == target_model:
-        return body
-    req_stripped = strip_model_context_suffix(req_raw)
-    aliases_low = {str(a).strip().lower() for a in (route.get("aliases") or []) if str(a).strip()}
-    should_rewrite = (
-        req_stripped.lower() == target_model.lower()
-        or req_raw.lower() in aliases_low
-        or req_stripped.lower() in aliases_low
-    )
-    if not should_rewrite:
-        return body
     try:
         payload = json.loads(body.decode("utf-8"))
-        if isinstance(payload, dict) and isinstance(payload.get("model"), str) and payload["model"] != target_model:
-            payload["model"] = target_model
-            return json.dumps(payload, ensure_ascii=False).encode("utf-8")
     except Exception:
-        pass
-    return body
+        return body
+    rewritten = _rewrite_payload_model_for_route(payload, requested_model, route)
+    if rewritten is payload:
+        return body
+    return json.dumps(rewritten, ensure_ascii=False).encode("utf-8")
 
 
 def _get_header_ci(headers, name):
@@ -214,16 +347,63 @@ def _extract_text_preview(content, max_chars=2048):
                     if sub:
                         parts.append(sub)
                         acc += len(sub)
+                elif btype == "document":
+                    src = blk.get("source")
+                    if isinstance(src, dict) and src.get("type") == "text" and isinstance(src.get("data"), str):
+                        seg = src["data"][: max_chars - acc]
+                        if seg:
+                            parts.append(seg)
+                            acc += len(seg)
+                    elif isinstance(blk.get("title"), str) and blk["title"].strip():
+                        seg = blk["title"].strip()[: max_chars - acc]
+                        parts.append(seg)
+                        acc += len(seg)
         return "\n".join(parts)
     return ""
 
 
+def _is_base64_data_uri(val: str) -> bool:
+    return len(val) > 256 and val[:5].lower() == "data:" and ";base64," in val[:128].lower()
+
+
+def _is_text_media_type(mt: str) -> bool:
+    clean = str(mt or "").split(";", 1)[0].strip().lower()
+    if not clean:
+        return False
+    return clean.startswith("text/") or clean in _TEXT_MEDIA_TYPES or clean.endswith("+json") or clean.endswith("+xml")
+
+
+def _estimate_file_obj_text_chars(file_obj: dict) -> int:
+    fn = str(file_obj.get("filename") or "").strip().lower()
+    ext = ("." + fn.rsplit(".", 1)[-1]) if "." in fn else ""
+    fd = file_obj.get("file_data")
+    if isinstance(fd, str) and fd:
+        head = fd[:160].lstrip()
+        mt = ""
+        is_b64 = True
+        offset = 0
+        if head[:5].lower() == "data:":
+            comma = head.find(",", 5)
+            if comma >= 0:
+                meta = head[5:comma]
+                toks = [t.strip() for t in meta.split(";") if t.strip()]
+                is_b64 = any(t.lower() == "base64" for t in toks)
+                mt = toks[0].lower() if (toks and "/" in toks[0]) else "text/plain"
+                offset = comma + 1
+        if not mt and ext in _TEXT_FILE_EXTS:
+            mt = "text/plain"
+        if _is_text_media_type(mt):
+            rem = max(0, len(fd) - offset)
+            return (rem * 3) // 4 if is_b64 else rem
+    return 256
+
+
 def _estimate_json_text_chars(obj, depth=0):
-    """保守估算 JSON 文本有效字符数，跳过超长 base64 图片 data/url 字段。"""
+    """保守估算 JSON 文本有效字符数：保留纯文本/文本类文档长度，跳过二进制与图片大段 base64。"""
     if depth > 16 or obj is None:
         return 0
     if isinstance(obj, str):
-        if obj.startswith("data:image/") and len(obj) > 256:
+        if _is_base64_data_uri(obj):
             return 0
         return len(obj)
     if isinstance(obj, list):
@@ -236,12 +416,36 @@ def _estimate_json_text_chars(obj, depth=0):
         if btype in ("image", "image_url", "input_image"):
             # 图片块不按 base64 字符算成海量文本 token，仅计保守视觉占位开销
             return 1024
+        if btype == "input_audio":
+            return 256
+        if btype in ("file", "input_file"):
+            f_obj = obj.get("file") if isinstance(obj.get("file"), dict) else obj
+            return _estimate_file_obj_text_chars(f_obj)
+        if btype == "document":
+            src = obj.get("source")
+            extra = len(str(obj.get("title") or "")) + len(str(obj.get("context") or ""))
+            if isinstance(src, dict):
+                stype = str(src.get("type") or "").strip().lower()
+                if stype == "text":
+                    data = src.get("data")
+                    return extra + (len(data) if isinstance(data, str) else 0)
+                if stype == "content":
+                    return extra + _estimate_json_text_chars(src.get("content"), depth + 1)
+                if stype == "base64":
+                    mt = str(src.get("media_type") or "").split(";", 1)[0].strip().lower()
+                    data = src.get("data")
+                    if _is_text_media_type(mt) and isinstance(data, str):
+                        return extra + (len(data) * 3) // 4
+                    if mt.startswith("image/"):
+                        return extra + 1024
+                    return extra + 256
+            return extra + 256
         total = 0
         for k, v in obj.items():
             kl = str(k).lower()
-            if kl == "data" and isinstance(v, str) and (len(v) > 1024 or v.startswith("data:image/")):
+            if kl in ("data", "file_data") and isinstance(v, str) and (len(v) > 1024 or _is_base64_data_uri(v)):
                 continue
-            if kl == "url" and isinstance(v, str) and v.startswith("data:image/"):
+            if kl in ("url", "file_url", "image_url") and isinstance(v, str) and _is_base64_data_uri(v):
                 continue
             total += _estimate_json_text_chars(v, depth + 1)
         return total
@@ -253,21 +457,8 @@ def _clean_session_key(raw_key):
     return s[:128]
 
 
-def extract_routing_hints(content_type, body, headers=None):
-    """单次解析请求体与请求头，返回 (requested_model, session_key, estimated_tokens)。"""
-    hdr_session = _clean_session_key(
-        _get_header_ci(headers, "X-Session-Id") or _get_header_ci(headers, "X-Claude-Session-Id")
-    )
-    if not body:
-        return "", hdr_session, 0
-    ct_low = str(content_type or "").lower()
-    if "multipart/form-data" in ct_low:
-        return extract_model_from_multipart(content_type, body), hdr_session, 0
-
-    try:
-        payload = json.loads(body.decode("utf-8"))
-    except Exception:
-        return "", hdr_session, 0
+def _extract_routing_hints_from_payload(payload, hdr_session=""):
+    """从已解析 JSON payload 提取 (requested_model, session_key, estimated_tokens)，兼容 Anthropic/OpenAI Chat/Responses。"""
     if not isinstance(payload, dict):
         return "", hdr_session, 0
 
@@ -280,7 +471,7 @@ def extract_routing_hints(content_type, body, headers=None):
             session_key = _clean_session_key(meta.get("user_id"))
     if not session_key:
         fp_parts = []
-        sys_val = payload.get("system")
+        sys_val = payload.get("system") or payload.get("instructions")
         if sys_val:
             sys_txt = _extract_text_preview(sys_val, 2048).strip()
             if sys_txt:
@@ -298,15 +489,53 @@ def extract_routing_hints(content_type, body, headers=None):
                 txt = _extract_text_preview(msg.get("content"), 2048).strip()
                 if txt:
                     fp_parts.append(f"{role}:{txt}")
+        elif "input" in payload:
+            inp_val = payload.get("input")
+            if isinstance(inp_val, str) and inp_val.strip():
+                fp_parts.append(f"user:{inp_val.strip()[:2048]}")
+            elif isinstance(inp_val, (list, dict)):
+                inp_seq = [inp_val] if isinstance(inp_val, dict) else inp_val
+                for item in inp_seq:
+                    if len(fp_parts) >= 2:
+                        break
+                    if not isinstance(item, dict):
+                        continue
+                    itype = item.get("type")
+                    if itype not in (None, "message"):
+                        continue
+                    role = str(item.get("role") or "user").strip().lower()
+                    if role not in ("system", "developer", "user"):
+                        continue
+                    txt = _extract_text_preview(item.get("content"), 2048).strip()
+                    if txt:
+                        fp_parts.append(f"{role}:{txt}")
         if fp_parts:
             session_key = hashlib.sha256("\n---\n".join(fp_parts).encode("utf-8")).hexdigest()[:16]
 
     total_chars = 0
-    for field in ("system", "messages", "prompt", "input", "tools"):
+    for field in ("system", "instructions", "messages", "prompt", "input", "tools"):
         if field in payload:
             total_chars += _estimate_json_text_chars(payload.get(field))
     estimated_tokens = total_chars // 3 if total_chars > 0 else 0
     return requested_model, session_key, estimated_tokens
+
+
+def extract_routing_hints(content_type, body, headers=None):
+    """单次解析请求体与请求头，返回 (requested_model, session_key, estimated_tokens)。"""
+    hdr_session = _clean_session_key(
+        _get_header_ci(headers, "X-Session-Id") or _get_header_ci(headers, "X-Claude-Session-Id")
+    )
+    if not body:
+        return "", hdr_session, 0
+    ct_low = str(content_type or "").lower()
+    if "multipart/form-data" in ct_low:
+        return extract_model_from_multipart(content_type, body), hdr_session, 0
+
+    try:
+        payload = json.loads(body.decode("utf-8"))
+    except Exception:
+        return "", hdr_session, 0
+    return _extract_routing_hints_from_payload(payload, hdr_session=hdr_session)
 
 
 def _has_unsafe_path_chars(raw_path):
@@ -1450,11 +1679,32 @@ class UnifiedModelGateway:
                             self._send_json({"error": {"message": err, "type": "invalid_request_error"}}, status=err_status)
                             return
 
-                        requested_model, session_key, estimated_tokens = extract_routing_hints(
-                            self.headers.get("Content-Type"),
-                            body,
-                            self.headers,
+                        content_type = self.headers.get("Content-Type")
+                        ct_low = str(content_type or "").lower()
+                        hdr_session = _clean_session_key(
+                            _get_header_ci(self.headers, "X-Session-Id")
+                            or _get_header_ci(self.headers, "X-Claude-Session-Id")
                         )
+                        parsed_json_payload = None
+                        if body and "multipart/form-data" not in ct_low:
+                            try:
+                                cand = json.loads(body.decode("utf-8"))
+                                if isinstance(cand, dict):
+                                    parsed_json_payload = cand
+                            except Exception:
+                                parsed_json_payload = None
+
+                        if parsed_json_payload is not None:
+                            requested_model, session_key, estimated_tokens = _extract_routing_hints_from_payload(
+                                parsed_json_payload,
+                                hdr_session=hdr_session,
+                            )
+                        else:
+                            requested_model, session_key, estimated_tokens = extract_routing_hints(
+                                content_type,
+                                body,
+                                self.headers,
+                            )
 
                         route, available = gateway.select_route(
                             requested_model,
@@ -1477,12 +1727,24 @@ class UnifiedModelGateway:
                             }, status=status)
                             return
 
-                        forward_body = rewrite_json_model_for_route(
-                            self.headers.get("Content-Type"),
-                            body,
-                            requested_model,
-                            route,
-                        )
+                        if parsed_json_payload is not None:
+                            updated_payload = _rewrite_payload_model_for_route(
+                                parsed_json_payload,
+                                requested_model,
+                                route,
+                            )
+                            updated_payload = _sanitize_llm_payload(
+                                self.path,
+                                updated_payload,
+                                route=route,
+                            )
+                            forward_body = (
+                                body
+                                if updated_payload is parsed_json_payload
+                                else json.dumps(updated_payload, ensure_ascii=False).encode("utf-8")
+                            )
+                        else:
+                            forward_body = body
                         content_type_override = None
                         if _is_vllm_omni_video_multipart_path(self.path):
                             forward_body, content_type_override = convert_video_json_to_multipart(

@@ -1367,6 +1367,1402 @@ console.log("VM_ADV_CONTEXT_OK");
                 _stop_server(proxy_srv)
                 _stop_server(up_srv)
 
+    def test_compat_proxy_document_search_result_and_unknown_tool_result_blocks(self):
+        """覆盖 NInfer 拒收的 document / search_result 及未知 tool_result 子块：全 source 类型清洗、顶层与嵌套、缓存标记与真实 HTTP 接缝。"""
+        import base64
+        import copy
+
+        def _validate_like_ninfer_strict(payload):
+            for msg in payload.get("messages") or []:
+                if not isinstance(msg, dict) or not isinstance(msg.get("content"), list):
+                    continue
+                for blk in msg["content"]:
+                    if not isinstance(blk, dict):
+                        continue
+                    btype = blk.get("type")
+                    if btype in ("document", "search_result", "server_tool_use", "tool_reference"):
+                        return 400, f"messages: unsupported content block: {btype}"
+                    if btype == "tool_result" and isinstance(blk.get("content"), list):
+                        for sub in blk["content"]:
+                            if isinstance(sub, dict) and sub.get("type") not in ("text", "image"):
+                                return 400, f"messages: unsupported tool_result content block: {sub.get('type')}"
+            return 200, "ok"
+
+        pdf_b64 = base64.b64encode(b"%PDF-1.7\n" + b"0" * 2048).decode("ascii")
+        md_b64 = base64.b64encode("\ufeff# 标题\n正文内容".encode("utf-8")).decode("ascii")
+        nul_b64 = base64.b64encode(b"fake\x00binary").decode("ascii")
+        png_b64 = base64.b64encode(b"\x89PNG\r\n\x1a\n" + b"A" * 64).decode("ascii")
+        huge_secret_b64 = "B" * 300
+
+        orig_payload = {
+            "model": "qwen4-35b-a3b-uncensored[1m]",
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "请阅读下面附件与工具结果"},
+                        {
+                            "type": "document",
+                            "title": "top-note.txt",
+                            "context": "用户附带说明",
+                            "source": {
+                                "type": "text",
+                                "media_type": "text/plain",
+                                "data": "第一行\n第二行",
+                            },
+                            "cache_control": {"type": "ephemeral"},
+                        },
+                        {
+                            "type": "search_result",
+                            "source": "https://example.com/spec",
+                            "title": "架构规范",
+                            "content": [{"type": "text", "text": "仅允许 text 与 image"}],
+                            "cache_control": {"type": "ephemeral"},
+                        },
+                    ],
+                },
+                {
+                    "role": "assistant",
+                    "content": [{"type": "tool_use", "id": "tu_doc_1", "name": "Read", "input": {"file_path": "/tmp/a.pdf"}}],
+                },
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "tool_result",
+                            "tool_use_id": "tu_doc_1",
+                            "content": [
+                                {
+                                    "type": "document",
+                                    "title": "report.pdf",
+                                    "context": "季度财报",
+                                    "source": {
+                                        "type": "base64",
+                                        "media_type": "application/pdf",
+                                        "data": pdf_b64,
+                                    },
+                                    "cache_control": {"type": "ephemeral"},
+                                },
+                                {
+                                    "type": "document",
+                                    "title": "readme.md",
+                                    "source": {
+                                        "type": "base64",
+                                        "media_type": "text/markdown; charset=utf-8",
+                                        "data": md_b64,
+                                    },
+                                },
+                                {
+                                    "type": "document",
+                                    "title": "disguised.txt",
+                                    "source": {
+                                        "type": "base64",
+                                        "media_type": "text/plain",
+                                        "data": nul_b64,
+                                    },
+                                },
+                                {
+                                    "type": "document",
+                                    "title": "bad-b64.json",
+                                    "source": {
+                                        "type": "base64",
+                                        "media_type": "application/json",
+                                        "data": "!!!not-valid-base64!!!",
+                                    },
+                                },
+                                {
+                                    "type": "document",
+                                    "title": "chart.png",
+                                    "source": {
+                                        "type": "base64",
+                                        "media_type": "image/png",
+                                        "data": png_b64,
+                                    },
+                                    "cache_control": {"type": "ephemeral"},
+                                },
+                                {
+                                    "type": "document",
+                                    "title": "mixed-doc",
+                                    "source": {
+                                        "type": "content",
+                                        "content": [
+                                            {"type": "text", "text": "段落A"},
+                                            {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": png_b64}},
+                                        ],
+                                    },
+                                    "cache_control": {"type": "ephemeral"},
+                                },
+                                {
+                                    "type": "document",
+                                    "title": "remote.pdf",
+                                    "source": {"type": "url", "url": "https://example.com/remote.pdf"},
+                                },
+                                {
+                                    "type": "document",
+                                    "title": "uploaded.pdf",
+                                    "source": {"type": "file", "file_id": "file_011CNha8"},
+                                },
+                                {
+                                    "type": "document",
+                                    "title": "broken-doc",
+                                    "source": {"type": "mystery"},
+                                },
+                                {
+                                    "type": "search_result",
+                                    "source": "kb://doc-42",
+                                    "title": "知识库条目",
+                                    "content": [{"type": "text", "text": "命中片段"}],
+                                },
+                                {
+                                    "type": "container_upload",
+                                    "file_id": "file_xyz",
+                                    "data": huge_secret_b64,
+                                    "cache_control": {"type": "ephemeral"},
+                                },
+                            ],
+                        }
+                    ],
+                },
+            ],
+        }
+
+        snapshot_before = copy.deepcopy(orig_payload)
+        cleaned = cp_mod.sanitize_messages_payload(orig_payload)
+        # 绝不原地修改入参
+        self.assertEqual(orig_payload, snapshot_before)
+        # 通过严格 NInfer 校验（无 document/search_result/非法 tool_result 子块）
+        st_clean, reason_clean = _validate_like_ninfer_strict(cleaned)
+        self.assertEqual(st_clean, 200, reason_clean)
+
+        # 验证顶层 document(text) 与 search_result
+        top_blocks = cleaned["messages"][0]["content"]
+        self.assertEqual(top_blocks[1]["type"], "text")
+        self.assertIn("top-note.txt", top_blocks[1]["text"])
+        self.assertIn("用户附带说明", top_blocks[1]["text"])
+        self.assertIn("第一行\n第二行", top_blocks[1]["text"])
+        self.assertEqual(top_blocks[1].get("cache_control"), {"type": "ephemeral"})
+        self.assertEqual(top_blocks[2]["type"], "text")
+        self.assertIn("架构规范", top_blocks[2]["text"])
+        self.assertIn("https://example.com/spec", top_blocks[2]["text"])
+        self.assertIn("仅允许 text 与 image", top_blocks[2]["text"])
+        self.assertEqual(top_blocks[2].get("cache_control"), {"type": "ephemeral"})
+
+        # 验证 tool_result.content 内全部子块转换结果
+        tr_subs = cleaned["messages"][2]["content"][0]["content"]
+        # 1) PDF base64：不泄原始 base64，保留标题/上下文/类型/体积/cache_control
+        pdf_blk = tr_subs[0]
+        self.assertEqual(pdf_blk["type"], "text")
+        self.assertIn("report.pdf", pdf_blk["text"])
+        self.assertIn("季度财报", pdf_blk["text"])
+        self.assertIn("application/pdf", pdf_blk["text"])
+        self.assertNotIn(pdf_b64[:20], pdf_blk["text"])
+        self.assertEqual(pdf_blk.get("cache_control"), {"type": "ephemeral"})
+
+        # 2) Markdown base64：无损解码为真文本且去 BOM
+        md_blk = tr_subs[1]
+        self.assertEqual(md_blk["type"], "text")
+        self.assertIn("# 标题\n正文内容", md_blk["text"])
+        self.assertNotIn("\ufeff", md_blk["text"])
+
+        # 3) 含 NUL 字节的伪装文本与损坏 base64：安全降级不崩溃也不含 NUL
+        self.assertNotIn("\x00", tr_subs[2]["text"])
+        self.assertIn("disguised.txt", tr_subs[2]["text"])
+        self.assertIn("bad-b64.json", tr_subs[3]["text"])
+
+        # 4) image/png base64 文档：转成 title text + 原生 image 块，cache_control 落在末块
+        self.assertEqual(tr_subs[4]["type"], "text")
+        self.assertIn("chart.png", tr_subs[4]["text"])
+        self.assertEqual(tr_subs[5]["type"], "image")
+        self.assertEqual(tr_subs[5]["source"]["media_type"], "image/png")
+        self.assertEqual(tr_subs[5].get("cache_control"), {"type": "ephemeral"})
+
+        # 5) content 复合文档：展开为 text + image，cache_control 落在末块
+        self.assertEqual(tr_subs[6]["type"], "text")
+        self.assertIn("mixed-doc", tr_subs[6]["text"])
+        self.assertIn("段落A", tr_subs[6]["text"])
+        self.assertEqual(tr_subs[7]["type"], "image")
+        self.assertEqual(tr_subs[7].get("cache_control"), {"type": "ephemeral"})
+
+        # 6) url / file / broken / search_result / 未知块均安全降级且不泄超长 base64
+        tail_texts = "\n".join(b.get("text", "") for b in tr_subs[8:] if b.get("type") == "text")
+        self.assertIn("https://example.com/remote.pdf", tail_texts)
+        self.assertIn("file_011CNha8", tail_texts)
+        self.assertIn("broken-doc", tail_texts)
+        self.assertIn("知识库条目", tail_texts)
+        self.assertIn("命中片段", tail_texts)
+        self.assertIn("container_upload", tail_texts)
+        self.assertIn("file_xyz", tail_texts)
+        self.assertNotIn(huge_secret_b64, tail_texts)
+        self.assertEqual(tr_subs[-1].get("cache_control"), {"type": "ephemeral"})
+
+        # 7) 与视觉降载重试联合回归：剥离图片后不仅通过严格校验，且转换出的 image 块全部被替换为占位文本
+        stripped_img, img_changed = cp_mod.strip_old_images_for_fallback(cleaned)
+        self.assertTrue(img_changed)
+        self.assertEqual(_validate_like_ninfer_strict(stripped_img)[0], 200)
+        stripped_subs = stripped_img["messages"][2]["content"][0]["content"]
+        self.assertFalse(any(isinstance(b, dict) and b.get("type") == "image" for b in stripped_subs))
+        self.assertTrue(any(isinstance(b, dict) and b.get("text") == cp_mod.IMAGE_OMITTED_TEXT for b in stripped_subs))
+
+        # 7.5) P1/P2 边界加固回归：非法图片 base64 降级、无 padding 合法图片补齐 '='、data:/token URL 脱敏、畸形/深层嵌套文档与空 tool_result 零复制
+        unpadded_png = base64.b64encode(b"\x89PNG\r\n\x1a\n12").decode("ascii").rstrip("=")
+        self.assertEqual(len(unpadded_png) % 4, 2)
+        nested_doc = {"type": "document", "source": {"type": "text", "data": "leaf"}}
+        for _ in range(6):
+            nested_doc = {"type": "document", "source": {"type": "content", "content": [nested_doc]}}
+        edge_payload = {
+            "model": "qwen4-35b-a3b-uncensored",
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "tool_result",
+                            "tool_use_id": "tu_edge",
+                            "content": [
+                                {"type": "document", "source": {"type": "base64", "media_type": "image/png", "data": "=="}},
+                                {"type": "document", "source": {"type": "base64", "media_type": "image/png", "data": "A="}},
+                                {"type": "document", "source": {"type": "base64", "media_type": "image/png", "data": unpadded_png}},
+                                {
+                                    "type": "document",
+                                    "source": {"type": "url", "url": f"data:application/pdf;base64,{pdf_b64}"},
+                                },
+                                {
+                                    "type": "document",
+                                    "source": {"type": "url", "url": "https://example.com/a.pdf?token=secret-tok-999"},
+                                },
+                                {"type": "document"},
+                                {"type": "document", "source": None},
+                                {"type": "document", "source": {"type": "content", "content": [{"type": "text", "text": ""}]}},
+                                nested_doc,
+                            ],
+                        }
+                    ],
+                }
+            ],
+        }
+        cleaned_edge = cp_mod.sanitize_messages_payload(edge_payload)
+        self.assertEqual(_validate_like_ninfer_strict(cleaned_edge)[0], 200)
+        edge_subs = cleaned_edge["messages"][0]["content"][0]["content"]
+        # 非法 base64 图片 ("==" / "A=") 必须降级为 text，严禁直发上游
+        self.assertEqual(edge_subs[0]["type"], "text")
+        self.assertEqual(edge_subs[1]["type"], "text")
+        # 无 padding 合法 PNG 必须补齐 '=' 并能严格 b64decode
+        self.assertEqual(edge_subs[2]["type"], "image")
+        padded_out = edge_subs[2]["source"]["data"]
+        self.assertEqual(len(padded_out) % 4, 0)
+        self.assertEqual(base64.b64decode(padded_out.encode("ascii"), validate=True), b"\x89PNG\r\n\x1a\n12")
+        # data: URI 与 token 查询参数必须脱敏
+        self.assertNotIn(pdf_b64[:24], edge_subs[3]["text"])
+        self.assertIn("[REDACTED_BASE64]", edge_subs[3]["text"])
+        self.assertNotIn("secret-tok-999", edge_subs[4]["text"])
+        # 空 content 文档归一化为 [Empty document]，深层嵌套不抛 RecursionError
+        self.assertEqual(edge_subs[7]["text"], "[Empty document]")
+        self.assertEqual(edge_subs[8]["type"], "text")
+
+        # 空 tool_result.content=[] 保持常规零复制
+        empty_tr_req = {
+            "model": "qwen4-35b-a3b-uncensored",
+            "messages": [{"role": "user", "content": [{"type": "tool_result", "tool_use_id": "tu_empty", "content": []}]}],
+        }
+        self.assertIs(cp_mod.sanitize_messages_payload(empty_tr_req)["messages"], empty_tr_req["messages"])
+
+        # 8) 真实 HTTP 接缝：直连严格 NInfer Mock 必返 400（精确复现原报错），经 CompatProxyServer 返 200
+        received = []
+
+        class StrictDocNInferMock(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, fmt, *args):
+                return
+
+            def do_POST(self):
+                cl = int(self.headers.get("Content-Length") or "0")
+                payload = json.loads(self.rfile.read(cl).decode("utf-8")) if cl else {}
+                received.append((self.path, payload))
+                code, reason = _validate_like_ninfer_strict(payload)
+                if code != 200:
+                    raw = json.dumps({"type": "error", "error": {"type": "invalid_request_error", "message": reason}}).encode("utf-8")
+                    self.send_response(400)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    self.wfile.write(raw)
+                    return
+                if self.path.startswith("/v1/messages/count_tokens"):
+                    raw = json.dumps({"input_tokens": 456}).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    self.wfile.write(raw)
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.write(b'event: message_start\ndata: {"type":"message_start"}\n\n')
+                self.wfile.flush()
+                self.wfile.write(b'event: message_stop\ndata: {"type":"message_stop"}\n\n')
+                self.wfile.flush()
+
+        # 只含 tool_result[document] 的最小真实 Claude Code 读 PDF 载荷
+        claude_pdf_payload = {
+            "model": "qwen4-35b-a3b-uncensored",
+            "messages": [
+                {"role": "user", "content": "read doc.pdf"},
+                {"role": "assistant", "content": [{"type": "tool_use", "id": "tu_pdf", "name": "Read", "input": {"file_path": "doc.pdf"}}]},
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "tool_result",
+                            "tool_use_id": "tu_pdf",
+                            "content": [
+                                {
+                                    "type": "document",
+                                    "source": {"type": "base64", "media_type": "application/pdf", "data": pdf_b64},
+                                }
+                            ],
+                        }
+                    ],
+                },
+            ],
+        }
+
+        up_srv, up_port = _start_mock_upstream(StrictDocNInferMock)
+        with tempfile.TemporaryDirectory() as td:
+            spec_p = Path(td) / "deploy-spec.json"
+            spec_p.write_text(
+                json.dumps({"engine": "ninfer-all", "model_id": "qwen4-35b-a3b-uncensored", "max_context": 262144}),
+                encoding="utf-8",
+            )
+            proxy_port = _free_port()
+            proxy_srv = cp_mod.CompatProxyServer(
+                ("127.0.0.1", proxy_port),
+                upstream_host="127.0.0.1",
+                upstream_port=up_port,
+                spec_path=str(spec_p),
+            )
+            proxy_th = threading.Thread(target=proxy_srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+            proxy_th.start()
+            try:
+                raw_st, _, raw_body = _http_json(up_port, "POST", "/v1/messages?beta=true", body=claude_pdf_payload)
+                self.assertEqual(raw_st, 400)
+                self.assertIn("unsupported tool_result content block: document", str(raw_body))
+                received.clear()
+
+                st_msg, hdrs_msg, body_msg = _http_json(proxy_port, "POST", "/v1/messages?beta=true", body=claude_pdf_payload)
+                self.assertEqual(st_msg, 200, body_msg)
+                self.assertIn("text/event-stream", hdrs_msg.get("Content-Type", ""))
+                self.assertIn("message_stop", str(body_msg))
+                self.assertEqual(len(received), 1)
+                fwd_sub = received[0][1]["messages"][2]["content"][0]["content"][0]
+                self.assertEqual(fwd_sub["type"], "text")
+                self.assertIn("application/pdf", fwd_sub["text"])
+                self.assertNotIn(pdf_b64[:24], fwd_sub["text"])
+
+                st_ct, _, body_ct = _http_json(proxy_port, "POST", "/v1/messages/count_tokens", body=orig_payload)
+                self.assertEqual(st_ct, 200, body_ct)
+                self.assertEqual(body_ct, {"input_tokens": 456})
+            finally:
+                _stop_server(proxy_srv)
+                _stop_server(up_srv)
+
+    def test_dual_protocol_strict_whitelist_canonicalizer_and_gateway_reuse(self):
+        """根治契约测试：Claude(/v1/messages*) + OpenAI Chat(/v1/chat/completions) + OpenAI Responses(/v1/responses) 双协议严格白名单、幂等零复制、400 骨架日志与本地网关双跳接缝。"""
+        import base64
+        import copy
+        import time
+        import urllib.parse
+
+        pdf_b64 = base64.b64encode(b"%PDF-1.7\n" + b"X" * 1024).decode("ascii")
+        md_b64 = base64.b64encode("# 说明\nhello world".encode("utf-8")).decode("ascii")
+        png_b64 = base64.b64encode(b"\x89PNG\r\n\x1a\n" + b"Z" * 32).decode("ascii")
+        audio_b64 = base64.b64encode(b"RIFF" + b"0" * 256).decode("ascii")
+
+        def _assert_valid_canonical_anthropic_image(blk):
+            src = blk.get("source")
+            if not (isinstance(src, dict) and src.get("type") == "base64"):
+                return False, f"unsupported image source: {src}"
+            mt = src.get("media_type")
+            if mt is not None and mt not in ("image/jpeg", "image/png", "image/gif", "image/webp"):
+                return False, f"non-canonical image media_type: {mt}"
+            data = src.get("data")
+            if not isinstance(data, str) or not data or any(ch.isspace() for ch in data) or len(data) % 4 != 0:
+                return False, f"non-canonical image base64: {data!r}"
+            try:
+                if not base64.b64decode(data.encode("ascii"), validate=True):
+                    return False, "empty image base64"
+            except Exception as exc:
+                return False, f"invalid image base64: {exc}"
+            return True, "ok"
+
+        def _assert_strict_anthropic_whitelist(payload):
+            for t in payload.get("tools") or []:
+                if not isinstance(t, dict):
+                    return 400, f"Anthropic tool entry must be object: {type(t).__name__}"
+                tt = t.get("type")
+                if tt is not None and tt != "custom":
+                    return 400, f"Anthropic server tool not allowed: {tt}"
+                if not (isinstance(t.get("name"), str) and t["name"].strip()):
+                    return 400, f"Anthropic tool missing valid name: {t}"
+                if "defer_loading" in t:
+                    return 400, "defer_loading not allowed"
+            kept_tools = {t["name"] for t in (payload.get("tools") or [])}
+            tc = payload.get("tool_choice")
+            if tc is not None:
+                if not isinstance(tc, dict) or tc.get("type") not in ("auto", "any", "tool", "none"):
+                    return 400, f"invalid Anthropic tool_choice: {tc}"
+                if isinstance(payload.get("tools"), list) and not payload["tools"] and tc.get("type") != "none":
+                    return 400, f"tool_choice not allowed with empty tools: {tc}"
+                if tc.get("type") == "tool" and tc.get("name") not in kept_tools:
+                    return 400, f"tool_choice unknown tool: {tc.get('name')}"
+            sys_val = payload.get("system")
+            if sys_val is not None:
+                if isinstance(sys_val, list):
+                    for blk in sys_val:
+                        if not isinstance(blk, dict) or blk.get("type") != "text":
+                            return 400, f"unsupported system block: {blk}"
+                elif not isinstance(sys_val, str):
+                    return 400, f"unsupported system type: {type(sys_val).__name__}"
+            for msg in payload.get("messages") or []:
+                if not isinstance(msg, dict):
+                    return 400, f"message must be object: {type(msg).__name__}"
+                role = str(msg.get("role") or "user").strip().lower()
+                content = msg.get("content")
+                if content is None or isinstance(content, str):
+                    continue
+                if not isinstance(content, list):
+                    return 400, f"unsupported message content type: {type(content).__name__}"
+                for blk in content:
+                    if not isinstance(blk, dict):
+                        return 400, f"non-dict message block: {blk!r}"
+                    bt = blk.get("type")
+                    if bt not in ("text", "image", "tool_use", "tool_result", "thinking", "redacted_thinking"):
+                        return 400, f"unsupported message block: {bt}"
+                    if bt == "image":
+                        if role != "user":
+                            return 400, f"image not allowed in role={role}"
+                        ok_img, img_msg = _assert_valid_canonical_anthropic_image(blk)
+                        if not ok_img:
+                            return 400, img_msg
+                    if bt == "tool_result":
+                        sub_val = blk.get("content")
+                        if sub_val is None or isinstance(sub_val, str):
+                            continue
+                        if not isinstance(sub_val, list):
+                            return 400, f"unsupported tool_result content type: {type(sub_val).__name__}"
+                        for sub in sub_val:
+                            if not isinstance(sub, dict):
+                                return 400, f"non-dict tool_result block: {sub!r}"
+                            st = sub.get("type")
+                            if st == "text":
+                                continue
+                            if st == "image":
+                                if role != "user":
+                                    return 400, f"tool_result image not allowed in role={role}"
+                                ok_img, img_msg = _assert_valid_canonical_anthropic_image(sub)
+                                if not ok_img:
+                                    return 400, img_msg
+                                continue
+                            return 400, f"unsupported tool_result content block: {st}"
+            return 200, "ok"
+
+        def _assert_strict_openai_chat_whitelist(payload):
+            kept_names = set()
+            for t in payload.get("tools") or []:
+                if not isinstance(t, dict) or t.get("type") != "function":
+                    return 400, f"unsupported openai chat tool: {t}"
+                fn = t.get("function")
+                tname = fn.get("name") if isinstance(fn, dict) else t.get("name")
+                if not (isinstance(tname, str) and tname.strip()):
+                    return 400, f"openai chat tool missing name: {t}"
+                kept_names.add(tname)
+            tc = payload.get("tool_choice")
+            if tc is not None:
+                if isinstance(tc, str):
+                    if tc not in ("auto", "none", "required"):
+                        return 400, f"unsupported openai chat tool_choice str: {tc}"
+                    if isinstance(payload.get("tools"), list) and not payload["tools"] and tc != "none":
+                        return 400, f"tool_choice not allowed with empty tools: {tc}"
+                elif isinstance(tc, dict):
+                    fn = tc.get("function")
+                    if tc.get("type") != "function" or not isinstance(fn, dict) or "name" in tc:
+                        return 400, f"unsupported openai chat tool_choice shape: {tc}"
+                    if fn.get("name") not in kept_names:
+                        return 400, f"openai chat tool_choice unknown function: {fn.get('name')}"
+                else:
+                    return 400, f"unsupported openai chat tool_choice type: {type(tc).__name__}"
+            for msg in payload.get("messages") or []:
+                if not isinstance(msg, dict):
+                    return 400, f"chat message must be object: {type(msg).__name__}"
+                role = str(msg.get("role") or "user").strip().lower()
+                content = msg.get("content")
+                if content is None or isinstance(content, str):
+                    continue
+                if not isinstance(content, list):
+                    return 400, f"unsupported chat content type: {type(content).__name__}"
+                for part in content:
+                    if not isinstance(part, dict):
+                        return 400, f"non-dict chat part: {part!r}"
+                    pt = part.get("type")
+                    if pt == "text":
+                        continue
+                    if pt == "image_url":
+                        if role != "user":
+                            return 400, f"chat image_url not allowed in role={role}"
+                        img = part.get("image_url")
+                        ok_u = (isinstance(img, str) and bool(img.strip())) or (isinstance(img, dict) and isinstance(img.get("url"), str) and bool(img["url"].strip()))
+                        if not ok_u:
+                            return 400, f"invalid chat image_url: {part}"
+                        continue
+                    return 400, f"unsupported openai chat content part: {pt}"
+            return 200, "ok"
+
+        def _assert_strict_openai_responses_whitelist(payload):
+            kept_names = set()
+            for t in payload.get("tools") or []:
+                if not isinstance(t, dict) or t.get("type") != "function":
+                    return 400, f"unsupported openai responses tool: {t}"
+                fn = t.get("function")
+                tname = t.get("name") if isinstance(t.get("name"), str) else (fn.get("name") if isinstance(fn, dict) else None)
+                if not (isinstance(tname, str) and tname.strip()):
+                    return 400, f"openai responses tool missing name: {t}"
+                kept_names.add(tname)
+            tc = payload.get("tool_choice")
+            if tc is not None:
+                if isinstance(tc, str):
+                    if tc not in ("auto", "none", "required"):
+                        return 400, f"unsupported openai responses tool_choice str: {tc}"
+                    if isinstance(payload.get("tools"), list) and not payload["tools"] and tc != "none":
+                        return 400, f"tool_choice not allowed with empty tools: {tc}"
+                elif isinstance(tc, dict):
+                    if tc.get("type") != "function" or "function" in tc or tc.get("name") not in kept_names:
+                        return 400, f"unsupported openai responses tool_choice: {tc}"
+                else:
+                    return 400, f"unsupported openai responses tool_choice type: {type(tc).__name__}"
+            inp = payload.get("input")
+            if inp is not None and not isinstance(inp, str):
+                if not isinstance(inp, list):
+                    return 400, f"unsupported responses input type: {type(inp).__name__}"
+                for item in inp:
+                    if not isinstance(item, dict):
+                        return 400, f"non-dict responses input item: {item!r}"
+                    it = item.get("type")
+                    if it in (None, "message"):
+                        role = str(item.get("role") or "user").strip().lower()
+                        content = item.get("content")
+                        if content is None or isinstance(content, str):
+                            continue
+                        if not isinstance(content, list):
+                            return 400, f"unsupported responses message content type: {type(content).__name__}"
+                        for part in content:
+                            if not isinstance(part, dict):
+                                return 400, f"non-dict responses message part: {part!r}"
+                            pt = part.get("type")
+                            if pt in ("input_text", "output_text", "text"):
+                                continue
+                            if pt == "input_image":
+                                if role != "user":
+                                    return 400, f"responses input_image not allowed in role={role}"
+                                if isinstance(part.get("image_url"), str) and part["image_url"].strip():
+                                    continue
+                            return 400, f"unsupported responses message part: {pt}"
+                    elif it in ("function_call", "reasoning"):
+                        continue
+                    elif it == "function_call_output":
+                        out = item.get("output")
+                        if out is None or isinstance(out, str):
+                            continue
+                        if not isinstance(out, list):
+                            return 400, f"unsupported function_call_output type: {type(out).__name__}"
+                        for part in out:
+                            if not isinstance(part, dict):
+                                return 400, f"non-dict function_call_output part: {part!r}"
+                            pt = part.get("type")
+                            if pt in ("input_text", "output_text", "text"):
+                                continue
+                            if pt == "input_image" and isinstance(part.get("image_url"), str) and part["image_url"].strip():
+                                continue
+                            return 400, f"unsupported function_call_output part: {pt}"
+                    else:
+                        return 400, f"unsupported responses input item: {it}"
+            return 200, "ok"
+
+        # 1) Anthropic 全量脏载荷：服务端工具 + system 非文本 + 各种已知与未来未知块 + 非 base64 image
+        anth_dirty = {
+            "model": "qwen4-35b-a3b-uncensored[1m]",
+            "system": [
+                {"type": "text", "text": "You are helpful."},
+                {"type": "document", "title": "sys.png", "source": {"type": "base64", "media_type": "image/png", "data": png_b64}},
+            ],
+            "tools": [
+                {"name": "Read", "input_schema": {"type": "object"}, "defer_loading": True},
+                {"type": "web_search_20250305", "name": "web_search", "cache_control": {"type": "ephemeral"}},
+                {"type": "web_fetch_20250910", "name": "web_fetch"},
+                {"type": "code_execution_20250522", "name": "code_execution"},
+                {"type": "bash_20250124", "name": "bash"},
+                {"type": "memory_20250818", "name": "memory"},
+            ],
+            "tool_choice": {"type": "tool", "name": "web_search"},
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "检查所有新块"},
+                        {"type": "image", "source": {"type": "file", "file_id": "file_img_01"}},
+                        {"type": "image", "source": {"type": "url", "url": "https://example.com/p.png?token=tok_secret_123"}},
+                        {"type": "future_top_block_2027", "title": "未来块", "data": pdf_b64},
+                    ],
+                },
+                {
+                    "role": "assistant",
+                    "content": [
+                        {"type": "server_tool_use", "id": "ws_1", "name": "web_search", "input": {"query": "colab ninfer"}},
+                        {
+                            "type": "web_search_tool_result",
+                            "tool_use_id": "ws_1",
+                            "content": [{"type": "web_search_result", "title": "NInfer Docs", "url": "https://example.com/docs?api_key=k999"}],
+                        },
+                        {
+                            "type": "code_execution_tool_result",
+                            "tool_use_id": "ce_1",
+                            "content": {"stdout": "42", "stderr": ""},
+                        },
+                        {"type": "mcp_tool_use", "id": "mcp_1", "name": "db_query", "input": {"query": "select 1"}},
+                        {"type": "mcp_tool_result", "tool_use_id": "mcp_1", "content": [{"type": "text", "text": "ok"}]},
+                        {"type": "compaction", "content": "前文压缩摘要"},
+                        {"type": "tool_use", "id": "tu_1", "name": "Read", "input": {"path": "a.pdf"}},
+                    ],
+                },
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "tool_result",
+                            "tool_use_id": "tu_1",
+                            "content": [
+                                {"type": "document", "source": {"type": "base64", "media_type": "application/pdf", "data": pdf_b64}},
+                                {"type": "image", "source": {"type": "file", "file_id": "file_tr_img"}},
+                                {"type": "future_tr_block_2027", "file_id": "file_f27", "data": pdf_b64},
+                            ],
+                        }
+                    ],
+                },
+            ],
+        }
+        anth_snap = copy.deepcopy(anth_dirty)
+        anth_clean = cp_mod.sanitize_messages_payload(anth_dirty)
+        self.assertEqual(anth_dirty, anth_snap)
+        self.assertEqual(_assert_strict_anthropic_whitelist(anth_clean), (200, "ok"))
+        # 幂等性：二次清洗必须零修改直接返回同一引用
+        self.assertIs(cp_mod.sanitize_messages_payload(anth_clean), anth_clean)
+        # 敏感信息脱敏验证
+        anth_dump = json.dumps(anth_clean, ensure_ascii=False)
+        self.assertNotIn("tok_secret_123", anth_dump)
+        self.assertNotIn("k999", anth_dump)
+        self.assertNotIn(pdf_b64[:24], anth_dump)
+        self.assertEqual([t["name"] for t in anth_clean["tools"]], ["Read"])
+        self.assertEqual(anth_clean["tools"][0].get("cache_control"), {"type": "ephemeral"})
+        self.assertEqual(anth_clean["tool_choice"], {"type": "auto"})
+
+        # 常规纯净 Anthropic 请求：直接返回原 payload 引用（100% 零复制）
+        anth_pure = {
+            "model": "qwen4-35b-a3b-uncensored",
+            "system": [{"type": "text", "text": "sys"}],
+            "tools": [{"name": "Read", "input_schema": {"type": "object"}}],
+            "messages": [
+                {"role": "user", "content": [{"type": "text", "text": "hi"}, {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": png_b64}}]},
+                {"role": "assistant", "content": [{"type": "thinking", "thinking": "t"}, {"type": "tool_use", "id": "1", "name": "Read", "input": {}}]},
+                {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "1", "content": [{"type": "text", "text": "done"}]}]},
+            ],
+        }
+        self.assertIs(cp_mod.sanitize_messages_payload(anth_pure), anth_pure)
+
+        # 2) OpenAI Chat Completions (/v1/chat/completions) 全量脏载荷
+        oai_chat_dirty = {
+            "model": "qwen4-35b-a3b-uncensored[1m]",
+            "tools": [
+                {"type": "function", "function": {"name": "get_weather", "parameters": {"type": "object"}}},
+                {"type": "web_search_preview"},
+                {"type": "code_interpreter"},
+            ],
+            "tool_choice": {"type": "web_search_preview"},
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "请分析文件"},
+                        {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{png_b64}"}},
+                        {"type": "file", "file": {"filename": "doc.pdf", "file_data": f"data:application/pdf;base64,{pdf_b64}"}},
+                        {"type": "file", "file": {"filename": "note.md", "file_data": f"data:text/markdown;base64,{md_b64}"}},
+                        {"type": "file", "file": {"filename": "pic.png", "file_data": png_b64}},
+                        {"type": "file", "file": {"filename": "cloud.pdf", "file_id": "file-abc123"}},
+                        {"type": "input_audio", "input_audio": {"format": "wav", "data": audio_b64}},
+                        {"type": "refusal", "refusal": "cannot comply"},
+                        {"type": "future_chat_part_2027", "title": "未知聊天块", "data": pdf_b64},
+                    ],
+                }
+            ],
+        }
+        chat_snap = copy.deepcopy(oai_chat_dirty)
+        chat_clean = cp_mod.sanitize_openai_payload(oai_chat_dirty, path="/v1/chat/completions")
+        self.assertEqual(oai_chat_dirty, chat_snap)
+        self.assertEqual(_assert_strict_openai_chat_whitelist(chat_clean), (200, "ok"))
+        self.assertIs(cp_mod.sanitize_openai_payload(chat_clean, path="/v1/chat/completions"), chat_clean)
+        self.assertEqual(chat_clean["model"], "qwen4-35b-a3b-uncensored")
+        self.assertEqual(chat_clean["tool_choice"], "auto")
+        self.assertEqual(len(chat_clean["tools"]), 1)
+        chat_parts = chat_clean["messages"][0]["content"]
+        self.assertIn("# 说明\nhello world", chat_parts[3]["text"])
+        self.assertEqual(chat_parts[4]["type"], "image_url")
+        chat_dump = json.dumps(chat_clean, ensure_ascii=False)
+        self.assertNotIn(pdf_b64[:24], chat_dump)
+        self.assertNotIn(audio_b64[:24], chat_dump)
+
+        oai_chat_pure = {
+            "model": "qwen4-35b-a3b-uncensored",
+            "tools": [{"type": "function", "function": {"name": "ping", "parameters": {"type": "object"}}}],
+            "messages": [{"role": "user", "content": [{"type": "text", "text": "hello"}]}],
+        }
+        self.assertIs(cp_mod.sanitize_openai_payload(oai_chat_pure, path="/v1/chat/completions"), oai_chat_pure)
+
+        # 3) OpenAI Responses (/v1/responses) 全量脏载荷
+        oai_resp_dirty = {
+            "model": "qwen4-35b-a3b-uncensored[256k]",
+            "tools": [
+                {"type": "function", "name": "run_sql", "parameters": {"type": "object"}},
+                {"type": "web_search_preview_2025_03_11"},
+                {"type": "file_search"},
+            ],
+            "tool_choice": {"type": "file_search"},
+            "input": [
+                {
+                    "type": "message",
+                    "role": "user",
+                    "content": [
+                        {"type": "input_text", "text": "检查响应协议"},
+                        {"type": "input_image", "image_url": f"data:image/png;base64,{png_b64}"},
+                        {"type": "input_image", "file_id": "file_resp_img"},
+                        {"type": "input_file", "filename": "a.pdf", "file_data": f"data:application/pdf;base64,{pdf_b64}"},
+                        {"type": "input_file", "filename": "b.md", "file_data": f"data:text/markdown;base64,{md_b64}"},
+                        {"type": "input_audio", "input_audio": {"format": "mp3", "data": audio_b64}},
+                        {"type": "future_resp_part_2027", "data": pdf_b64},
+                    ],
+                },
+                {"type": "web_search_call", "id": "ws_call_1", "status": "completed"},
+                {"type": "reasoning", "id": "rs_1", "summary": []},
+                {"type": "function_call", "call_id": "fc_1", "name": "run_sql", "arguments": "{}"},
+                {
+                    "type": "function_call_output",
+                    "call_id": "fc_1",
+                    "output": [
+                        {"type": "input_text", "text": "row=1"},
+                        {"type": "input_file", "filename": "out.pdf", "file_data": f"data:application/pdf;base64,{pdf_b64}"},
+                        {"type": "future_fco_part", "data": pdf_b64},
+                    ],
+                },
+            ],
+        }
+        resp_snap = copy.deepcopy(oai_resp_dirty)
+        resp_clean = cp_mod.sanitize_openai_payload(oai_resp_dirty, path="/v1/responses")
+        self.assertEqual(oai_resp_dirty, resp_snap)
+        self.assertEqual(_assert_strict_openai_responses_whitelist(resp_clean), (200, "ok"))
+        self.assertIs(cp_mod.sanitize_openai_payload(resp_clean, path="/v1/responses"), resp_clean)
+        self.assertEqual(resp_clean["tool_choice"], "auto")
+        self.assertEqual(len(resp_clean["tools"]), 1)
+        resp_dump = json.dumps(resp_clean, ensure_ascii=False)
+        self.assertIn("# 说明\nhello world", resp_clean["input"][0]["content"][4]["text"])
+        self.assertNotIn(pdf_b64[:24], resp_dump)
+        self.assertNotIn(audio_b64[:24], resp_dump)
+
+        oai_resp_pure = {
+            "model": "qwen4-35b-a3b-uncensored",
+            "input": [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]}],
+        }
+        self.assertIs(cp_mod.sanitize_openai_payload(oai_resp_pure, path="/v1/responses"), oai_resp_pure)
+
+        # 4) 400 骨架诊断日志脱敏与防换行注入校验：含结构字段与块名，零正文/零密钥/零 base64/零换行
+        fake_skel_tok = "sk" + "-demo-skel-12345678901234567890"
+        evil_skel_payload = {
+            "model": "qwen4",
+            f"bad\nkey Bearer {fake_skel_tok}": 1,
+            "system": [{"type": "text", "text": "secret_sys"}, {"type": "document"}],
+            "messages": anth_dirty["messages"],
+            "input": [{"type": "function_call_output", "output": [{"type": "input_text", "text": "x"}]}],
+        }
+        skel = cp_mod._summarize_payload_skeleton(evil_skel_payload)
+        self.assertIn("keys=[", skel)
+        self.assertIn("system=[", skel)
+        self.assertIn("tool_result(", skel)
+        self.assertIn("function_call_output(", skel)
+        self.assertNotIn("\n", skel)
+        self.assertNotIn("\r", skel)
+        self.assertNotIn("检查所有新块", skel)
+        self.assertNotIn("tok_secret_123", skel)
+        self.assertNotIn(fake_skel_tok, skel)
+        self.assertNotIn(pdf_b64[:20], skel)
+        self.assertLessEqual(len(skel), 810)
+
+        # 4.5) Round 1 审查 P0/P1/P2 全量反例回归
+        # P0: 非字符串 unhashable type ([] / {}) 绝不抛 TypeError 崩溃
+        for unhash_anth in (
+            {"model": "m", "messages": [{"role": "user", "content": [{"type": []}, {"type": {}}]}]},
+            {"model": "m", "system": [{"type": []}, "bare", 123, None], "messages": [{"role": "user", "content": [{"type": "tool_result", "tool_use_id": "1", "content": [{"type": []}]}]}]},
+        ):
+            res_u = cp_mod.sanitize_messages_payload(unhash_anth)
+            self.assertEqual(_assert_strict_anthropic_whitelist(res_u), (200, "ok"))
+            self.assertIs(cp_mod.sanitize_messages_payload(res_u), res_u)
+
+        unhash_chat = {"model": "m", "messages": [{"role": "user", "content": [{"type": []}, "bare", None]}]}
+        res_uc = cp_mod.sanitize_openai_payload(unhash_chat, path="/v1/chat/completions")
+        self.assertEqual(_assert_strict_openai_chat_whitelist(res_uc), (200, "ok"))
+
+        unhash_resp = {
+            "model": "m",
+            "input": [
+                {"type": [], "summary": [{"type": "summary_text", "text": "保留列表摘要"}]},
+                "bare_input",
+                None,
+                {"type": "message", "role": "user", "content": [{"type": {}}, "bare_part", None]},
+                {"type": "function_call_output", "call_id": "c1", "output": {"type": "input_file", "filename": "x.pdf", "file_data": f"data:application/pdf;base64,{pdf_b64}"}},
+            ],
+        }
+        res_ur = cp_mod.sanitize_openai_payload(unhash_resp, path="/v1/responses")
+        self.assertEqual(_assert_strict_openai_responses_whitelist(res_ur), (200, "ok"))
+        self.assertIn("保留列表摘要", res_ur["input"][0]["content"][0]["text"])
+
+        # P1-1: 大 base64 file_data / data:application/pdf;base64,... 不污染 gateway token 估算
+        big_pdf_b64 = base64.b64encode(b"%PDF-1.7\n" + b"Q" * (900 * 1024)).decode("ascii")
+        big_oai_body = json.dumps({
+            "model": "qwen4",
+            "messages": [{"role": "user", "content": [{"type": "file", "file": {"filename": "big.pdf", "file_data": f"data:application/pdf;base64,{big_pdf_b64}"}}]}],
+        }).encode("utf-8")
+        _, _, est_tok_oai = gw_mod.extract_routing_hints("application/json", big_oai_body)
+        self.assertLess(est_tok_oai, 2000)
+
+        big_anth_body = json.dumps({
+            "model": "qwen4",
+            "messages": [{"role": "user", "content": [{"type": "document", "source": {"type": "url", "url": f"data:application/pdf;base64,{big_pdf_b64}"}}]}],
+        }).encode("utf-8")
+        _, _, est_tok_anth = gw_mod.extract_routing_hints("application/json", big_anth_body)
+        self.assertLess(est_tok_anth, 2000)
+
+        # P1-3: OpenAI tools 未变时的非法 tool_choice、空 function name、无 type 的 function 工具及非 dict 项
+        oai_tc_case = {
+            "model": "qwen4",
+            "tools": [{"type": "function", "function": {"name": "ping", "parameters": {"type": "object"}}}],
+            "tool_choice": {"type": "web_search_preview"},
+            "messages": [{"role": "user", "content": "hi"}],
+        }
+        res_tc1 = cp_mod.sanitize_openai_payload(oai_tc_case, path="/v1/chat/completions")
+        self.assertEqual(res_tc1["tool_choice"], "auto")
+
+        oai_tc_empty_name = {
+            "model": "qwen4",
+            "tools": [{"function": {"name": "ping"}}, "bad_tool_junk"],
+            "tool_choice": {"type": "function", "function": {}},
+            "messages": [{"role": "user", "content": "hi"}],
+        }
+        res_tc2 = cp_mod.sanitize_openai_payload(oai_tc_empty_name, path="/v1/chat/completions")
+        self.assertEqual(len(res_tc2["tools"]), 1)
+        self.assertEqual(res_tc2["tools"][0]["type"], "function")
+        self.assertEqual(res_tc2["tool_choice"], "auto")
+
+        # P1-4 & P1-5: 角色图片限制、畸形图片、单 dict tool_result.content、带空白 " custom " 工具
+        anth_role_edge = {
+            "model": "qwen4",
+            "tools": [{"type": " custom ", "name": "bad_ws"}, {"name": "Read", "input_schema": {"type": "object"}}],
+            "messages": [
+                {"role": "assistant", "content": [
+                    {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": png_b64}},
+                    {"type": "document", "source": {"type": "base64", "media_type": "image/png", "data": png_b64}},
+                ]},
+                {"role": "user", "content": [
+                    {"type": "image", "source": {"type": "base64", "media_type": "image/svg+xml", "data": png_b64}},
+                    {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "=="}},
+                    {"type": "tool_result", "tool_use_id": "t1", "content": {"type": "document", "source": {"type": "text", "data": "single-dict-doc"}}},
+                    "bare_user_str",
+                ]},
+            ],
+        }
+        res_are = cp_mod.sanitize_messages_payload(anth_role_edge)
+        self.assertEqual(_assert_strict_anthropic_whitelist(res_are), (200, "ok"))
+        self.assertEqual([t["name"] for t in res_are["tools"]], ["Read"])
+        # assistant 绝不产出 image 块且文案准确
+        self.assertTrue(all(b["type"] == "text" for b in res_are["messages"][0]["content"]))
+        self.assertIn("role or context", res_are["messages"][0]["content"][0]["text"])
+        # user 畸形 svg / "==" image 降级为 text，单 dict tool_result 规约为 list[text]
+        self.assertEqual(res_are["messages"][1]["content"][0]["type"], "text")
+        self.assertEqual(res_are["messages"][1]["content"][1]["type"], "text")
+        self.assertEqual(res_are["messages"][1]["content"][2]["content"][0]["text"], "single-dict-doc")
+
+        # OpenAI Chat / Responses 非 user 角色图片降级与畸形 image_url 降级
+        chat_role_img = {
+            "model": "qwen4",
+            "messages": [
+                {"role": "assistant", "content": [{"type": "image_url", "image_url": {"url": f"data:image/png;base64,{png_b64}"}}]},
+                {"role": "user", "content": [{"type": "image_url", "image_url": {"url": ""}}, {"type": "image_url"}]},
+            ],
+        }
+        res_cri = cp_mod.sanitize_openai_payload(chat_role_img, path="/v1/chat/completions")
+        self.assertTrue(all(p["type"] == "text" for m in res_cri["messages"] for p in m["content"]))
+
+        resp_role_img = {
+            "model": "qwen4",
+            "input": [
+                {"type": "message", "role": "system", "content": [{"type": "input_image", "image_url": f"data:image/png;base64,{png_b64}"}]},
+                {"type": "message", "role": "assistant", "content": [{"type": "input_image", "image_url": f"data:image/png;base64,{png_b64}"}]},
+            ],
+        }
+        res_rri = cp_mod.sanitize_openai_payload(resp_role_img, path="/v1/responses")
+        self.assertEqual(res_rri["input"][0]["content"][0]["type"], "input_text")
+        self.assertEqual(res_rri["input"][1]["content"][0]["type"], "output_text")
+
+        # P2: strip_old_images_for_fallback 保留 image 块上的 cache_control；gateway 媒体路由零触碰
+        cc_img_payload = {
+            "messages": [
+                {"role": "user", "content": [{"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": png_b64}, "cache_control": {"type": "ephemeral"}}]},
+                {"role": "user", "content": [{"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": png_b64}}]},
+            ]
+        }
+        stripped_cc, ch_cc = cp_mod.strip_old_images_for_fallback(cc_img_payload)
+        self.assertTrue(ch_cc)
+        self.assertEqual(stripped_cc["messages"][0]["content"][0].get("cache_control"), {"type": "ephemeral"})
+
+        raw_media = json.dumps({"model": "sd", "messages": [{"role": "user", "content": [{"type": "document"}]}]}).encode("utf-8")
+        self.assertIs(gw_mod.sanitize_llm_request_body("/v1/images/generations", "application/json", raw_media, {"engine": "sd.cpp"}), raw_media)
+        self.assertIs(gw_mod.sanitize_llm_request_body("/v1/videos", "application/json", raw_media, {"engine": "vllm-omni"}), raw_media)
+        self.assertIs(gw_mod.sanitize_llm_request_body("/v1/messages", "multipart/form-data; boundary=x", raw_media, {"engine": "ninfer-all"}), raw_media)
+        self.assertIs(gw_mod.sanitize_llm_request_body("/v1/messages", "application/json", raw_media, {"engine": "sd.cpp"}), raw_media)
+
+        # 4.6) Round 2 复审 P1-1 / P1-2 / P1-3 / P2-2 全部反例回归
+        # P1-1: OpenAI tool_choice 4 处边界（{"type":"none"}、大写空白 " FUNCTION "、垃圾 tools 清空 + "required"/非法串/123、kept_names 空集短路）
+        r2_oai_1 = cp_mod.sanitize_openai_payload(
+            {"model": "q", "tools": [{"type": "web_search_preview"}], "tool_choice": {"type": "none"}, "messages": [{"role": "user", "content": "hi"}]},
+            path="/v1/chat/completions",
+        )
+        self.assertEqual(r2_oai_1["tool_choice"], "none")
+        self.assertEqual(_assert_strict_openai_chat_whitelist(r2_oai_1), (200, "ok"))
+
+        r2_oai_2 = cp_mod.sanitize_openai_payload(
+            {"model": "q", "tools": [{"type": "function", "function": {"name": "ping"}}], "tool_choice": {"type": " FUNCTION ", "function": {"name": "ping"}}, "messages": [{"role": "user", "content": "hi"}]},
+            path="/v1/chat/completions",
+        )
+        self.assertEqual(r2_oai_2["tool_choice"]["type"], "function")
+        self.assertEqual(_assert_strict_openai_chat_whitelist(r2_oai_2), (200, "ok"))
+
+        for bad_tc in ("required", "web_search_preview", 123):
+            r2_oai_3 = cp_mod.sanitize_openai_payload(
+                {"model": "q", "tools": ["junk"], "tool_choice": bad_tc, "messages": [{"role": "user", "content": "hi"}]},
+                path="/v1/chat/completions",
+            )
+            self.assertNotIn("tool_choice", r2_oai_3)
+            self.assertEqual(r2_oai_3["tools"], [])
+            self.assertEqual(_assert_strict_openai_chat_whitelist(r2_oai_3), (200, "ok"))
+
+        r2_oai_4 = cp_mod.sanitize_openai_payload(
+            {"model": "q", "tools": [{"type": "function", "function": {}}], "tool_choice": {"type": "function", "function": {"name": "ghost"}}, "messages": [{"role": "user", "content": "hi"}]},
+            path="/v1/chat/completions",
+        )
+        self.assertEqual(r2_oai_4["tools"], [])
+        self.assertNotIn("tool_choice", r2_oai_4)
+        self.assertEqual(_assert_strict_openai_chat_whitelist(r2_oai_4), (200, "ok"))
+
+        r2_oai_4b = cp_mod.sanitize_openai_payload(
+            {"model": "q", "tools": [{"type": "function", "function": {"name": "real_fn"}}], "tool_choice": {"type": "function", "function": {"name": "ghost"}}, "messages": [{"role": "user", "content": "hi"}]},
+            path="/v1/chat/completions",
+        )
+        self.assertEqual(r2_oai_4b["tool_choice"], "auto")
+        self.assertEqual(_assert_strict_openai_chat_whitelist(r2_oai_4b), (200, "ok"))
+
+        # P1-2: Anthropic 非 dict tools 垃圾项剔除 + tool_choice 独立于 removed_server_tool 校验
+        r2_anth_1 = cp_mod.sanitize_messages_payload({
+            "model": "q",
+            "tools": ["junk", None, {"name": "Read", "input_schema": {"type": "object"}}],
+            "tool_choice": {"type": "tool", "name": "ghost", "disable_parallel_tool_use": True},
+            "messages": [{"role": "user", "content": "hi"}],
+        })
+        self.assertEqual(_assert_strict_anthropic_whitelist(r2_anth_1), (200, "ok"))
+        self.assertEqual(len(r2_anth_1["tools"]), 1)
+        self.assertEqual(r2_anth_1["tool_choice"], {"type": "auto", "disable_parallel_tool_use": True})
+
+        r2_anth_2 = cp_mod.sanitize_messages_payload({
+            "model": "q",
+            "tools": [{"type": "web_search_20250305"}, "junk"],
+            "tool_choice": {"type": "web_search_20250305"},
+            "messages": [{"role": "user", "content": "hi"}],
+        })
+        self.assertEqual(_assert_strict_anthropic_whitelist(r2_anth_2), (200, "ok"))
+        self.assertNotIn("tool_choice", r2_anth_2)
+
+        r2_anth_3 = cp_mod.sanitize_messages_payload({
+            "model": "q",
+            "tools": [],
+            "tool_choice": {"type": "any"},
+            "messages": [{"role": "user", "content": "hi"}],
+        })
+        self.assertEqual(_assert_strict_anthropic_whitelist(r2_anth_3), (200, "ok"))
+        self.assertNotIn("tool_choice", r2_anth_3)
+
+        # P1-3 & P2-2: 非字符串/超大含密钥 type 脱敏截断；assistant 内畸形 tool_result 禁图
+        evil_blob = "A" * 2000
+        fake_type_tok = "sk" + "-demo-type-token-99999"
+        fake_title_tok = "sk" + "-demo-title-token-88888"
+        r2_secret = cp_mod.sanitize_messages_payload({
+            "model": "q",
+            "messages": [
+                {
+                    "role": "assistant",
+                    "content": [
+                        {"type": {"auth": f"Bearer {fake_type_tok}", "blob": evil_blob}, "title": f"Bearer {fake_title_tok}"},
+                        {"type": ("x" * 200) + "_tool_result", "content": "ok"},
+                        {"type": "tool_result", "tool_use_id": "bad_asst", "content": [{"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": png_b64}}]},
+                    ],
+                }
+            ],
+        })
+        self.assertEqual(_assert_strict_anthropic_whitelist(r2_secret), (200, "ok"))
+        r2_dump = json.dumps(r2_secret, ensure_ascii=False)
+        self.assertNotIn(fake_type_tok, r2_dump)
+        self.assertNotIn(fake_title_tok, r2_dump)
+        self.assertNotIn("A" * 200, r2_dump)
+        self.assertLess(len(r2_secret["messages"][0]["content"][1]["text"]), 200)
+        self.assertEqual(r2_secret["messages"][0]["content"][2]["content"][0]["type"], "text")
+
+        # 4.7) 深度逐文件审查根因回归：image 规范回写、tool_choice 规范名与同名共存、非 list 畸形容器、非 base64 data URI、元数据脱敏、gateway 长文估算与冷却恢复
+        unpadded_multiline_png = base64.b64encode(b"\x89PNG\r\n\x1a\n12").decode("ascii").rstrip("=")
+        unpadded_multiline_png = unpadded_multiline_png[:6] + "\n" + unpadded_multiline_png[6:]
+        fake_sys_tok = "sk" + "-demo-sys-12345678901234567890"
+        fake_q_tok = "sk" + "-demo-query-12345678901234567890"
+        fake_ref_tok = "sk" + "-demo-ref-12345678901234567890"
+        r4_anth = cp_mod.sanitize_messages_payload({
+            "model": "qwen4",
+            "system": {"type": "document", "title": f'bad"title\nBearer {fake_sys_tok}', "source": {"type": "text", "data": "sys-body"}},
+            "tools": [
+                {"name": "WebSearch", "input_schema": {"type": "object"}},
+                {"type": "web_search_20250305", "name": "websearch"},
+                {"input_schema": {"type": "object"}},  # 缺 name 畸形工具应被剔除
+            ],
+            "tool_choice": {"type": "tool", "name": " websearch "},
+            "messages": [
+                "non_dict_msg_junk",
+                {"role": "user", "content": {"type": "image", "source": {"type": "base64", "media_type": "IMAGE/PNG; charset=utf-8", "data": unpadded_multiline_png}}},
+                {"role": "developer", "content": [{"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": png_b64}}]},
+                {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t9", "content": 12345}]},
+                {"role": "assistant", "content": [
+                    {"type": "server_tool_use", "name": "tool_search_tool_bm25", "input": {"query": f"Bearer {fake_q_tok}\nline2"}},
+                    {"type": "tool_reference", "tool_name": f"Bearer {fake_ref_tok}"},
+                ]},
+                {"role": "user", "content": [
+                    {"type": "document", "source": {"type": "content", "content": [{"type": "text", "text": ""}, {"type": "text", "text": "real-body", "cache_control": {"type": "ephemeral"}}]}, "cache_control": {"type": "ephemeral"}},
+                ]},
+            ],
+        })
+        self.assertEqual(_assert_strict_anthropic_whitelist(r4_anth), (200, "ok"))
+        self.assertIs(cp_mod.sanitize_messages_payload(r4_anth), r4_anth)
+        # 同名自定义工具 WebSearch 与被移除服务端工具 web_search_20250305 共存：保留自定义工具并将 tool_choice 规范回写为精确名
+        self.assertEqual([t["name"] for t in r4_anth["tools"]], ["WebSearch"])
+        self.assertEqual(r4_anth["tool_choice"], {"type": "tool", "name": "WebSearch"})
+        # 顶层多行/无 padding/大写带参 image 块已规范回写
+        norm_img = r4_anth["messages"][0]["content"][0]
+        self.assertEqual(norm_img["source"]["media_type"], "image/png")
+        self.assertNotIn("\n", norm_img["source"]["data"])
+        self.assertEqual(len(norm_img["source"]["data"]) % 4, 0)
+        # 非 user 角色 (developer) 禁图；标量 tool_result.content 转 str
+        self.assertEqual(r4_anth["messages"][1]["content"][0]["type"], "text")
+        self.assertEqual(r4_anth["messages"][2]["content"][0]["content"], "12345")
+        # 复合 document 跳过空 text: "" 且只保留 1 个 cache_control
+        self.assertEqual(len(r4_anth["messages"][4]["content"]), 1)
+        self.assertEqual(r4_anth["messages"][4]["content"][0]["text"], "real-body")
+        r4_dump = json.dumps(r4_anth, ensure_ascii=False)
+        self.assertNotIn(fake_sys_tok, r4_dump)
+        self.assertNotIn(fake_q_tok, r4_dump)
+        self.assertNotIn(fake_ref_tok, r4_dump)
+
+        # 全 None system 弹出；OpenAI 非 base64 data URI、空 PDF base64、非法 UTF-8 伪装 text、Chat/Responses tool_choice 形态规约
+        r4_none_sys = cp_mod.sanitize_messages_payload({"model": "q", "system": [None], "messages": [{"role": "user", "content": "hi"}]})
+        self.assertNotIn("system", r4_none_sys)
+
+        bad_utf8_b64 = base64.b64encode(b"\xff\xfe\xfd\xfc").decode("ascii")
+        r4_chat = cp_mod.sanitize_openai_payload(
+            {
+                "model": "q",
+                "tools": [{"type": "function", "function": {"name": "CalcTool"}}, {"type": "function", "function": {}}],
+                "tool_choice": {"type": "function", "name": " calctool "},
+                "messages": [
+                    "bad_msg",
+                    {"role": "user", "content": [
+                        {"type": "file", "file": {"filename": "../dir/notes\"bad.txt", "file_data": "data:text/plain;charset=utf-8,hello%20world"}},
+                        {"type": "file", "file": {"filename": "empty.pdf", "file_data": "data:application/pdf;base64,"}},
+                        {"type": "file", "file": {"filename": "bin.txt", "file_data": f"data:text/plain;base64,{bad_utf8_b64}"}},
+                    ]},
+                ],
+            },
+            path="/v1/chat/completions",
+        )
+        self.assertEqual(_assert_strict_openai_chat_whitelist(r4_chat), (200, "ok"))
+        self.assertEqual(r4_chat["tool_choice"], {"type": "function", "function": {"name": "CalcTool"}})
+        self.assertIn("hello world", r4_chat["messages"][0]["content"][0]["text"])
+        self.assertNotIn("../dir", r4_chat["messages"][0]["content"][0]["text"])
+        self.assertNotIn("size=", r4_chat["messages"][0]["content"][1]["text"])
+        self.assertIn("[File omitted:", r4_chat["messages"][0]["content"][2]["text"])
+
+        r4_resp = cp_mod.sanitize_openai_payload(
+            {
+                "model": "q",
+                "tools": [{"type": "function", "name": "RunSql"}],
+                "tool_choice": {"type": "function", "function": {"name": "runsql"}},
+                "input": {"type": "function_call_output", "call_id": "c9", "output": 999},
+            },
+            path="/v1/responses",
+        )
+        self.assertEqual(_assert_strict_openai_responses_whitelist(r4_resp), (200, "ok"))
+        self.assertEqual(r4_resp["tool_choice"], {"type": "function", "name": "RunSql"})
+        self.assertEqual(r4_resp["input"][0]["output"], "999")
+
+        # strip_old_thinking_for_fallback 保留全 thinking 替换时的 cache_control
+        th_cc = {
+            "messages": [
+                {"role": "assistant", "content": [{"type": "thinking", "thinking": "old", "cache_control": {"type": "ephemeral"}}]},
+                {"role": "assistant", "content": [{"type": "thinking", "thinking": "new"}]},
+            ]
+        }
+        th_out, th_ch = cp_mod.strip_old_thinking_for_fallback(th_cc)
+        self.assertTrue(th_ch)
+        self.assertEqual(th_out["messages"][0]["content"][0].get("cache_control"), {"type": "ephemeral"})
+
+        # gateway: 长纯文本 document 正确计入 token，/v1/responses 提取 session_key，模块加载冷却可恢复
+        long_text_doc = json.dumps({
+            "model": "qwen4",
+            "messages": [{"role": "user", "content": [{"type": "document", "source": {"type": "text", "data": "x" * 180000}}]}],
+        }).encode("utf-8")
+        _, _, est_long_doc = gw_mod.extract_routing_hints("application/json", long_text_doc)
+        self.assertGreater(est_long_doc, 50000)
+
+        resp_sess_body = json.dumps({
+            "model": "qwen4",
+            "instructions": "Be concise.",
+            "input": [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hello responses"}]}],
+        }).encode("utf-8")
+        _, sk_resp, _ = gw_mod.extract_routing_hints("application/json", resp_sess_body)
+        self.assertTrue(len(sk_resp) == 16)
+        resp_dict_body = json.dumps({
+            "model": "qwen4",
+            "input": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hello single dict"}]},
+        }).encode("utf-8")
+        resp_list_body = json.dumps({
+            "model": "qwen4",
+            "input": [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hello single dict"}]}],
+        }).encode("utf-8")
+        _, sk_single_dict, _ = gw_mod.extract_routing_hints("application/json", resp_dict_body)
+        _, sk_single_list, _ = gw_mod.extract_routing_hints("application/json", resp_list_body)
+        self.assertEqual(len(sk_single_dict), 16)
+        self.assertEqual(sk_single_dict, sk_single_list)
+
+        # 验证 _load_compat_proxy_module 在冷却到期后可自动恢复（非永久毒化）
+        orig_mod = gw_mod._COMPAT_PROXY_MOD
+        orig_retry = gw_mod._COMPAT_PROXY_RETRY_AFTER
+        try:
+            gw_mod._COMPAT_PROXY_MOD = None
+            gw_mod._COMPAT_PROXY_RETRY_AFTER = time.monotonic() + 60.0
+            self.assertIsNone(gw_mod._load_compat_proxy_module())
+            gw_mod._COMPAT_PROXY_RETRY_AFTER = 0.0
+            self.assertIsNotNone(gw_mod._load_compat_proxy_module())
+        finally:
+            gw_mod._COMPAT_PROXY_MOD = orig_mod
+            gw_mod._COMPAT_PROXY_RETRY_AFTER = orig_retry
+
+        # 4.8) 复审新增反例：ReDoS 线性性能、恶意 data: URI MIME 净化、非 str refusal 脱敏、非 list tools 骨架
+        t0 = time.monotonic()
+        red_long = cp_mod.redact_sensitive("A" * 40000)
+        red_meta = cp_mod._sanitize_meta_text("A" * 40000, max_chars=200)
+        elapsed_red = time.monotonic() - t0
+        self.assertLess(elapsed_red, 0.2, f"redact_sensitive ReDoS regression: {elapsed_red:.3f}s")
+        self.assertEqual(red_long, "[REDACTED_BASE64]")
+        self.assertEqual(red_meta, "[REDACTED_BASE64]")
+
+        fake_mime_tok = "sk" + "-demo-mime-1234567890"
+        fake_ref_chat_tok = "sk" + "-demo-refusal-999999"
+        fake_ref_resp_tok = "sk" + "-demo-resp-refusal-999"
+        evil_mime_chat = cp_mod.sanitize_openai_payload(
+            {
+                "model": "q",
+                "messages": [{
+                    "role": "user",
+                    "content": [
+                        {"type": "file", "file": {"filename": "a.bin", "file_data": f"data:application/pdf\nINJECT Bearer {fake_mime_tok};base64,AAAA"}},
+                        {"type": "file", "file": {"filename": "b.bin", "file_data": 'data:application/pdf"evil;base64,AAAA'}},
+                        {"type": "refusal", "refusal": {"auth": f"Bearer {fake_ref_chat_tok}", "blob": "A" * 500}},
+                    ],
+                }],
+            },
+            path="/v1/chat/completions",
+        )
+        self.assertEqual(_assert_strict_openai_chat_whitelist(evil_mime_chat), (200, "ok"))
+        evil_chat_txt = evil_mime_chat["messages"][0]["content"][0]["text"]
+        self.assertNotIn("\n", evil_chat_txt)
+        self.assertNotIn(fake_mime_tok, evil_chat_txt)
+        self.assertNotIn('pdf"evil', evil_mime_chat["messages"][0]["content"][1]["text"])
+        self.assertEqual(evil_mime_chat["messages"][0]["content"][2]["text"], "[Refusal]")
+
+        evil_ref_resp = cp_mod.sanitize_openai_payload(
+            {
+                "model": "q",
+                "input": [{"type": "message", "role": "assistant", "content": [{"type": "refusal", "refusal": {"secret": fake_ref_resp_tok}}]}],
+            },
+            path="/v1/responses",
+        )
+        self.assertEqual(_assert_strict_openai_responses_whitelist(evil_ref_resp), (200, "ok"))
+        self.assertEqual(evil_ref_resp["input"][0]["content"][0]["text"], "[Refusal]")
+
+        skel_non_list_tools = cp_mod._summarize_payload_skeleton({"model": "q", "tools": 123, "messages": [{"role": "user", "content": "hi"}]})
+        self.assertIn("tools=int", skel_non_list_tools)
+
+        # 5) 真实 HTTP 接缝：本地 UnifiedModelGateway 直连严格上游 Mock（模拟老 Colab 无新版 compat_proxy）+ 双跳幂等验证
+        received = []
+
+        class StrictDualProtocolUpstream(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, fmt, *args):
+                return
+
+            def do_GET(self):
+                if self.path == "/health":
+                    raw = b'{"status":"ok"}'
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+                    return
+                self.send_response(404)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            def do_POST(self):
+                cl = int(self.headers.get("Content-Length") or "0")
+                raw_in = self.rfile.read(cl) if cl else b""
+                payload = json.loads(raw_in.decode("utf-8")) if raw_in else {}
+                received.append((self.path, raw_in, payload))
+                clean_p = urllib.parse.urlsplit(self.path).path
+                if clean_p.startswith("/v1/messages"):
+                    code, reason = _assert_strict_anthropic_whitelist(payload)
+                elif clean_p.startswith("/v1/responses"):
+                    code, reason = _assert_strict_openai_responses_whitelist(payload)
+                else:
+                    code, reason = _assert_strict_openai_chat_whitelist(payload)
+                if code != 200:
+                    raw = json.dumps({"error": {"type": "invalid_request_error", "message": reason}}).encode("utf-8")
+                    self.send_response(400)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+                    return
+                raw = json.dumps({"ok": True, "path": clean_p}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+        up_srv, up_port = _start_mock_upstream(StrictDualProtocolUpstream)
+        gw_port = _free_port()
+        routes = [
+            {
+                "slot_id": 0,
+                "session": "s-dual",
+                "gpu": "a100",
+                "host": "127.0.0.1",
+                "port": up_port,
+                "model_id": "qwen4-35b-a3b-uncensored",
+                "model_name": "Qwen4",
+                "modality": "text",
+                "engine": "ninfer-all",
+                "max_context": 262144,
+                "state": "online",
+            }
+        ]
+        gw = gw_mod.UnifiedModelGateway(lambda: routes, bind_host="127.0.0.1", port=gw_port, api_token="dual-tok")
+        ok_start, start_err = gw.start()
+        self.assertTrue(ok_start, start_err)
+        proxy_srv = None
+        try:
+            # 反例：直连严格上游，三条协议脏载荷均必返 400
+            for path_ep, dirty_p in (
+                ("/v1/messages", anth_dirty),
+                ("/v1/chat/completions", oai_chat_dirty),
+                ("/v1/responses", oai_resp_dirty),
+            ):
+                st_raw, _, _ = _http_json(up_port, "POST", path_ep, body=dirty_p)
+                self.assertEqual(st_raw, 400, f"expected raw upstream 400 on {path_ep}")
+            received.clear()
+
+            # 经本地 UnifiedModelGateway 转发三条协议脏载荷 -> 全部 200（旧 Colab 无需重装即生效），并记录单跳送达上游的原始字节
+            auth_hdr = {"Authorization": "Bearer dual-tok"}
+            single_hop_raw_by_path = {}
+            for path_ep, dirty_p in (
+                ("/v1/messages", anth_dirty),
+                ("/v1/chat/completions", oai_chat_dirty),
+                ("/v1/responses", oai_resp_dirty),
+            ):
+                received.clear()
+                st_gw, _, body_gw = _http_json(gw_port, "POST", path_ep, headers=auth_hdr, body=dirty_p)
+                self.assertEqual(st_gw, 200, f"gateway failed on {path_ep}: {body_gw}")
+                self.assertEqual(body_gw, {"ok": True, "path": path_ep})
+                single_hop_raw_by_path[path_ep] = received[-1][1]
+
+            # 纯净请求经本地网关原字节零改写透传
+            received.clear()
+            pure_bytes = json.dumps(anth_pure, ensure_ascii=False, indent=2).encode("utf-8")
+            conn = http.client.HTTPConnection("127.0.0.1", gw_port, timeout=5)
+            conn.request(
+                "POST",
+                "/v1/messages",
+                body=pure_bytes,
+                headers={"Authorization": "Bearer dual-tok", "Content-Type": "application/json"},
+            )
+            r = conn.getresponse()
+            r.read()
+            conn.close()
+            self.assertEqual(r.status, 200)
+            self.assertEqual(received[-1][1], pure_bytes)
+
+            # 双跳幂等验证：UnifiedModelGateway -> CompatProxyServer -> 严格上游 Mock，且第二跳送达上游字节与单跳完全一致
+            with tempfile.TemporaryDirectory() as td:
+                spec_p = Path(td) / "deploy-spec.json"
+                spec_p.write_text(
+                    json.dumps({"engine": "ninfer-all", "model_id": "qwen4-35b-a3b-uncensored", "max_context": 262144}),
+                    encoding="utf-8",
+                )
+                proxy_port = _free_port()
+                proxy_srv = cp_mod.CompatProxyServer(
+                    ("127.0.0.1", proxy_port),
+                    upstream_host="127.0.0.1",
+                    upstream_port=up_port,
+                    spec_path=str(spec_p),
+                )
+                threading.Thread(target=proxy_srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
+                routes[0]["port"] = proxy_port
+                for path_ep, dirty_p in (
+                    ("/v1/messages", anth_dirty),
+                    ("/v1/chat/completions", oai_chat_dirty),
+                    ("/v1/responses", oai_resp_dirty),
+                ):
+                    received.clear()
+                    st_2hop, _, body_2hop = _http_json(gw_port, "POST", path_ep, headers=auth_hdr, body=dirty_p)
+                    self.assertEqual(st_2hop, 200, f"double-hop failed on {path_ep}: {body_2hop}")
+                    self.assertEqual(received[-1][1], single_hop_raw_by_path[path_ep])
+        finally:
+            gw.stop()
+            if proxy_srv is not None:
+                _stop_server(proxy_srv)
+            _stop_server(up_srv)
+
     def test_sd_cpp_compat_proxy_health_models_and_auth_isolation(self):
         """验证 sd.cpp 接入 compat_proxy：匿名 /health 内部鉴权探 /v1/models 返 200，业务接口严守 API Key 鉴权并映射 model_id。"""
         expected_key = "sd-secret-key-9527"

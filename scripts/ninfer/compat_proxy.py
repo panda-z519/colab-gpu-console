@@ -5,16 +5,23 @@
 1. 监听 127.0.0.1:18080，转发至本机推理引擎（默认 127.0.0.1:18081）。
 2. GET /health 实时穿透探测上游 /health，上游不可用时返回 503，绝不假报 200。
 3. GET /v1/models 透传上游并从 deploy-spec.json 注入真实上下文与引擎元数据。
-4. POST /v1/messages* 执行无损协议清洗（剥离 model 尾部 [1m]/[256k]、清理 tools[].defer_loading、
-   移除服务端 tool_search_tool_* 并保护 tool_choice / cache_control、按需降级 tool_reference 及服务端搜索历史块、
-   解决 output_config.effort 与 thinking/enable_thinking 冲突），常规请求绝不修改 messages 以保护 prefix_reuse。
+4. POST /v1/messages*、/v1/chat/completions*、/v1/responses* 执行双协议严格白名单规约：
+   - Claude 协议：剥离 model 尾部 [1m]/[256k]、过滤所有非 custom 服务端工具并同步保护 tool_choice/cache_control、
+     清理 tools[].defer_loading、解决 output_config.effort 与 thinking/enable_thinking 冲突、
+     system/messages/tool_result 仅放行 NInfer 白名单块（命中白名单零复制保 prefix_reuse，
+     其余 document/search_result/server_tool_use/*_tool_result/compaction/非 base64 image 及未来未知块自动降级为安全文本块）。
+   - OpenAI 协议：剥离 model 后缀、过滤非 function 服务端工具并同步 tool_choice、
+     Chat Completions 与 Responses 仅放行引擎白名单内容块（file/input_file/input_audio/refusal/服务端调用项及未来未知块自动降级）。
 5. 将非标准上下文超限 / 视觉预算超限 400 错误归一化为 Anthropic / OpenAI 标准错误信封；
-   对 /v1/messages* 在启用兜底重试时执行最多 1 次安全降载重试（剥离早期图片或早期 thinking）。
+   对非超限 400 原样透传并输出零正文、零密钥的脱敏结构骨架诊断日志；
+   对 /v1/messages 在启用兜底重试时执行最多 1 次安全降载重试（剥离早期图片或早期 thinking）。
 6. 支持 Transfer-Encoding: chunked 流式安全解码（超上限立即 413）与 SSE 零缓冲分块透传。
 7. 严格透传 Authorization / x-api-key，日志与报错全量脱敏，绝不回显凭据或 base64 图片原文。
 """
 
 import argparse
+import base64
+import binascii
 import copy
 import http.client
 import http.server
@@ -60,8 +67,52 @@ _SECRET_RE = re.compile(
     r"([\"']?(?:x-api-key|api[_-]?key|token|authorization|secret|password)[\"']?(?:\s*[:=]\s*|\s+)[\"']?)[^\s\"',}]+",
     re.I,
 )
-_DATA_URI_B64_RE = re.compile(r"(data:image/[a-zA-Z0-9.+-]+;base64,)[A-Za-z0-9+/=\s]{24,}", re.I)
+_DATA_URI_B64_RE = re.compile(r"(data:[a-zA-Z0-9.+-]+/[a-zA-Z0-9.+-]+;base64,)[A-Za-z0-9+/=\s]{24,}", re.I)
+_FOLD_MULTILINE_B64_RE = re.compile(r"(?<=[A-Za-z0-9+/]{40})\r?\n(?=[A-Za-z0-9+/=]{20})")
 _LONG_B64_RE = re.compile(r"[A-Za-z0-9+/]{128,}={0,2}")
+_BASE64_CHAR_RE = re.compile(r"^[A-Za-z0-9+/]*={0,2}$")
+_TEXT_DOCUMENT_MEDIA_TYPES = frozenset({
+    "application/json",
+    "application/xml",
+    "application/javascript",
+    "application/ecmascript",
+    "application/typescript",
+    "application/x-javascript",
+    "application/x-yaml",
+    "application/yaml",
+    "application/toml",
+    "application/sql",
+    "application/graphql",
+    "application/x-sh",
+    "application/x-python-code",
+    "application/rtf",
+    "application/xhtml+xml",
+})
+_PASSTHROUGH_IMAGE_MEDIA_TYPES = frozenset({
+    "image/jpeg",
+    "image/png",
+    "image/gif",
+    "image/webp",
+})
+_TEXT_FILE_EXTENSIONS = frozenset({
+    ".txt", ".md", ".markdown", ".json", ".jsonl", ".csv", ".tsv", ".xml", ".yaml", ".yml",
+    ".toml", ".ini", ".cfg", ".conf", ".env", ".log", ".sql", ".html", ".htm", ".css",
+    ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".py", ".sh", ".bash", ".zsh", ".go",
+    ".rs", ".java", ".kt", ".c", ".h", ".cpp", ".hpp", ".rb", ".php", ".swift", ".r",
+})
+_IMAGE_EXT_TO_MEDIA_TYPE = {
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".png": "image/png",
+    ".gif": "image/gif",
+    ".webp": "image/webp",
+}
+_TRAILING_DATE_VERSION_RE = re.compile(r"[_-]\d{8}$")
+_ANTHROPIC_ALLOWED_TOP_TEXT_LIKE_TYPES = frozenset({"text", "tool_use", "thinking", "redacted_thinking"})
+_ANTHROPIC_ALLOWED_TOOL_CHOICE_TYPES = frozenset({"auto", "any", "tool", "none"})
+_OPENAI_ALLOWED_STR_TOOL_CHOICES = frozenset({"auto", "none", "required"})
+_OPENAI_RESPONSES_ALLOWED_TEXT_PART_TYPES = frozenset({"input_text", "output_text", "text"})
+_OPENAI_RESPONSES_PASSTHROUGH_ITEM_TYPES = frozenset({"function_call", "reasoning"})
 
 _HOP_BY_HOP_HEADERS = frozenset({
     "connection",
@@ -95,8 +146,9 @@ def redact_sensitive(text: str, max_chars: int = 240) -> str:
         return ""
     s = str(text)
     s = _DATA_URI_B64_RE.sub(r"\1[REDACTED_BASE64]", s)
-    # 折叠多行折行 base64（如 76 列 MIME base64），防止换行打断匹配
-    s = re.sub(r"([A-Za-z0-9+/]{40,})\r?\n(?=[A-Za-z0-9+/=]{20,})", r"\1", s)
+    # 折叠多行折行 base64（如 76 列 MIME base64），使用定长后行断言保 O(N) 线性复杂度防 ReDoS
+    if "\n" in s:
+        s = _FOLD_MULTILINE_B64_RE.sub("", s)
     s = _BEARER_RE.sub(r"\1 ***", s)
     s = _HF_TOKEN_RE.sub("hf_***", s)
     s = _SECRET_RE.sub(r"\1***", s)
@@ -223,25 +275,33 @@ def read_chunked_body(rfile, max_bytes: int = DEFAULT_MAX_BODY_BYTES) -> bytes:
             raise BadRequestBodyError("missing CRLF after chunk payload")
 
 
-def _is_server_tool_search_definition(tool_obj) -> bool:
+def _is_anthropic_server_tool_definition(tool_obj) -> bool:
+    """Anthropic 协议 tools[] 白名单：仅允许无 type 或精确 type == 'custom' 的客户端工具，其余全部视为服务端工具。"""
     if not isinstance(tool_obj, dict):
         return False
     t_type = tool_obj.get("type")
-    if not isinstance(t_type, str):
+    if t_type is None:
         return False
-    return t_type.strip().lower().startswith("tool_search_tool")
+    if not isinstance(t_type, str):
+        return True
+    return t_type != "custom"
 
 
-def _infer_server_tool_search_names(tool_obj) -> set:
+def _infer_anthropic_server_tool_names(tool_obj) -> set:
     names = set()
     t_name = tool_obj.get("name")
     if isinstance(t_name, str) and t_name.strip():
         names.add(t_name.strip().lower())
     t_type = str(tool_obj.get("type") or "").strip().lower()
-    if t_type.startswith("tool_search_tool_regex"):
-        names.add("tool_search_tool_regex")
-    elif t_type.startswith("tool_search_tool_bm25"):
-        names.add("tool_search_tool_bm25")
+    if t_type:
+        names.add(t_type)
+        base = _TRAILING_DATE_VERSION_RE.sub("", t_type)
+        if base:
+            names.add(base)
+        if t_type.startswith("tool_search_tool_regex"):
+            names.add("tool_search_tool_regex")
+        elif t_type.startswith("tool_search_tool_bm25"):
+            names.add("tool_search_tool_bm25")
     return names
 
 
@@ -249,15 +309,90 @@ def _copy_cache_control(val):
     return copy.deepcopy(val) if isinstance(val, (dict, list)) else val
 
 
-def _is_server_tool_search_use_block(block) -> bool:
-    if not isinstance(block, dict) or block.get("type") != "server_tool_use":
-        return False
-    name = block.get("name")
-    return isinstance(name, str) and name.strip().lower().startswith("tool_search_tool")
+def _sanitize_meta_text(val, max_chars: int = 200, strip_quotes: bool = False) -> str:
+    """统一元数据净化：仅接受 str，清除控制符与换行、可选替换双引号，并强制经过脱敏与长度截断。"""
+    if not isinstance(val, str):
+        return ""
+    cleaned = re.sub(r"[\x00-\x1f\x7f]+", " ", val).strip()
+    if not cleaned:
+        return ""
+    if strip_quotes:
+        cleaned = cleaned.replace('"', "'")
+    return redact_sensitive(cleaned, max_chars=max_chars)
+
+
+def _canonicalize_anthropic_image_block(block, allow_image: bool = True):
+    """校验并按需规范化 Anthropic image 块：标准 base64+小写 MIME 零复制放行；多行/无 padding 或大写/带参 MIME 规范回写；其余降级文本。
+
+    返回 (status, replacement)，其中 status 为 "keep" 或 "replace"。
+    """
+    if not allow_image:
+        return "replace", _convert_non_base64_image_block(block, role_disallowed=True)
+    if not isinstance(block, dict) or block.get("type") != "image":
+        return "replace", _convert_non_base64_image_block(block, role_disallowed=False)
+    src = block.get("source")
+    if not isinstance(src, dict) or src.get("type") != "base64":
+        return "replace", _convert_non_base64_image_block(block, role_disallowed=False)
+    raw_mt = src.get("media_type")
+    norm_mt = None
+    mt_changed = False
+    if raw_mt is not None:
+        if not isinstance(raw_mt, str):
+            return "replace", _convert_non_base64_image_block(block, role_disallowed=False)
+        norm_mt = raw_mt.split(";", 1)[0].strip().lower()
+        if not norm_mt or norm_mt not in _PASSTHROUGH_IMAGE_MEDIA_TYPES:
+            return "replace", _convert_non_base64_image_block(block, role_disallowed=False)
+        mt_changed = (raw_mt != norm_mt)
+    raw_data = src.get("data")
+    if not isinstance(raw_data, str):
+        return "replace", _convert_non_base64_image_block(block, role_disallowed=False)
+    norm_b64 = _normalize_valid_base64(raw_data)
+    if norm_b64 is None:
+        return "replace", _convert_non_base64_image_block(block, role_disallowed=False)
+    if not mt_changed and raw_data == norm_b64:
+        return "keep", block
+    new_src = dict(src)
+    new_src["data"] = norm_b64
+    if raw_mt is not None:
+        new_src["media_type"] = norm_mt
+    new_blk = dict(block)
+    new_blk["source"] = new_src
+    return "replace", new_blk
+
+
+def _convert_non_base64_image_block(block: dict, role_disallowed: bool = False) -> dict:
+    src = block.get("source") if isinstance(block, dict) else None
+    meta = []
+    if isinstance(src, dict):
+        stype = _sanitize_meta_text(src.get("type"), max_chars=40).lower()
+        if stype:
+            meta.append(f"source_type={stype}")
+        safe_url = _sanitize_meta_text(src.get("url"), max_chars=240)
+        if safe_url:
+            meta.append(f"url={safe_url}")
+        fid = _sanitize_meta_text(src.get("file_id"), max_chars=128)
+        if fid:
+            meta.append(f"file_id={fid}")
+        mt = _sanitize_meta_text(src.get("media_type"), max_chars=80)
+        if mt:
+            meta.append(f"media_type={mt}")
+    detail = ", ".join(meta) if meta else "invalid image source"
+    reason = (
+        "Current message role or context does not support image blocks."
+        if role_disallowed
+        else "Current inference backend only supports valid inline base64 images."
+    )
+    converted = {
+        "type": "text",
+        "text": f"[Image omitted: {detail}. {reason}]",
+    }
+    if isinstance(block, dict) and block.get("cache_control") is not None:
+        converted["cache_control"] = _copy_cache_control(block["cache_control"])
+    return converted
 
 
 def _convert_tool_reference_block(block: dict) -> dict:
-    tool_name = str(block.get("tool_name") or block.get("name") or "").strip()
+    tool_name = _sanitize_meta_text(block.get("tool_name"), max_chars=128) or _sanitize_meta_text(block.get("name"), max_chars=128)
     converted = {
         "type": "text",
         "text": f"Tool available: {tool_name}" if tool_name else "Tool available",
@@ -267,15 +402,23 @@ def _convert_tool_reference_block(block: dict) -> dict:
     return converted
 
 
-def _convert_server_tool_search_use_block(block: dict) -> dict:
+def _convert_server_tool_use_block(block: dict) -> dict:
+    name = _sanitize_meta_text(block.get("name"), max_chars=128)
+    name_low = name.lower()
     inp = block.get("input")
-    query = ""
-    if isinstance(inp, dict) and isinstance(inp.get("query"), str):
-        query = inp["query"].strip()
-    converted = {
-        "type": "text",
-        "text": f"Tool search query: {query}" if query else "Tool search executed",
-    }
+    if name_low.startswith("tool_search_tool"):
+        query = _sanitize_meta_text(inp.get("query"), max_chars=240) if isinstance(inp, dict) else ""
+        text = f"Tool search query: {query}" if query else "Tool search executed"
+    else:
+        summary_parts = []
+        if isinstance(inp, dict):
+            for key in ("query", "url", "command", "path", "file_path", "code"):
+                safe_val = _sanitize_meta_text(inp.get(key), max_chars=160)
+                if safe_val:
+                    summary_parts.append(f"{key}={safe_val}")
+        label = name or _sanitize_meta_text(block.get("type"), max_chars=64) or "server_tool_use"
+        text = f"Server tool call ({label}): {'; '.join(summary_parts)}" if summary_parts else f"Server tool call executed: {label}"
+    converted = {"type": "text", "text": text}
     if block.get("cache_control") is not None:
         converted["cache_control"] = _copy_cache_control(block["cache_control"])
     return converted
@@ -289,15 +432,15 @@ def _convert_tool_search_tool_result_block(block: dict) -> dict:
         if isinstance(content.get("tool_references"), list):
             refs = content["tool_references"]
         elif content.get("type") == "tool_search_tool_result_error":
-            err_code = str(content.get("error_code") or "").strip()
+            err_code = _sanitize_meta_text(content.get("error_code"), max_chars=128)
             text = f"Tool search error: {err_code}" if err_code else "Tool search error"
     elif isinstance(content, list):
         refs = content
     if isinstance(refs, list):
         names = []
-        for ref in refs:
+        for ref in refs[:50]:
             if isinstance(ref, dict):
-                tname = str(ref.get("tool_name") or ref.get("name") or "").strip()
+                tname = _sanitize_meta_text(ref.get("tool_name"), max_chars=128) or _sanitize_meta_text(ref.get("name"), max_chars=128)
                 if tname:
                     names.append(tname)
         if names:
@@ -308,59 +451,609 @@ def _convert_tool_search_tool_result_block(block: dict) -> dict:
     return converted
 
 
-def _sanitize_deferred_tool_blocks_in_messages(messages):
-    """仅当 messages 出现延迟工具搜索历史块时按需浅复制降级为 text，常规请求返回原对象零改动。"""
+def _convert_generic_server_tool_result_block(block: dict) -> dict:
+    """将 web_search_tool_result / web_fetch_tool_result / code_execution_tool_result / mcp_tool_result 等转为安全 text 块。"""
+    btype = _sanitize_meta_text(block.get("type"), max_chars=64) or "server_tool_result"
+    content = block.get("content")
+    snippets = []
+
+    def _collect_item(obj):
+        if isinstance(obj, str):
+            safe_s = _sanitize_meta_text(obj, max_chars=240)
+            if safe_s:
+                snippets.append(safe_s)
+        elif isinstance(obj, dict):
+            err_code = _sanitize_meta_text(obj.get("error_code"), max_chars=128)
+            if err_code:
+                snippets.append(f"error={err_code}")
+            title = _sanitize_meta_text(obj.get("title"), max_chars=200)
+            safe_url = _sanitize_meta_text(obj.get("url"), max_chars=200)
+            if title or safe_url:
+                snippets.append(f"{title} ({safe_url})".strip() if safe_url else title)
+            for k in ("text", "stdout", "stderr", "content"):
+                safe_v = _sanitize_meta_text(obj.get(k), max_chars=300)
+                if safe_v:
+                    snippets.append(safe_v)
+
+    if isinstance(content, list):
+        for item in content[:10]:
+            _collect_item(item)
+    elif content is not None:
+        _collect_item(content)
+
+    body = "\n".join(s for s in snippets if s)
+    text = f"[{btype}]\n{body}" if body else f"[{btype} completed]"
+    converted = {"type": "text", "text": text}
+    if block.get("cache_control") is not None:
+        converted["cache_control"] = _copy_cache_control(block["cache_control"])
+    return converted
+
+
+def _convert_compaction_block(block: dict) -> dict:
+    raw = block.get("content")
+    if isinstance(raw, str) and raw.strip():
+        text = raw
+    else:
+        text = "[Conversation summary compacted]"
+    converted = {"type": "text", "text": text}
+    if block.get("cache_control") is not None:
+        converted["cache_control"] = _copy_cache_control(block["cache_control"])
+    return converted
+
+
+def _is_text_document_media_type(media_type: str) -> bool:
+    mt = str(media_type or "").split(";", 1)[0].strip().lower()
+    if not mt:
+        return False
+    return (
+        mt.startswith("text/")
+        or mt in _TEXT_DOCUMENT_MEDIA_TYPES
+        or mt.endswith("+json")
+        or mt.endswith("+xml")
+    )
+
+
+def _compact_base64(b64_str: str) -> str:
+    if not isinstance(b64_str, str):
+        return ""
+    return re.sub(r"\s+", "", b64_str)
+
+
+_MAX_DECODED_TEXT_DOC_BYTES = 4 * 1024 * 1024
+
+
+def _estimate_base64_bytes(b64_str: str, start: int = 0) -> int:
+    """零复制估算 base64 解码字节数（支持 start 偏移），避免大附件触发整串拷贝。"""
+    if not isinstance(b64_str, str) or start >= len(b64_str):
+        return 0
+    ws_count = (
+        b64_str.count(" ", start)
+        + b64_str.count("\n", start)
+        + b64_str.count("\r", start)
+        + b64_str.count("\t", start)
+    )
+    effective_len = (len(b64_str) - start) - ws_count
+    if effective_len <= 0:
+        return 0
+    tail_start = max(start, len(b64_str) - 16)
+    tail = b64_str[tail_start:].rstrip()
+    pad = 2 if tail.endswith("==") else (1 if tail.endswith("=") else 0)
+    return max(0, (effective_len * 3) // 4 - pad)
+
+
+def _format_byte_size(nbytes: int) -> str:
+    if nbytes < 1024:
+        return f"{nbytes} B"
+    if nbytes < 1024 * 1024:
+        return f"{nbytes / 1024.0:.1f} KB"
+    return f"{nbytes / (1024.0 * 1024.0):.1f} MB"
+
+
+def _normalize_valid_base64(b64_str: str):
+    """校验非空 base64 并返回补齐 '=' 后的标准串；非法或解码为空字节时返回 None。"""
+    compact = _compact_base64(b64_str)
+    if not compact or len(compact) % 4 == 1 or not _BASE64_CHAR_RE.fullmatch(compact):
+        return None
+    padded = compact + ("=" * ((-len(compact)) % 4))
+    try:
+        raw = base64.b64decode(padded.encode("ascii"), validate=True)
+    except (binascii.Error, ValueError, UnicodeEncodeError):
+        return None
+    if not raw:
+        return None
+    return padded
+
+
+def _decode_base64_text(b64_str: str, start: int = 0):
+    """安全解码文本类 base64 文档；超上限、非法字符、含 NUL 或非合法 UTF-8 二进制时返回 None。"""
+    approx = _estimate_base64_bytes(b64_str, start=start)
+    if approx > _MAX_DECODED_TEXT_DOC_BYTES:
+        return None
+    slice_str = b64_str[start:] if start else b64_str
+    compact = _compact_base64(slice_str)
+    if not compact:
+        return ""
+    if len(compact) % 4 == 1 or not _BASE64_CHAR_RE.fullmatch(compact):
+        return None
+    padded = compact + ("=" * ((-len(compact)) % 4))
+    try:
+        raw = base64.b64decode(padded.encode("ascii"), validate=True)
+    except (binascii.Error, ValueError, UnicodeEncodeError):
+        return None
+    if b"\x00" in raw or len(raw) > _MAX_DECODED_TEXT_DOC_BYTES:
+        return None
+    try:
+        return raw.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        return None
+
+
+def _attach_cache_control_to_last(blocks: list, cache_control) -> list:
+    if cache_control is not None and blocks and isinstance(blocks[-1], dict):
+        blocks[-1]["cache_control"] = _copy_cache_control(cache_control)
+    return blocks
+
+
+def _format_document_header(title: str, context: str) -> str:
+    parts = []
+    if title:
+        parts.append(f"[Document: {title}]")
+    if context:
+        parts.append(f"[Context: {context}]")
+    return "\n".join(parts)
+
+
+def _convert_search_result_block(block: dict) -> dict:
+    title = _sanitize_meta_text(block.get("title"), max_chars=200)
+    source_str = _sanitize_meta_text(block.get("source"), max_chars=240)
+    header = ""
+    if title and source_str:
+        header = f"[Search Result: {title} ({source_str})]"
+    elif title:
+        header = f"[Search Result: {title}]"
+    elif source_str:
+        header = f"[Search Result: {source_str}]"
+
+    snippets = []
+    raw_content = block.get("content")
+    if isinstance(raw_content, str):
+        if raw_content:
+            snippets.append(raw_content)
+    elif isinstance(raw_content, list):
+        for item in raw_content:
+            if isinstance(item, str) and item:
+                snippets.append(item)
+            elif isinstance(item, dict) and isinstance(item.get("text"), str) and item["text"]:
+                snippets.append(item["text"])
+
+    body = "\n".join(snippets).strip()
+    if header and body:
+        text = f"{header}\n{body}"
+    elif body:
+        text = body
+    elif header:
+        text = header
+    else:
+        text = "[Empty search result]"
+
+    converted = {"type": "text", "text": text}
+    if block.get("cache_control") is not None:
+        converted["cache_control"] = _copy_cache_control(block["cache_control"])
+    return converted
+
+
+def _convert_unsupported_block(block: dict, context_label: str = "content", text_type: str = "text") -> dict:
+    """将白名单外的未知内容块安全降级为 text（绝不泄露大段 base64 或敏感凭据）。"""
+    raw_type = block.get("type")
+    if isinstance(raw_type, str):
+        btype = _sanitize_meta_text(raw_type, max_chars=64) or "unknown"
+    elif raw_type is not None:
+        btype = type(raw_type).__name__
+    else:
+        btype = "unknown"
+    raw_text = block.get("text")
+    if isinstance(raw_text, str) and raw_text.strip():
+        text = raw_text
+    else:
+        meta_parts = []
+        for key in ("title", "name", "tool_name", "media_type", "url", "file_id", "filename", "error_code"):
+            safe_val = _sanitize_meta_text(block.get(key), max_chars=200)
+            if safe_val:
+                meta_parts.append(f"{key}={safe_val}")
+        suffix = f" ({', '.join(meta_parts)})" if meta_parts else ""
+        text = f"[Unsupported {context_label} block '{btype}' omitted{suffix}]"
+    converted = {"type": text_type, "text": text}
+    if text_type == "text" and block.get("cache_control") is not None:
+        converted["cache_control"] = _copy_cache_control(block["cache_control"])
+    return converted
+
+
+def _convert_document_block(block: dict, allow_image: bool = True, _depth: int = 0) -> list:
+    """将 Anthropic document 块按 source 类型无损/安全降级为 NInfer 白名单内 text/image(base64) 块列表。"""
+    title = _sanitize_meta_text(block.get("title"), max_chars=200, strip_quotes=True)
+    context = _sanitize_meta_text(block.get("context"), max_chars=500)
+    cache_control = block.get("cache_control")
+    header = _format_document_header(title, context)
+    source = block.get("source")
+
+    def _text_result(text: str) -> list:
+        return _attach_cache_control_to_last([{"type": "text", "text": text}], cache_control)
+
+    if isinstance(source, dict):
+        stype = _sanitize_meta_text(source.get("type"), max_chars=64).lower()
+
+        if stype == "text":
+            data = source.get("data")
+            body = data if isinstance(data, str) else ""
+            if header and body:
+                return _text_result(f"{header}\n{body}")
+            if body:
+                return _text_result(body)
+            if header:
+                return _text_result(header)
+            return _text_result("[Empty text document]")
+
+        if stype == "content":
+            src_content = source.get("content")
+            if isinstance(src_content, str):
+                if header and src_content:
+                    return _text_result(f"{header}\n{src_content}")
+                return _text_result(src_content or header or "[Empty document]")
+            if isinstance(src_content, list):
+                out_blocks = []
+                pending_inner_cc = None
+                for item in src_content:
+                    if isinstance(item, str):
+                        if item.strip():
+                            out_blocks.append({"type": "text", "text": item})
+                    elif isinstance(item, dict):
+                        itype = item.get("type")
+                        if itype == "text":
+                            txt_val = item.get("text")
+                            txt_str = txt_val if isinstance(txt_val, str) else ""
+                            if not txt_str.strip():
+                                if item.get("cache_control") is not None:
+                                    pending_inner_cc = item["cache_control"]
+                                continue
+                            tb = {"type": "text", "text": txt_str}
+                            if cache_control is None and item.get("cache_control") is not None:
+                                tb["cache_control"] = _copy_cache_control(item["cache_control"])
+                            out_blocks.append(tb)
+                        elif itype == "image":
+                            st_img, rep_img = _canonicalize_anthropic_image_block(item, allow_image=allow_image)
+                            blk_img = copy.deepcopy(item) if st_img == "keep" else rep_img
+                            if cache_control is not None and isinstance(blk_img, dict):
+                                blk_img.pop("cache_control", None)
+                            out_blocks.append(blk_img)
+                        elif itype == "document" and _depth < 4:
+                            sub_blks = _convert_document_block(item, allow_image=allow_image, _depth=_depth + 1)
+                            if cache_control is not None:
+                                for sb in sub_blks:
+                                    if isinstance(sb, dict):
+                                        sb.pop("cache_control", None)
+                            out_blocks.extend(sub_blks)
+                        elif itype == "search_result":
+                            sb = _convert_search_result_block(item)
+                            if cache_control is not None:
+                                sb.pop("cache_control", None)
+                            out_blocks.append(sb)
+                        elif itype == "tool_reference":
+                            sb = _convert_tool_reference_block(item)
+                            if cache_control is not None:
+                                sb.pop("cache_control", None)
+                            out_blocks.append(sb)
+                        else:
+                            sb = _convert_unsupported_block(item, context_label="document")
+                            if cache_control is not None:
+                                sb.pop("cache_control", None)
+                            out_blocks.append(sb)
+                if header:
+                    if out_blocks and out_blocks[0].get("type") == "text":
+                        existing = out_blocks[0].get("text") or ""
+                        out_blocks[0]["text"] = f"{header}\n{existing}" if existing else header
+                    else:
+                        out_blocks.insert(0, {"type": "text", "text": header})
+                if not out_blocks:
+                    out_blocks = [{"type": "text", "text": "[Empty document]"}]
+                effective_cc = cache_control if cache_control is not None else pending_inner_cc
+                return _attach_cache_control_to_last(out_blocks, effective_cc)
+
+        if stype == "base64":
+            raw_mt = _sanitize_meta_text(source.get("media_type"), max_chars=120)
+            mt = raw_mt.split(";", 1)[0].strip().lower()
+            raw_b64 = source.get("data")
+
+            if _is_text_document_media_type(mt) and isinstance(raw_b64, str):
+                decoded_text = _decode_base64_text(raw_b64)
+                if decoded_text is not None:
+                    if header and decoded_text:
+                        return _text_result(f"{header}\n{decoded_text}")
+                    return _text_result(decoded_text or header or "[Empty text document]")
+
+            if allow_image and mt in _PASSTHROUGH_IMAGE_MEDIA_TYPES and isinstance(raw_b64, str):
+                normalized_b64 = _normalize_valid_base64(raw_b64)
+                if normalized_b64 is not None:
+                    img_blk = {
+                        "type": "image",
+                        "source": {
+                            "type": "base64",
+                            "media_type": mt,
+                            "data": normalized_b64,
+                        },
+                    }
+                    blocks = [{"type": "text", "text": header}, img_blk] if header else [img_blk]
+                    return _attach_cache_control_to_last(blocks, cache_control)
+
+            meta = []
+            if title:
+                meta.append(f'title="{title}"')
+            meta.append(f"media_type={mt or 'application/octet-stream'}")
+            approx_bytes = _estimate_base64_bytes(raw_b64) if isinstance(raw_b64, str) else 0
+            if approx_bytes > 0:
+                meta.append(f"size={_format_byte_size(approx_bytes)}")
+            notice = (
+                f"[Document omitted: {', '.join(meta)}. "
+                "Current inference backend does not support native document content blocks; "
+                "extract text or render pages to images locally if you need to inspect its contents.]"
+            )
+            if context:
+                notice = f"{notice}\n[Context: {context}]"
+            return _text_result(notice)
+
+        if stype == "url":
+            safe_url = _sanitize_meta_text(source.get("url"), max_chars=240)
+            mt = _sanitize_meta_text(source.get("media_type"), max_chars=120)
+            meta = []
+            if title:
+                meta.append(f'title="{title}"')
+            if safe_url:
+                meta.append(f"url={safe_url}")
+            if mt:
+                meta.append(f"media_type={mt}")
+            notice = (
+                f"[Document reference omitted: {', '.join(meta) if meta else 'url'}. "
+                "Current inference backend does not support native document URL blocks.]"
+            )
+            if context:
+                notice = f"{notice}\n[Context: {context}]"
+            return _text_result(notice)
+
+        if stype == "file":
+            file_id = _sanitize_meta_text(source.get("file_id"), max_chars=128)
+            meta = []
+            if title:
+                meta.append(f'title="{title}"')
+            if file_id:
+                meta.append(f"file_id={file_id}")
+            notice = (
+                f"[Document reference omitted: {', '.join(meta) if meta else 'file'}. "
+                "Current inference backend does not support native file document blocks.]"
+            )
+            if context:
+                notice = f"{notice}\n[Context: {context}]"
+            return _text_result(notice)
+
+        fallback_meta = []
+        if title:
+            fallback_meta.append(f'title="{title}"')
+        if stype:
+            fallback_meta.append(f"source_type={stype}")
+        notice = (
+            f"[Document omitted: {', '.join(fallback_meta) if fallback_meta else 'unknown source'}. "
+            "Current inference backend does not support native document content blocks.]"
+        )
+        if context:
+            notice = f"{notice}\n[Context: {context}]"
+        return _text_result(notice)
+
+    raw_text = block.get("text")
+    if isinstance(raw_text, str) and raw_text:
+        return _text_result(f"{header}\n{raw_text}" if header else raw_text)
+    meta = f'title="{title}"' if title else "missing source"
+    notice = f"[Document omitted: {meta}. Current inference backend does not support native document content blocks.]"
+    if context:
+        notice = f"{notice}\n[Context: {context}]"
+    return _text_result(notice)
+
+
+def _convert_anthropic_non_whitelist_block(block: dict, allow_image: bool = True, context_label: str = "content") -> list:
+    """将 Anthropic 白名单外的单个块转换为 1 个或多个白名单块（text / base64 image）。"""
+    btype = block.get("type")
+    if not isinstance(btype, str):
+        return [_convert_unsupported_block(block, context_label=context_label)]
+    if btype == "tool_reference":
+        return [_convert_tool_reference_block(block)]
+    if btype in ("server_tool_use", "mcp_tool_use"):
+        return [_convert_server_tool_use_block(block)]
+    if btype == "tool_search_tool_result":
+        return [_convert_tool_search_tool_result_block(block)]
+    if btype.endswith("_tool_result") and btype != "tool_result":
+        return [_convert_generic_server_tool_result_block(block)]
+    if btype == "document":
+        return _convert_document_block(block, allow_image=allow_image)
+    if btype == "search_result":
+        return [_convert_search_result_block(block)]
+    if btype == "compaction":
+        return [_convert_compaction_block(block)]
+    if btype == "image":
+        return [_convert_non_base64_image_block(block, role_disallowed=not allow_image)]
+    return [_convert_unsupported_block(block, context_label=context_label)]
+
+
+def _convert_non_dict_content_item(item, text_type: str = "text"):
+    """将内容数组中的非 dict 项（裸字符串/标量/None）规约为白名单文本块；None 返回 None 表示剔除。"""
+    if item is None:
+        return None
+    if isinstance(item, str):
+        return {"type": text_type, "text": item}
+    return {"type": text_type, "text": redact_sensitive(str(item), max_chars=400)}
+
+
+def _sanitize_anthropic_system(system):
+    """Anthropic system 白名单：str 零复制放行；dict/非 list 标量与 list 内非 text 项按需规约；全 None 列表返回 None 表示剔除。"""
+    if system is None or isinstance(system, str):
+        return system, False
+    if isinstance(system, dict):
+        seq = [system]
+        was_non_list = True
+    elif isinstance(system, list):
+        seq = system
+        was_non_list = False
+    else:
+        return redact_sensitive(str(system), max_chars=2000), True
+
+    out_sys = [] if was_non_list else None
+    for idx, block in enumerate(seq):
+        if isinstance(block, dict) and block.get("type") == "text":
+            if out_sys is not None:
+                out_sys.append(block)
+        else:
+            if out_sys is None:
+                out_sys = list(seq[:idx])
+            if isinstance(block, dict):
+                out_sys.extend(_convert_anthropic_non_whitelist_block(block, allow_image=False, context_label="system"))
+            else:
+                conv = _convert_non_dict_content_item(block, text_type="text")
+                if conv is not None:
+                    out_sys.append(conv)
+    if out_sys is None:
+        return system, False
+    if seq and not out_sys:
+        return None, True
+    return out_sys, True
+
+
+def _sanitize_anthropic_tool_result_sublist(sub_list: list, allow_image: bool = True):
+    new_sub = None
+    for s_idx, sub in enumerate(sub_list):
+        if isinstance(sub, dict):
+            stype = sub.get("type")
+            if stype == "text":
+                if new_sub is not None:
+                    new_sub.append(sub)
+                continue
+            if stype == "image":
+                st_img, rep_img = _canonicalize_anthropic_image_block(sub, allow_image=allow_image)
+                if st_img == "keep":
+                    if new_sub is not None:
+                        new_sub.append(sub)
+                    continue
+                if new_sub is None:
+                    new_sub = list(sub_list[:s_idx])
+                new_sub.append(rep_img)
+                continue
+            if new_sub is None:
+                new_sub = list(sub_list[:s_idx])
+            new_sub.extend(
+                _convert_anthropic_non_whitelist_block(
+                    sub, allow_image=allow_image, context_label="tool_result content"
+                )
+            )
+        else:
+            if new_sub is None:
+                new_sub = list(sub_list[:s_idx])
+            conv = _convert_non_dict_content_item(sub, text_type="text")
+            if conv is not None:
+                new_sub.append(conv)
+    if new_sub is None:
+        return sub_list, False
+    if sub_list and not new_sub:
+        new_sub = [{"type": "text", "text": "[Empty tool result]"}]
+    return new_sub, True
+
+
+def _sanitize_anthropic_content_blocks(content: list, allow_image: bool = True):
+    new_content = None
+    for b_idx, block in enumerate(content):
+        if not isinstance(block, dict):
+            if new_content is None:
+                new_content = list(content[:b_idx])
+            conv = _convert_non_dict_content_item(block, text_type="text")
+            if conv is not None:
+                new_content.append(conv)
+            continue
+        btype = block.get("type")
+        replacements = None
+
+        if isinstance(btype, str) and btype in _ANTHROPIC_ALLOWED_TOP_TEXT_LIKE_TYPES:
+            pass
+        elif btype == "image":
+            st_img, rep_img = _canonicalize_anthropic_image_block(block, allow_image=allow_image)
+            if st_img != "keep":
+                replacements = [rep_img]
+        elif btype == "tool_result":
+            sub_val = block.get("content")
+            if isinstance(sub_val, list):
+                new_sub, sub_changed = _sanitize_anthropic_tool_result_sublist(sub_val, allow_image=allow_image)
+                if sub_changed:
+                    rep = dict(block)
+                    rep["content"] = new_sub
+                    replacements = [rep]
+            elif isinstance(sub_val, dict):
+                new_sub, _ = _sanitize_anthropic_tool_result_sublist([sub_val], allow_image=allow_image)
+                rep = dict(block)
+                rep["content"] = new_sub
+                replacements = [rep]
+            elif sub_val is not None and not isinstance(sub_val, str):
+                rep = dict(block)
+                rep["content"] = redact_sensitive(str(sub_val), max_chars=400)
+                replacements = [rep]
+        else:
+            replacements = _convert_anthropic_non_whitelist_block(
+                block, allow_image=allow_image, context_label="message content"
+            )
+
+        if replacements is not None:
+            if new_content is None:
+                new_content = list(content[:b_idx])
+            new_content.extend(replacements)
+        elif new_content is not None:
+            new_content.append(block)
+
+    if new_content is None:
+        return content, False
+    if content and not new_content:
+        new_content = [{"type": "text", "text": "[Empty message]"}]
+    return new_content, True
+
+
+def _sanitize_incompatible_blocks_in_messages(messages):
+    """Anthropic messages[] 严格白名单规约：命中白名单返回原对象零改动（100% 保护 prefix_reuse）。"""
     if not isinstance(messages, list):
         return messages, False
 
     out_messages = None
     for m_idx, msg in enumerate(messages):
         if not isinstance(msg, dict):
-            if out_messages is not None:
-                out_messages.append(msg)
+            if out_messages is None:
+                out_messages = list(messages[:m_idx])
             continue
         content = msg.get("content")
-        if not isinstance(content, list):
+        role = str(msg.get("role") or "user").strip().lower()
+        allow_image = (role == "user")
+
+        if isinstance(content, str) or content is None:
             if out_messages is not None:
                 out_messages.append(msg)
             continue
+        if isinstance(content, dict):
+            new_content, _ = _sanitize_anthropic_content_blocks([content], allow_image=allow_image)
+            if out_messages is None:
+                out_messages = list(messages[:m_idx])
+            new_msg = dict(msg)
+            new_msg["content"] = new_content
+            out_messages.append(new_msg)
+            continue
+        if not isinstance(content, list):
+            if out_messages is None:
+                out_messages = list(messages[:m_idx])
+            new_msg = dict(msg)
+            new_msg["content"] = redact_sensitive(str(content), max_chars=400)
+            out_messages.append(new_msg)
+            continue
 
-        new_content = None
-        for b_idx, block in enumerate(content):
-            if not isinstance(block, dict):
-                if new_content is not None:
-                    new_content.append(block)
-                continue
-            btype = block.get("type")
-            replacement = None
-            if btype == "tool_reference":
-                replacement = _convert_tool_reference_block(block)
-            elif _is_server_tool_search_use_block(block):
-                replacement = _convert_server_tool_search_use_block(block)
-            elif btype == "tool_search_tool_result":
-                replacement = _convert_tool_search_tool_result_block(block)
-            elif btype == "tool_result" and isinstance(block.get("content"), list):
-                sub_list = block["content"]
-                new_sub = None
-                for s_idx, sub in enumerate(sub_list):
-                    if isinstance(sub, dict) and sub.get("type") == "tool_reference":
-                        if new_sub is None:
-                            new_sub = list(sub_list[:s_idx])
-                        new_sub.append(_convert_tool_reference_block(sub))
-                    elif new_sub is not None:
-                        new_sub.append(sub)
-                if new_sub is not None:
-                    replacement = dict(block)
-                    replacement["content"] = new_sub
-
-            if replacement is not None:
-                if new_content is None:
-                    new_content = list(content[:b_idx])
-                new_content.append(replacement)
-            elif new_content is not None:
-                new_content.append(block)
-
-        if new_content is not None:
+        new_content, changed = _sanitize_anthropic_content_blocks(content, allow_image=allow_image)
+        if changed:
             if out_messages is None:
                 out_messages = list(messages[:m_idx])
             new_msg = dict(msg)
@@ -375,34 +1068,48 @@ def _sanitize_deferred_tool_blocks_in_messages(messages):
 
 
 def sanitize_messages_payload(payload: dict) -> dict:
-    """对 POST /v1/messages* 进行无损协议清洗。
+    """对 POST /v1/messages* 执行严格白名单规约。
 
-    硬约束：绝不修改常规请求的 messages 数组内容，100% 保护 prefix_reuse；
-    仅当消息中存在 NInfer 必然 400 拒绝的延迟工具搜索块（tool_reference /
-    server_tool_use(tool_search_tool*) / tool_search_tool_result）时才按需降级转换。
+    硬约束：常规白名单请求绝不修改 messages/system/tools 并直接返回原 payload 引用，100% 保护 prefix_reuse；
+    仅当出现 NInfer 不支持的块/服务端工具/参数冲突时才按需浅复制降级。
     """
     if not isinstance(payload, dict):
         return payload
 
-    cleaned = dict(payload)
+    cleaned = None
 
-    if isinstance(cleaned.get("model"), str):
-        cleaned["model"] = strip_model_context_suffix(cleaned["model"])
+    def _ensure_cleaned() -> dict:
+        nonlocal cleaned
+        if cleaned is None:
+            cleaned = dict(payload)
+        return cleaned
 
-    tools = cleaned.get("tools")
-    if isinstance(tools, list):
+    orig_model = payload.get("model")
+    if isinstance(orig_model, str):
+        new_model = strip_model_context_suffix(orig_model)
+        if new_model != orig_model:
+            _ensure_cleaned()["model"] = new_model
+
+    tools = payload.get("tools")
+    has_tools_field = isinstance(tools, list)
+    kept_tools = []
+    removed_tool_names = set()
+    if has_tools_field:
         new_tools = []
         tools_changed = False
-        removed_server_tool = False
-        removed_tool_names = set()
         dropped_cache_control = None
         for item in tools:
             if not isinstance(item, dict):
-                new_tools.append(item)
+                tools_changed = True
                 continue
-            if _is_server_tool_search_definition(item):
-                removed_server_tool = True
-                removed_tool_names.update(_infer_server_tool_search_names(item))
+            if _is_anthropic_server_tool_definition(item):
+                removed_tool_names.update(_infer_anthropic_server_tool_names(item))
+                if item.get("cache_control") is not None:
+                    dropped_cache_control = item["cache_control"]
+                tools_changed = True
+                continue
+            raw_tname = item.get("name")
+            if not (isinstance(raw_tname, str) and raw_tname.strip()):
                 if item.get("cache_control") is not None:
                     dropped_cache_control = item["cache_control"]
                 tools_changed = True
@@ -424,60 +1131,772 @@ def sanitize_messages_payload(payload: dict) -> dict:
             last_tool["cache_control"] = _copy_cache_control(dropped_cache_control)
             new_tools[-1] = last_tool
 
+        kept_tools = new_tools
         if tools_changed:
-            cleaned["tools"] = new_tools
+            _ensure_cleaned()["tools"] = new_tools
 
-        if removed_server_tool and isinstance(cleaned.get("tool_choice"), dict):
-            tc = dict(cleaned["tool_choice"])
-            tc_type = tc.get("type")
-            if not new_tools:
-                if tc_type in ("tool", "any", "auto"):
-                    cleaned.pop("tool_choice", None)
+    orig_tc = payload.get("tool_choice")
+    if orig_tc is not None:
+        kept_canonical_by_low = {}
+        for t in kept_tools:
+            if isinstance(t, dict) and isinstance(t.get("name"), str) and t["name"].strip():
+                kept_canonical_by_low.setdefault(t["name"].strip().lower(), t["name"])
+        if not isinstance(orig_tc, dict):
+            _ensure_cleaned().pop("tool_choice", None)
+        else:
+            tc_type = orig_tc.get("type")
+            is_valid_tc_type = isinstance(tc_type, str) and tc_type in _ANTHROPIC_ALLOWED_TOOL_CHOICE_TYPES
+            if has_tools_field and not kept_tools:
+                if tc_type != "none":
+                    _ensure_cleaned().pop("tool_choice", None)
+            elif not is_valid_tc_type:
+                tc_fixed = {k: v for k, v in orig_tc.items() if k not in ("type", "name")}
+                tc_fixed["type"] = "auto"
+                _ensure_cleaned()["tool_choice"] = tc_fixed
             elif tc_type == "tool":
-                tc_name_low = str(tc.get("name") or "").strip().lower()
-                kept_names_low = {
-                    str(t.get("name") or "").strip().lower()
-                    for t in new_tools
-                    if isinstance(t, dict) and isinstance(t.get("name"), str)
-                }
-                if tc_name_low in removed_tool_names or (
-                    tc_name_low.startswith("tool_search_tool") and tc_name_low not in kept_names_low
-                ):
-                    tc["type"] = "auto"
-                    tc.pop("name", None)
-                    cleaned["tool_choice"] = tc
+                raw_name = orig_tc.get("name")
+                tc_name_low = raw_name.strip().lower() if isinstance(raw_name, str) else ""
+                canonical = kept_canonical_by_low.get(tc_name_low) if tc_name_low else None
+                if has_tools_field:
+                    if canonical is not None:
+                        if raw_name != canonical:
+                            tc_fixed = dict(orig_tc)
+                            tc_fixed["name"] = canonical
+                            _ensure_cleaned()["tool_choice"] = tc_fixed
+                    else:
+                        tc_fixed = dict(orig_tc)
+                        tc_fixed["type"] = "auto"
+                        tc_fixed.pop("name", None)
+                        _ensure_cleaned()["tool_choice"] = tc_fixed
+                else:
+                    if not tc_name_low or tc_name_low in removed_tool_names:
+                        tc_fixed = dict(orig_tc)
+                        tc_fixed["type"] = "auto"
+                        tc_fixed.pop("name", None)
+                        _ensure_cleaned()["tool_choice"] = tc_fixed
 
-    sanitized_msgs, msgs_changed = _sanitize_deferred_tool_blocks_in_messages(cleaned.get("messages"))
+    sanitized_sys, sys_changed = _sanitize_anthropic_system(payload.get("system"))
+    if sys_changed:
+        if sanitized_sys is None:
+            _ensure_cleaned().pop("system", None)
+        else:
+            _ensure_cleaned()["system"] = sanitized_sys
+
+    sanitized_msgs, msgs_changed = _sanitize_incompatible_blocks_in_messages(payload.get("messages"))
     if msgs_changed:
-        cleaned["messages"] = sanitized_msgs
+        _ensure_cleaned()["messages"] = sanitized_msgs
 
     has_thinking = (
-        ("thinking" in cleaned and cleaned["thinking"] is not None)
-        or ("enable_thinking" in cleaned and cleaned["enable_thinking"] is not None)
+        ("thinking" in payload and payload["thinking"] is not None)
+        or ("enable_thinking" in payload and payload["enable_thinking"] is not None)
     )
-    output_cfg = cleaned.get("output_config")
+    output_cfg = payload.get("output_config")
     if has_thinking and isinstance(output_cfg, dict) and "effort" in output_cfg:
         new_cfg = {k: v for k, v in output_cfg.items() if k != "effort"}
         if new_cfg:
-            cleaned["output_config"] = new_cfg
+            _ensure_cleaned()["output_config"] = new_cfg
         else:
-            cleaned.pop("output_config", None)
+            _ensure_cleaned().pop("output_config", None)
 
-    return cleaned
+    return payload if cleaned is None else cleaned
 
 
-def sanitize_openai_payload(payload: dict) -> dict:
-    """对 /v1/chat/completions 与 /v1/responses 剥离 model 尾部上下文后缀。"""
+def _infer_media_type_from_filename(filename: str) -> str:
+    fn = str(filename or "").strip().lower()
+    if not fn or "." not in fn:
+        return ""
+    ext = "." + fn.rsplit(".", 1)[-1]
+    if ext in _IMAGE_EXT_TO_MEDIA_TYPE:
+        return _IMAGE_EXT_TO_MEDIA_TYPE[ext]
+    if ext == ".pdf":
+        return "application/pdf"
+    if ext == ".json":
+        return "application/json"
+    if ext in _TEXT_FILE_EXTENSIONS:
+        return "text/plain"
+    return ""
+
+
+def _parse_data_uri_prefix(raw_fd: str):
+    """仅扫描前 256 字符零拷贝解析 data:[<mime>][;base64], 头，返回 (media_type, is_base64, payload_offset, content_start)。"""
+    n = len(raw_fd)
+    head = raw_fd[:256]
+    content_start = 0
+    while content_start < len(head) and head[content_start].isspace():
+        content_start += 1
+    if content_start >= n:
+        return "", False, n, n
+    if head[content_start : content_start + 5].lower() != "data:":
+        return "", True, content_start, content_start
+    comma_idx = head.find(",", content_start + 5)
+    if comma_idx < 0:
+        return "", True, content_start, content_start
+    header_meta = head[content_start + 5 : comma_idx]
+    tokens = [t.strip() for t in header_meta.split(";") if t.strip()]
+    is_b64 = any(t.lower() == "base64" for t in tokens)
+    mt = ""
+    if tokens and "/" in tokens[0]:
+        mt = _sanitize_meta_text(tokens[0], max_chars=120, strip_quotes=True).split(";", 1)[0].strip().lower()
+    elif not tokens or "=" in tokens[0] or tokens[0].lower() == "base64":
+        mt = "text/plain"
+    return mt, is_b64, comma_idx + 1, content_start
+
+
+def _convert_openai_file_part(file_obj: dict, text_type: str = "text", image_mode: str = "chat", allow_image: bool = True) -> dict:
+    """将 OpenAI file / input_file 块安全规约为白名单 text 或图片块（零复制估算大附件体积、兼容非 base64 data URI）。"""
+    raw_fn = file_obj.get("filename")
+    if isinstance(raw_fn, str):
+        raw_fn = raw_fn.replace("\\", "/").rsplit("/", 1)[-1]
+    filename = _sanitize_meta_text(raw_fn, max_chars=200, strip_quotes=True)
+    file_id = _sanitize_meta_text(file_obj.get("file_id"), max_chars=128)
+    safe_file_url = _sanitize_meta_text(file_obj.get("file_url"), max_chars=240)
+    file_data = file_obj.get("file_data")
+
+    if isinstance(file_data, str) and file_data:
+        mt, is_b64, payload_offset, content_start = _parse_data_uri_prefix(file_data)
+        if content_start < len(file_data):
+            if not mt:
+                mt = _infer_media_type_from_filename(filename)
+
+            if _is_text_document_media_type(mt):
+                decoded = None
+                if is_b64:
+                    decoded = _decode_base64_text(file_data, start=payload_offset)
+                else:
+                    if len(file_data) - payload_offset <= _MAX_DECODED_TEXT_DOC_BYTES:
+                        raw_bytes = urllib.parse.unquote_to_bytes(file_data[payload_offset:].rstrip())
+                        if b"\x00" not in raw_bytes and len(raw_bytes) <= _MAX_DECODED_TEXT_DOC_BYTES:
+                            try:
+                                decoded = raw_bytes.decode("utf-8-sig")
+                            except UnicodeDecodeError:
+                                decoded = None
+                if decoded is not None:
+                    prefix = f"[File: {filename}]\n" if filename else ""
+                    return {"type": text_type, "text": (prefix + decoded) if decoded else (prefix.strip() or "[Empty text file]")}
+
+            if allow_image and is_b64 and mt in _PASSTHROUGH_IMAGE_MEDIA_TYPES:
+                normalized = _normalize_valid_base64(file_data[payload_offset:] if payload_offset else file_data)
+                if normalized is not None:
+                    data_uri = f"data:{mt};base64,{normalized}"
+                    if image_mode == "responses":
+                        return {"type": "input_image", "image_url": data_uri}
+                    return {"type": "image_url", "image_url": {"url": data_uri}}
+
+            meta = []
+            if filename:
+                meta.append(f'filename="{filename}"')
+            meta.append(f"media_type={mt or 'application/octet-stream'}")
+            approx_bytes = (
+                _estimate_base64_bytes(file_data, start=payload_offset)
+                if is_b64
+                else max(0, len(file_data) - payload_offset)
+            )
+            if approx_bytes > 0:
+                meta.append(f"size={_format_byte_size(approx_bytes)}")
+            return {
+                "type": text_type,
+                "text": (
+                    f"[File omitted: {', '.join(meta)}. "
+                    "Current inference backend does not support native file content blocks; "
+                    "extract text or render pages to images locally if you need to inspect its contents.]"
+                ),
+            }
+
+    meta = []
+    if filename:
+        meta.append(f'filename="{filename}"')
+    if file_id:
+        meta.append(f"file_id={file_id}")
+    if safe_file_url:
+        meta.append(f"file_url={safe_file_url}")
+    return {
+        "type": text_type,
+        "text": (
+            f"[File reference omitted: {', '.join(meta) if meta else 'file'}. "
+            "Current inference backend does not support native file content blocks.]"
+        ),
+    }
+
+
+def _convert_openai_audio_part(part: dict, text_type: str = "text") -> dict:
+    audio_obj = part.get("input_audio") if isinstance(part.get("input_audio"), dict) else part
+    fmt = _sanitize_meta_text(audio_obj.get("format"), max_chars=40)
+    data = audio_obj.get("data")
+    meta = []
+    if fmt:
+        meta.append(f"format={fmt}")
+    approx_bytes = _estimate_base64_bytes(data) if isinstance(data, str) else 0
+    if approx_bytes > 0:
+        meta.append(f"size={_format_byte_size(approx_bytes)}")
+    return {
+        "type": text_type,
+        "text": f"[Audio omitted: {', '.join(meta) if meta else 'input_audio'}. Current inference backend does not support native audio input blocks.]",
+    }
+
+
+def _extract_openai_tool_canonical_name(tool_obj: dict) -> str:
+    """提取 OpenAI function 工具或 tool_choice 中的原始规范名称（保大小写）。"""
+    if isinstance(tool_obj.get("name"), str) and tool_obj["name"].strip():
+        return tool_obj["name"]
+    fn = tool_obj.get("function")
+    if isinstance(fn, dict) and isinstance(fn.get("name"), str) and fn["name"].strip():
+        return fn["name"]
+    return ""
+
+
+def _sanitize_openai_tools_and_choice(payload: dict, is_responses: bool = False):
+    """OpenAI tools[] 与 tool_choice 独立严格白名单：仅保留带合法名称的 function 客户端工具并规范化 tool_choice。"""
+    tools = payload.get("tools")
+    new_tools = None
+    tools_changed = False
+    removed_names = set()
+    kept_tools = []
+
+    if isinstance(tools, list):
+        new_tools = []
+        for item in tools:
+            if not isinstance(item, dict):
+                tools_changed = True
+                continue
+            t_type = item.get("type")
+            raw_canon = _extract_openai_tool_canonical_name(item)
+            if t_type == "function" and raw_canon:
+                new_tools.append(item)
+                kept_tools.append(item)
+                continue
+            if t_type is None and isinstance(item.get("function"), dict) and raw_canon:
+                norm_item = dict(item)
+                norm_item["type"] = "function"
+                new_tools.append(norm_item)
+                kept_tools.append(norm_item)
+                tools_changed = True
+                continue
+            tools_changed = True
+            if isinstance(t_type, str) and t_type.strip():
+                t_low = t_type.strip().lower()
+                removed_names.add(t_low)
+                base = _TRAILING_DATE_VERSION_RE.sub("", t_low)
+                if base:
+                    removed_names.add(base)
+            if raw_canon:
+                removed_names.add(raw_canon.strip().lower())
+
+    tc = payload.get("tool_choice")
+    tc_changed = False
+    new_tc = tc
+    if tc is not None:
+        has_tools_field = isinstance(tools, list)
+        kept_canonical_by_low = {}
+        for t in kept_tools:
+            cn = _extract_openai_tool_canonical_name(t)
+            if cn:
+                kept_canonical_by_low.setdefault(cn.strip().lower(), cn)
+        fallback_tc = "auto" if (kept_tools or not has_tools_field) else None
+
+        if isinstance(tc, dict):
+            tc_raw_type = tc.get("type")
+            tc_type_low = tc_raw_type.strip().lower() if isinstance(tc_raw_type, str) else ""
+            if tc_type_low == "none":
+                new_tc = "none"
+                tc_changed = True
+            elif has_tools_field and not kept_tools:
+                new_tc = None
+                tc_changed = True
+            elif tc_type_low != "function":
+                new_tc = fallback_tc
+                tc_changed = True
+            else:
+                raw_target = _extract_openai_tool_canonical_name(tc)
+                target_low = raw_target.strip().lower() if raw_target else ""
+                canonical = kept_canonical_by_low.get(target_low) if target_low else None
+                if has_tools_field:
+                    valid_target = canonical
+                else:
+                    valid_target = raw_target if (target_low and target_low not in removed_names) else None
+
+                if not valid_target:
+                    new_tc = fallback_tc
+                    tc_changed = True
+                else:
+                    if is_responses:
+                        expected_tc = {"type": "function", "name": valid_target}
+                        if tc_raw_type != "function" or tc.get("name") != valid_target or "function" in tc:
+                            new_tc = expected_tc
+                            tc_changed = True
+                    else:
+                        fn_obj = tc.get("function")
+                        if (
+                            tc_raw_type != "function"
+                            or not isinstance(fn_obj, dict)
+                            or fn_obj.get("name") != valid_target
+                            or "name" in tc
+                        ):
+                            new_tc = {"type": "function", "function": {"name": valid_target}}
+                            tc_changed = True
+        elif isinstance(tc, str):
+            tc_low = tc.strip().lower()
+            if has_tools_field and not kept_tools:
+                if tc == "none":
+                    pass
+                elif tc_low == "none":
+                    new_tc = "none"
+                    tc_changed = True
+                else:
+                    new_tc = None
+                    tc_changed = True
+            elif tc in _OPENAI_ALLOWED_STR_TOOL_CHOICES:
+                pass
+            elif tc_low in _OPENAI_ALLOWED_STR_TOOL_CHOICES:
+                new_tc = tc_low
+                tc_changed = True
+            else:
+                new_tc = fallback_tc
+                tc_changed = True
+        else:
+            new_tc = fallback_tc
+            tc_changed = True
+
+    return (new_tools if tools_changed else None), new_tc, tools_changed, tc_changed
+
+
+def _is_allowed_openai_chat_image_part(part: dict) -> bool:
+    img = part.get("image_url")
+    if isinstance(img, str):
+        return bool(img.strip())
+    if isinstance(img, dict):
+        u = img.get("url")
+        return isinstance(u, str) and bool(u.strip())
+    return False
+
+
+def _extract_refusal_text(part: dict) -> str:
+    for key in ("refusal", "text"):
+        val = part.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return "[Refusal]"
+
+
+def _sanitize_openai_chat_content_parts(content: list, allow_image: bool = True):
+    new_content = None
+    for p_idx, part in enumerate(content):
+        if not isinstance(part, dict):
+            if new_content is None:
+                new_content = list(content[:p_idx])
+            conv = _convert_non_dict_content_item(part, text_type="text")
+            if conv is not None:
+                new_content.append(conv)
+            continue
+        ptype = part.get("type")
+        replacement = None
+        if ptype == "text":
+            pass
+        elif ptype == "image_url":
+            if not (allow_image and _is_allowed_openai_chat_image_part(part)):
+                reason = (
+                    "Current message role does not support image_url blocks."
+                    if not allow_image
+                    else "Invalid or empty image_url block omitted."
+                )
+                replacement = {"type": "text", "text": f"[Image omitted: {reason}]"}
+        elif ptype == "file":
+            f_obj = part.get("file") if isinstance(part.get("file"), dict) else part
+            replacement = _convert_openai_file_part(
+                f_obj, text_type="text", image_mode="chat", allow_image=allow_image
+            )
+        elif ptype == "input_audio":
+            replacement = _convert_openai_audio_part(part, text_type="text")
+        elif ptype == "refusal":
+            replacement = {"type": "text", "text": _extract_refusal_text(part)}
+        else:
+            replacement = _convert_unsupported_block(part, context_label="chat content", text_type="text")
+
+        if replacement is not None:
+            if new_content is None:
+                new_content = list(content[:p_idx])
+            new_content.append(replacement)
+        elif new_content is not None:
+            new_content.append(part)
+
+    if new_content is None:
+        return content, False
+    if content and not new_content:
+        new_content = [{"type": "text", "text": "[Empty message]"}]
+    return new_content, True
+
+
+def _sanitize_openai_chat_messages(messages):
+    """OpenAI /v1/chat/completions messages[] 白名单：user 放行 text 与合法 image_url，其他角色仅放行 text。"""
+    if not isinstance(messages, list):
+        return messages, False
+
+    out_messages = None
+    for m_idx, msg in enumerate(messages):
+        if not isinstance(msg, dict):
+            if out_messages is None:
+                out_messages = list(messages[:m_idx])
+            continue
+        content = msg.get("content")
+        role = str(msg.get("role") or "user").strip().lower()
+        allow_image = (role == "user")
+
+        if content is None or isinstance(content, str):
+            if out_messages is not None:
+                out_messages.append(msg)
+            continue
+        if isinstance(content, dict):
+            new_content, _ = _sanitize_openai_chat_content_parts([content], allow_image=allow_image)
+            if out_messages is None:
+                out_messages = list(messages[:m_idx])
+            new_msg = dict(msg)
+            new_msg["content"] = new_content
+            out_messages.append(new_msg)
+            continue
+        if not isinstance(content, list):
+            if out_messages is None:
+                out_messages = list(messages[:m_idx])
+            new_msg = dict(msg)
+            new_msg["content"] = redact_sensitive(str(content), max_chars=400)
+            out_messages.append(new_msg)
+            continue
+
+        new_content, changed = _sanitize_openai_chat_content_parts(content, allow_image=allow_image)
+        if changed:
+            if out_messages is None:
+                out_messages = list(messages[:m_idx])
+            new_msg = dict(msg)
+            new_msg["content"] = new_content
+            out_messages.append(new_msg)
+        elif out_messages is not None:
+            out_messages.append(msg)
+
+    if out_messages is None:
+        return messages, False
+    return out_messages, True
+
+
+def _sanitize_openai_responses_parts(parts: list, role: str = "user"):
+    text_type = "output_text" if role == "assistant" else "input_text"
+    allow_image = role == "user"
+    new_parts = None
+    for idx, part in enumerate(parts):
+        if not isinstance(part, dict):
+            if new_parts is None:
+                new_parts = list(parts[:idx])
+            conv = _convert_non_dict_content_item(part, text_type=text_type)
+            if conv is not None:
+                new_parts.append(conv)
+            continue
+        ptype = part.get("type")
+        replacement = None
+        if isinstance(ptype, str) and ptype in _OPENAI_RESPONSES_ALLOWED_TEXT_PART_TYPES:
+            pass
+        elif ptype == "input_image":
+            img_url = part.get("image_url")
+            has_valid_url = isinstance(img_url, str) and bool(img_url.strip())
+            if not (allow_image and has_valid_url):
+                fid = _sanitize_meta_text(part.get("file_id"), max_chars=128)
+                if not allow_image:
+                    detail = f"role={_sanitize_meta_text(role, max_chars=32) or 'unknown'}"
+                    reason = "Current message role does not support input_image blocks."
+                else:
+                    detail = f"file_id={fid}" if fid else "missing image_url"
+                    reason = "Current inference backend requires inline image_url."
+                replacement = {
+                    "type": text_type,
+                    "text": f"[Image omitted: {detail}. {reason}]",
+                }
+        elif ptype in ("input_file", "file"):
+            f_obj = part.get("file") if isinstance(part.get("file"), dict) else part
+            replacement = _convert_openai_file_part(
+                f_obj, text_type=text_type, image_mode="responses", allow_image=allow_image
+            )
+        elif ptype == "input_audio":
+            replacement = _convert_openai_audio_part(part, text_type=text_type)
+        elif ptype == "refusal":
+            replacement = {"type": text_type, "text": _extract_refusal_text(part)}
+        else:
+            replacement = _convert_unsupported_block(part, context_label="responses content", text_type=text_type)
+
+        if replacement is not None:
+            if new_parts is None:
+                new_parts = list(parts[:idx])
+            new_parts.append(replacement)
+        elif new_parts is not None:
+            new_parts.append(part)
+
+    if new_parts is None:
+        return parts, False
+    if parts and not new_parts:
+        new_parts = [{"type": text_type, "text": "[Empty content]"}]
+    return new_parts, True
+
+
+def _extract_responses_item_text(item: dict) -> str:
+    for key in ("text", "content"):
+        safe_v = _sanitize_meta_text(item.get(key), max_chars=400)
+        if safe_v:
+            return safe_v
+    summ = item.get("summary")
+    if isinstance(summ, str):
+        safe_s = _sanitize_meta_text(summ, max_chars=400)
+        if safe_s:
+            return safe_s
+    if isinstance(summ, list):
+        segs = []
+        for s in summ[:8]:
+            if isinstance(s, str):
+                ss = _sanitize_meta_text(s, max_chars=200)
+                if ss:
+                    segs.append(ss)
+            elif isinstance(s, dict):
+                st = _sanitize_meta_text(s.get("text"), max_chars=200)
+                if st:
+                    segs.append(st)
+        if segs:
+            return redact_sensitive("\n".join(segs), max_chars=400)
+    return ""
+
+
+def _sanitize_openai_responses_input(inp):
+    """OpenAI /v1/responses input 白名单：str 零复制放行；dict/标量与 list 内非白名单项均严格规约。"""
+    if inp is None or isinstance(inp, str):
+        return inp, False
+    if isinstance(inp, dict):
+        seq = [inp]
+        was_non_list = True
+    elif isinstance(inp, list):
+        seq = inp
+        was_non_list = False
+    else:
+        return redact_sensitive(str(inp), max_chars=2000), True
+
+    out_items = [] if was_non_list else None
+    for idx, item in enumerate(seq):
+        if not isinstance(item, dict):
+            if out_items is None:
+                out_items = list(seq[:idx])
+            conv = _convert_non_dict_content_item(item, text_type="input_text")
+            if conv is not None:
+                out_items.append({"type": "message", "role": "user", "content": [conv]})
+            continue
+        itype = item.get("type")
+        replacement = None
+        if itype is None or itype == "message":
+            content = item.get("content")
+            role = str(item.get("role") or "user").strip().lower()
+            if isinstance(content, list):
+                new_parts, changed = _sanitize_openai_responses_parts(content, role=role)
+                if changed:
+                    replacement = dict(item)
+                    replacement["content"] = new_parts
+            elif isinstance(content, dict):
+                new_parts, _ = _sanitize_openai_responses_parts([content], role=role)
+                replacement = dict(item)
+                replacement["content"] = new_parts
+            elif content is not None and not isinstance(content, str):
+                replacement = dict(item)
+                replacement["content"] = redact_sensitive(str(content), max_chars=400)
+        elif isinstance(itype, str) and itype in _OPENAI_RESPONSES_PASSTHROUGH_ITEM_TYPES:
+            pass
+        elif itype == "function_call_output":
+            output = item.get("output")
+            if isinstance(output, list):
+                new_parts, changed = _sanitize_openai_responses_parts(output, role="user")
+                if changed:
+                    replacement = dict(item)
+                    replacement["output"] = new_parts
+            elif isinstance(output, dict):
+                new_parts, _ = _sanitize_openai_responses_parts([output], role="user")
+                replacement = dict(item)
+                replacement["output"] = new_parts
+            elif output is not None and not isinstance(output, str):
+                replacement = dict(item)
+                replacement["output"] = redact_sensitive(str(output), max_chars=400)
+        else:
+            summary = _extract_responses_item_text(item)
+            if not summary:
+                meta = []
+                for key in ("name", "status", "id", "call_id", "server_label"):
+                    safe_v = _sanitize_meta_text(item.get(key), max_chars=120)
+                    if safe_v:
+                        meta.append(f"{key}={safe_v}")
+                label = _sanitize_meta_text(itype, max_chars=64) if isinstance(itype, str) else (type(itype).__name__ if itype is not None else "unknown")
+                label = label or "unknown"
+                suffix = f" ({', '.join(meta)})" if meta else ""
+                summary = f"[Unsupported responses input item '{label}' omitted{suffix}]"
+            replacement = {
+                "type": "message",
+                "role": "assistant",
+                "content": [{"type": "output_text", "text": summary}],
+            }
+
+        if replacement is not None:
+            if out_items is None:
+                out_items = list(seq[:idx])
+            out_items.append(replacement)
+        elif out_items is not None:
+            out_items.append(item)
+
+    if out_items is None:
+        return inp, False
+    if seq and not out_items:
+        out_items = [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "[Empty input]"}]}]
+    return out_items, True
+
+
+def sanitize_openai_payload(payload: dict, path: str = "") -> dict:
+    """对 /v1/chat/completions 与 /v1/responses 执行严格白名单规约（常规请求零复制返回原 payload）。"""
     if not isinstance(payload, dict):
         return payload
-    if not isinstance(payload.get("model"), str):
-        return payload
-    new_model = strip_model_context_suffix(payload["model"])
-    if new_model == payload["model"]:
-        return payload
-    cleaned = dict(payload)
-    cleaned["model"] = new_model
-    return cleaned
+
+    cleaned = None
+
+    def _ensure_cleaned() -> dict:
+        nonlocal cleaned
+        if cleaned is None:
+            cleaned = dict(payload)
+        return cleaned
+
+    orig_model = payload.get("model")
+    if isinstance(orig_model, str):
+        new_model = strip_model_context_suffix(orig_model)
+        if new_model != orig_model:
+            _ensure_cleaned()["model"] = new_model
+
+    clean_path = urllib.parse.urlsplit(path or "").path
+    is_responses_path = clean_path == "/v1/responses" or clean_path.startswith("/v1/responses/")
+    is_chat_path = clean_path == "/v1/chat/completions" or clean_path.startswith("/v1/chat/completions/")
+    is_responses_mode = is_responses_path or (not is_chat_path and "input" in payload and "messages" not in payload)
+
+    new_tools, new_tc, tools_changed, tc_changed = _sanitize_openai_tools_and_choice(payload, is_responses=is_responses_mode)
+    if tools_changed:
+        _ensure_cleaned()["tools"] = new_tools
+    if tc_changed:
+        if new_tc is None:
+            _ensure_cleaned().pop("tool_choice", None)
+        else:
+            _ensure_cleaned()["tool_choice"] = new_tc
+
+    if is_responses_path:
+        new_inp, inp_changed = _sanitize_openai_responses_input(payload.get("input"))
+        if inp_changed:
+            _ensure_cleaned()["input"] = new_inp
+    elif is_chat_path:
+        new_msgs, msgs_changed = _sanitize_openai_chat_messages(payload.get("messages"))
+        if msgs_changed:
+            _ensure_cleaned()["messages"] = new_msgs
+    else:
+        if "messages" in payload:
+            new_msgs, msgs_changed = _sanitize_openai_chat_messages(payload.get("messages"))
+            if msgs_changed:
+                _ensure_cleaned()["messages"] = new_msgs
+        if "input" in payload:
+            new_inp, inp_changed = _sanitize_openai_responses_input(payload.get("input"))
+            if inp_changed:
+                _ensure_cleaned()["input"] = new_inp
+
+    return payload if cleaned is None else cleaned
+
+
+def _safe_skeleton_token(val, max_len: int = 40) -> str:
+    raw = str(val) if val is not None else "?"
+    cleaned = re.sub(r"[\x00-\x1f\x7f]+", " ", raw).strip()
+    cleaned = redact_sensitive(cleaned, max_chars=max_len)
+    return cleaned or "?"
+
+
+def _summarize_payload_skeleton(payload) -> str:
+    """生成零正文、零密钥、零 base64、无换行注入的请求结构骨架，用于非超限 400 快速排障。"""
+    if not isinstance(payload, dict):
+        return "payload=non-dict"
+    top_keys = [_safe_skeleton_token(k, 40) for k in sorted(str(k) for k in payload.keys())[:24]]
+    parts = [f"keys=[{','.join(top_keys)}]"]
+
+    tools = payload.get("tools")
+    if isinstance(tools, list) and tools:
+        ttypes = []
+        non_dict_cnt = 0
+        for t in tools[:16]:
+            if isinstance(t, dict):
+                tt = _safe_skeleton_token(t.get("type") if t.get("type") is not None else "custom", 40)
+                if tt not in ttypes:
+                    ttypes.append(tt)
+            else:
+                non_dict_cnt += 1
+        extra = f",non_dict={non_dict_cnt}" if non_dict_cnt else ""
+        parts.append(f"tools=[{','.join(ttypes)}](n={len(tools)}{extra})")
+    elif tools is not None and not isinstance(tools, list):
+        parts.append(f"tools={type(tools).__name__}")
+
+    tc = payload.get("tool_choice")
+    if tc is not None:
+        if isinstance(tc, str):
+            parts.append(f"tool_choice={_safe_skeleton_token(tc, 32)}")
+        elif isinstance(tc, dict):
+            tc_t = _safe_skeleton_token(tc.get("type"), 32)
+            parts.append(f"tool_choice=dict(type={tc_t})")
+        else:
+            parts.append(f"tool_choice={type(tc).__name__}")
+
+    sys_val = payload.get("system")
+    if isinstance(sys_val, list) and sys_val:
+        stypes = [_safe_skeleton_token(b.get("type") if isinstance(b, dict) else type(b).__name__, 32) for b in sys_val[:8]]
+        parts.append(f"system=[{','.join(stypes)}]")
+    elif sys_val is not None and not isinstance(sys_val, str):
+        parts.append(f"system={type(sys_val).__name__}")
+
+    msgs = payload.get("messages")
+    if isinstance(msgs, list) and msgs:
+        m_desc = []
+        for m in msgs[-12:]:
+            if not isinstance(m, dict):
+                m_desc.append(type(m).__name__)
+                continue
+            role = _safe_skeleton_token(m.get("role") or "?", 24)
+            c = m.get("content")
+            if isinstance(c, str):
+                m_desc.append(f"{role}:str")
+            elif isinstance(c, list):
+                btypes = []
+                for b in c[:8]:
+                    if not isinstance(b, dict):
+                        btypes.append(type(b).__name__)
+                        continue
+                    bt = _safe_skeleton_token(b.get("type") or "?", 32)
+                    if b.get("type") == "tool_result" and isinstance(b.get("content"), list):
+                        subs = [
+                            _safe_skeleton_token(s.get("type") if isinstance(s, dict) else type(s).__name__, 24)
+                            for s in b["content"][:6]
+                        ]
+                        bt = f"tool_result({','.join(subs)})"
+                    btypes.append(bt)
+                m_desc.append(f"{role}:[{','.join(btypes)}]")
+            else:
+                m_desc.append(f"{role}:{type(c).__name__}")
+        parts.append(f"msgs({len(msgs)})=[{';'.join(m_desc)}]")
+
+    inp = payload.get("input")
+    if isinstance(inp, list) and inp:
+        i_desc = []
+        for it in inp[-12:]:
+            if not isinstance(it, dict):
+                i_desc.append(type(it).__name__)
+                continue
+            it_type = _safe_skeleton_token(it.get("type") if it.get("type") is not None else "message", 32)
+            c = it.get("content")
+            out_v = it.get("output")
+            if isinstance(c, list):
+                ptypes = [_safe_skeleton_token(p.get("type") if isinstance(p, dict) else type(p).__name__, 24) for p in c[:6]]
+                i_desc.append(f"{it_type}({','.join(ptypes)})")
+            elif it.get("type") == "function_call_output" and isinstance(out_v, list):
+                ptypes = [_safe_skeleton_token(p.get("type") if isinstance(p, dict) else type(p).__name__, 24) for p in out_v[:6]]
+                i_desc.append(f"function_call_output({','.join(ptypes)})")
+            else:
+                i_desc.append(it_type)
+        parts.append(f"input({len(inp)})=[{';'.join(i_desc)}]")
+
+    return redact_sensitive(" ".join(parts), max_chars=800)
 
 
 def classify_upstream_error(status: int, body_text: str):
@@ -618,14 +2037,20 @@ def _replace_images_in_message(msg: dict) -> bool:
     new_content = []
     for block in content:
         if isinstance(block, dict) and block.get("type") == "image":
-            new_content.append({"type": "text", "text": IMAGE_OMITTED_TEXT})
+            rep = {"type": "text", "text": IMAGE_OMITTED_TEXT}
+            if block.get("cache_control") is not None:
+                rep["cache_control"] = _copy_cache_control(block["cache_control"])
+            new_content.append(rep)
             replaced = True
         elif isinstance(block, dict) and block.get("type") == "tool_result" and isinstance(block.get("content"), list):
             sub_changed = False
             new_sub = []
             for sub in block["content"]:
                 if isinstance(sub, dict) and sub.get("type") == "image":
-                    new_sub.append({"type": "text", "text": IMAGE_OMITTED_TEXT})
+                    rep_sub = {"type": "text", "text": IMAGE_OMITTED_TEXT}
+                    if sub.get("cache_control") is not None:
+                        rep_sub["cache_control"] = _copy_cache_control(sub["cache_control"])
+                    new_sub.append(rep_sub)
                     sub_changed = True
                 else:
                     new_sub.append(sub)
@@ -698,13 +2123,23 @@ def strip_old_thinking_for_fallback(payload: dict):
         content = msg.get("content")
         if not isinstance(content, list):
             continue
-        kept = [
-            block for block in content
-            if not (isinstance(block, dict) and block.get("type") in ("thinking", "redacted_thinking"))
-        ]
+        kept = []
+        dropped_cc = None
+        for block in content:
+            if isinstance(block, dict) and block.get("type") in ("thinking", "redacted_thinking"):
+                if block.get("cache_control") is not None:
+                    dropped_cc = block["cache_control"]
+                continue
+            kept.append(block)
         if len(kept) < len(content):
             changed = True
-            msg["content"] = kept if kept else [{"type": "text", "text": THINKING_OMITTED_TEXT}]
+            if kept:
+                msg["content"] = kept
+            else:
+                rep = {"type": "text", "text": THINKING_OMITTED_TEXT}
+                if dropped_cc is not None:
+                    rep["cache_control"] = _copy_cache_control(dropped_cc)
+                msg["content"] = [rep]
 
     return (cloned, True) if changed else (payload, False)
 
@@ -788,7 +2223,7 @@ def enrich_models_payload(payload: dict, spec: dict) -> dict:
 
 
 def _map_model_alias(payload: dict, spec: dict) -> dict:
-    """若请求模型命中 deploy-spec.json 声明的 aliases，透明映射为上游引擎实际注册的 model_id。"""
+    """若请求模型命中 deploy-spec.json 声明的 aliases（大小写无关），透明映射为上游引擎实际注册的 model_id。"""
     if not isinstance(payload, dict) or not isinstance(spec, dict):
         return payload
     req_model = payload.get("model")
@@ -796,7 +2231,9 @@ def _map_model_alias(payload: dict, spec: dict) -> dict:
     raw_aliases = spec.get("aliases")
     if not isinstance(req_model, str) or not target_model or not isinstance(raw_aliases, list):
         return payload
-    if req_model in raw_aliases and req_model != target_model:
+    req_low = req_model.strip().lower()
+    aliases_low = {str(a).strip().lower() for a in raw_aliases if isinstance(a, str) and a.strip()}
+    if req_low in aliases_low and req_model != target_model:
         mapped = dict(payload)
         mapped["model"] = target_model
         return mapped
@@ -1224,9 +2661,10 @@ class CompatProxyHandler(http.server.BaseHTTPRequestHandler):
                 if anthropic:
                     sanitized_payload = sanitize_messages_payload(candidate)
                 else:
-                    sanitized_payload = sanitize_openai_payload(candidate)
+                    sanitized_payload = sanitize_openai_payload(candidate, path=self.path)
                 sanitized_payload = _map_model_alias(sanitized_payload, spec)
-                send_body = json.dumps(sanitized_payload, ensure_ascii=False).encode("utf-8")
+                if sanitized_payload is not candidate:
+                    send_body = json.dumps(sanitized_payload, ensure_ascii=False).encode("utf-8")
 
         headers = self._collect_upstream_headers(force_identity=True)
         if parsed_payload is not None and not any(k.lower() == "content-type" for k in headers):
@@ -1241,6 +2679,7 @@ class CompatProxyHandler(http.server.BaseHTTPRequestHandler):
             and isinstance(sanitized_payload, dict)
         )
 
+        current_payload = sanitized_payload
         for attempt in (0, 1):
             conn = None
             try:
@@ -1271,7 +2710,14 @@ class CompatProxyHandler(http.server.BaseHTTPRequestHandler):
                 err_text = err_body.decode("utf-8", errors="replace")
                 err_info = classify_upstream_error(400, err_text)
                 if err_info is None:
-                    # 普通非超限 400 原样透传，绝不改写也不重试
+                    # 普通非超限 400 原样透传，仅打脱敏后的结构骨架日志（零正文/零密钥/零 base64）
+                    skeleton = _summarize_payload_skeleton(current_payload)
+                    safe_path = redact_sensitive(urllib.parse.urlsplit(self.path or "").path, max_chars=120)
+                    sys.stderr.write(
+                        f"[compat_proxy] upstream 400 passthrough on {safe_path}: "
+                        f"{skeleton} upstream={redact_sensitive(err_text, 200)}\n"
+                    )
+                    sys.stderr.flush()
                     self._send_raw(400, ctype or "application/json; charset=utf-8", err_body)
                     return
 
@@ -1281,10 +2727,12 @@ class CompatProxyHandler(http.server.BaseHTTPRequestHandler):
                     else:
                         retry_payload, changed = strip_old_thinking_for_fallback(sanitized_payload)
                     if changed:
+                        safe_path = redact_sensitive(urllib.parse.urlsplit(self.path or "").path, max_chars=120)
                         sys.stderr.write(
-                            f"[compat_proxy] fallback retry (kind={err_info['kind']}) on {urllib.parse.urlsplit(self.path).path}\n"
+                            f"[compat_proxy] fallback retry (kind={err_info['kind']}) on {safe_path}\n"
                         )
                         sys.stderr.flush()
+                        current_payload = retry_payload
                         send_body = json.dumps(retry_payload, ensure_ascii=False).encode("utf-8")
                         continue
 
