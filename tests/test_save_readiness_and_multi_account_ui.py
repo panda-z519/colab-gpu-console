@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -1103,6 +1104,435 @@ console.log(JSON.stringify({{
             self.assertEqual(out_p["remain1"], [3])
             self.assertEqual(out_p["remain2"], [])
             self.assertIn("window.syncSettingsModalDirty = checkSettingsDirty;", html)
+
+
+    def test_stale_slot_gpu_tier_blocker_clears_on_config_save_and_readiness_recheck(self):
+        """回归：槽位因 H100 403 写入 GPU_TIER_INELIGIBLE 后，改配移除 H100、重检通过或手动停止均必须自动解除阻断，防止账号永久死锁。"""
+        m_72b = dict(server.model_catalog.BUILTIN_BY_ID["qwen4-35b-a3b-iq3-xxs-v3"])
+        base_cfg = server.normalize_config({
+            "targetMachines": 1,
+            "machines": [
+                {
+                    "slot_id": 1,
+                    "label": "机器 #1",
+                    "accountId": "default",
+                    "gpuPool": ["g4", "a100", "h100"],
+                    "selectedModel": m_72b,
+                    "keepaliveOnly": False,
+                }
+            ],
+        })
+        server.save_config(base_cfg)
+
+        slot1_path = self.private_dir / "slot-1.status.json"
+        blocked_payload = {
+            "slot_id": 1,
+            "pid": 0,
+            "account_id": "default",
+            "state": "blocked",
+            "gpu_pool": ["g4", "a100", "h100"],
+            "preferred_gpu": "g4",
+            "blocker_code": "GPU_TIER_INELIGIBLE",
+            "blocker_title": "当前账号套餐无权申请所选高配显卡",
+            "blocker_action": "请检查该账号的 Colab 订阅与额度，或改选该账号支持的显卡型号后重试",
+            "last_error": "[colab-api] INELIGIBLE_RUNTIME_SPEC (allocating H100, code=403): The caller does not have permission",
+        }
+        slot1_path.write_text(json.dumps(blocked_payload, ensure_ascii=False), encoding="utf-8")
+
+        usage_ok = {"known": True, "balance": 383.6, "rate": 0.0, "assignments": 0}
+        cloud_ok = {"known": True, "items": []}
+
+        # 1) H100 仍在卡池中时，必须继续拦截，绝不静默放行
+        rd_still_blocked = server.build_account_readiness("default", usage_ok, cloud_ok, True, cfg=base_cfg)
+        self.assertEqual(rd_still_blocked["status"], "blocked")
+        self.assertEqual(rd_still_blocked["blocker_code"], "GPU_TIER_INELIGIBLE")
+        self.assertFalse(rd_still_blocked["selectable"])
+
+        # 2) 兼容旧版 status.json（无 blocker_gpu，真实产状 preferred_gpu=g4 但 last_error 含 allocating H100）：移除 h100 后必须自愈放行
+        cfg_no_h100 = server.normalize_config({
+            "targetMachines": 1,
+            "machines": [
+                {
+                    "slot_id": 1,
+                    "label": "机器 #1",
+                    "accountId": "default",
+                    "gpuPool": ["g4", "a100"],
+                    "selectedModel": m_72b,
+                    "keepaliveOnly": False,
+                }
+            ],
+        })
+        rd_self_healed = server.build_account_readiness("default", usage_ok, cloud_ok, True, cfg=cfg_no_h100)
+        self.assertEqual(rd_self_healed["status"], "ready")
+        self.assertEqual(rd_self_healed["blocker_code"], "")
+        self.assertTrue(rd_self_healed["selectable"])
+
+        # 3) 通过 POST /api/config 取消勾选 H100 保存后，立即清理 slot-1.status.json 中的过期 blocked 状态
+        self._start_http()
+        with mock.patch.object(server, "_get_drive_scan", return_value={"available": True, "files": []}):
+            st_save, data_save = self._post_json("/api/config", {
+                "targetMachines": 1,
+                "machines": [
+                    {
+                        "slot_id": 1,
+                        "label": "机器 #1",
+                        "accountId": "default",
+                        "gpuPool": ["g4", "a100"],
+                        "selectedModel": m_72b,
+                        "keepaliveOnly": False,
+                    }
+                ],
+            })
+        self.assertEqual(st_save, 200, data_save)
+        reloaded_slot1 = json.loads(slot1_path.read_text(encoding="utf-8"))
+        self.assertEqual(reloaded_slot1["state"], "stopped")
+        self.assertEqual(reloaded_slot1["blocker_code"], "")
+        self.assertEqual(reloaded_slot1.get("blocker_gpu", ""), "")
+
+        # 4) 账号级阻断（如 VERIFICATION_REQUIRED）在账号「重检」通过后必须同步清除历史 slot blocked 状态
+        verif_payload = dict(blocked_payload, blocker_code="VERIFICATION_REQUIRED", blocker_gpu="", preferred_gpu="g4")
+        slot1_path.write_text(json.dumps(verif_payload, ensure_ascii=False), encoding="utf-8")
+        server.save_config(base_cfg)
+        rd_verif = server.build_account_readiness("default", usage_ok, cloud_ok, True, cfg=base_cfg)
+        self.assertEqual(rd_verif["blocker_code"], "VERIFICATION_REQUIRED")
+
+        fake_probe_out = json.dumps({"ok": True, "gcp_project": "proj-1", "api_enabled": True, "detail": "ok"})
+        fake_proc = mock.Mock(returncode=0, stdout=fake_probe_out, stderr="")
+        with mock.patch.object(server, "_has_local_colab_token", return_value=("/tmp/tok", True)), \
+             mock.patch.object(server.subprocess, "run", return_value=fake_proc), \
+             mock.patch.object(server, "run_connectivity_diag", return_value={"ok": True, "passed": True, "duration_s": 1.2}):
+            probe_res = server.run_account_readiness_probe("default", run_cpu_check=True)
+        self.assertTrue(probe_res["ok"], probe_res)
+        reloaded_after_probe = json.loads(slot1_path.read_text(encoding="utf-8"))
+        self.assertEqual(reloaded_after_probe["state"], "stopped")
+        self.assertEqual(reloaded_after_probe["blocker_code"], "")
+        rd_after_probe = server.build_account_readiness("default", usage_ok, cloud_ok, True, cfg=base_cfg)
+        self.assertEqual(rd_after_probe["status"], "ready")
+        self.assertEqual(rd_after_probe["blocker_code"], "")
+
+        # 5) 对已退出的 blocked 槽位调用 stop_independent_slot 也应优雅清除历史阻断
+        slot1_path.write_text(json.dumps(blocked_payload, ensure_ascii=False), encoding="utf-8")
+        stop_res = server.stop_independent_slot(1)
+        self.assertTrue(stop_res["ok"])
+        reloaded_after_stop = json.loads(slot1_path.read_text(encoding="utf-8"))
+        self.assertEqual(reloaded_after_stop["state"], "stopped")
+        self.assertEqual(reloaded_after_stop["blocker_code"], "")
+
+    def test_stale_slot_blocker_legacy_extraction_overrides_and_atomic_cleanup(self):
+        """回归与反例：验证旧版 last_error 优先于 preferred_gpu、a100_std 兼容、重检 1B 解锁、slot_override、清登、单机残留、活跃保护与 0600 原子写盘。"""
+        m_72b = dict(server.model_catalog.BUILTIN_BY_ID["qwen4-35b-a3b-iq3-xxs-v3"])
+        usage_ok = {"known": True, "balance": 200.0, "rate": 0.0, "assignments": 0}
+        cloud_ok = {"known": True, "items": []}
+        slot1_path = self.private_dir / "slot-1.status.json"
+        slot2_path = self.private_dir / "slot-2.status.json"
+
+        # 反例 S3：旧版 status.json 中 preferred_gpu="g4"、last_error 含 allocating H100；
+        # 仅移除 g4 但仍保留 h100 时，绝不能因 preferred_gpu 不在卡池而误放行
+        legacy_h100_payload = {
+            "slot_id": 1,
+            "pid": 0,
+            "account_id": "default",
+            "state": "blocked",
+            "gpu_pool": ["g4", "a100", "h100"],
+            "preferred_gpu": "g4",
+            "blocker_code": "GPU_TIER_INELIGIBLE",
+            "last_error": "[colab-api] INELIGIBLE_RUNTIME_SPEC (allocating H100, code=403): denied",
+        }
+        slot1_path.write_text(json.dumps(legacy_h100_payload, ensure_ascii=False), encoding="utf-8")
+        cfg_keep_h100 = server.normalize_config({
+            "targetMachines": 1,
+            "machines": [{
+                "slot_id": 1,
+                "label": "机器 #1",
+                "accountId": "default",
+                "gpuPool": ["a100", "h100"],
+                "selectedModel": m_72b,
+                "keepaliveOnly": False,
+            }],
+        })
+        rd_keep_h100 = server.build_account_readiness("default", usage_ok, cloud_ok, True, cfg=cfg_keep_h100)
+        self.assertEqual(rd_keep_h100["status"], "blocked")
+        self.assertEqual(rd_keep_h100["blocker_code"], "GPU_TIER_INELIGIBLE")
+
+        # 反例 S4：旧版卡池含 a100_std，last_error 仅记录 allocating A100；仍保留 a100_std 时必须拦截，移除后放行
+        legacy_a100_std_payload = {
+            "slot_id": 1,
+            "pid": 0,
+            "account_id": "default",
+            "state": "blocked",
+            "gpu_pool": ["g4", "a100_std"],
+            "preferred_gpu": "g4",
+            "blocker_code": "GPU_TIER_INELIGIBLE",
+            "last_error": "[colab-api] INELIGIBLE_RUNTIME_SPEC (allocating A100, code=403): denied",
+        }
+        slot1_path.write_text(json.dumps(legacy_a100_std_payload, ensure_ascii=False), encoding="utf-8")
+        cfg_keep_a100_std = server.normalize_config({
+            "targetMachines": 1,
+            "machines": [{
+                "slot_id": 1,
+                "label": "机器 #1",
+                "accountId": "default",
+                "gpuPool": ["a100_std"],
+                "selectedModel": m_72b,
+                "keepaliveOnly": False,
+            }],
+        })
+        self.assertEqual(
+            server.build_account_readiness("default", usage_ok, cloud_ok, True, cfg=cfg_keep_a100_std)["blocker_code"],
+            "GPU_TIER_INELIGIBLE",
+        )
+        cfg_drop_a100_std = server.normalize_config({
+            "targetMachines": 1,
+            "machines": [{
+                "slot_id": 1,
+                "label": "机器 #1",
+                "accountId": "default",
+                "gpuPool": ["g4"],
+                "selectedModel": m_72b,
+                "keepaliveOnly": False,
+            }],
+        })
+        self.assertEqual(
+            server.build_account_readiness("default", usage_ok, cloud_ok, True, cfg=cfg_drop_a100_std)["status"],
+            "ready",
+        )
+
+        # S5：无 blocker_gpu 且 last_error 无 allocating 模式：单卡池回退 preferred_gpu，多卡池回退 cur_pool != prev_pool
+        single_no_text = {
+            "slot_id": 1,
+            "pid": 0,
+            "account_id": "default",
+            "state": "blocked",
+            "gpu_pool": ["h100"],
+            "preferred_gpu": "h100",
+            "blocker_code": "GPU_TIER_INELIGIBLE",
+            "last_error": "HTTP 403 tier not eligible",
+        }
+        slot1_path.write_text(json.dumps(single_no_text, ensure_ascii=False), encoding="utf-8")
+        self.assertFalse(server._is_slot_blocker_stale_for_config(1, single_no_text, cfg_keep_h100))
+        self.assertTrue(server._is_slot_blocker_stale_for_config(1, single_no_text, cfg_drop_a100_std))
+
+        multi_no_text = {
+            "slot_id": 1,
+            "pid": 0,
+            "account_id": "default",
+            "state": "blocked",
+            "gpu_pool": ["g4", "h100"],
+            "preferred_gpu": "g4",
+            "blocker_code": "GPU_TIER_INELIGIBLE",
+            "last_error": "HTTP 403 tier not eligible",
+        }
+        cfg_same_multi = server.normalize_config({
+            "targetMachines": 1,
+            "machines": [{
+                "slot_id": 1,
+                "label": "机器 #1",
+                "accountId": "default",
+                "gpuPool": ["g4", "h100"],
+                "selectedModel": m_72b,
+                "keepaliveOnly": False,
+            }],
+        })
+        self.assertFalse(server._is_slot_blocker_stale_for_config(1, multi_no_text, cfg_same_multi))
+        self.assertTrue(server._is_slot_blocker_stale_for_config(1, multi_no_text, cfg_drop_a100_std))
+
+        # 反例（自审补防）：last_error 含 "allocating runtime" 等自然语言词时，绝不将其误当成显卡 slug 导致误放行；
+        # 同时验证 machines 缺省 slot_id 时的 1-based 回退匹配
+        natural_lang_err = {
+            "slot_id": 1,
+            "pid": 0,
+            "account_id": "default",
+            "state": "blocked",
+            "gpu_pool": ["g4", "h100"],
+            "preferred_gpu": "g4",
+            "blocker_code": "GPU_TIER_INELIGIBLE",
+            "last_error": "HTTP 403 error while allocating runtime for tier",
+        }
+        self.assertEqual(server._extract_slot_blocked_gpus(natural_lang_err), set())
+        self.assertFalse(server._is_slot_blocker_stale_for_config(1, natural_lang_err, cfg_same_multi))
+        raw_cfg_no_slot_id = {"machines": [{"accountId": "default", "gpuPool": ["g4", "h100"]}]}
+        self.assertFalse(server._is_slot_blocker_stale_for_config(1, natural_lang_err, raw_cfg_no_slot_id))
+
+        # 反例（自审补防）：stop_independent_slot 在写盘失败时必须返回 ok=False，绝不吞错报假成功
+        slot1_path.write_text(json.dumps(natural_lang_err, ensure_ascii=False), encoding="utf-8")
+        with mock.patch.object(server.os, "replace", side_effect=OSError("read-only fs")):
+            stop_fail = server.stop_independent_slot(1)
+        self.assertFalse(stop_fail["ok"])
+        self.assertFalse((self.private_dir / "slot-1.status.json.tmp").exists())
+
+        # S6（已定取舍 1B）：即使卡池仍含 h100，账号重检通过后也一并清除 GPU_TIER_INELIGIBLE（作为套餐升级解锁入口）
+        slot1_path.write_text(
+            json.dumps(dict(legacy_h100_payload, blocker_gpu="h100"), ensure_ascii=False),
+            encoding="utf-8",
+        )
+        server.save_config(cfg_keep_h100)
+        fake_probe_out = json.dumps({"ok": True, "gcp_project": "proj-1", "api_enabled": True, "detail": "ok"})
+        fake_proc = mock.Mock(returncode=0, stdout=fake_probe_out, stderr="")
+        with mock.patch.object(server, "_has_local_colab_token", return_value=("/tmp/tok", True)), \
+             mock.patch.object(server.subprocess, "run", return_value=fake_proc), \
+             mock.patch.object(server, "run_connectivity_diag", return_value={"ok": True, "passed": True, "duration_s": 0.8}):
+            probe_res = server.run_account_readiness_probe("default", run_cpu_check=True)
+        self.assertTrue(probe_res["ok"], probe_res)
+        self.assertEqual(json.loads(slot1_path.read_text(encoding="utf-8"))["blocker_code"], "")
+
+        # S8：start_independent_slot 仅通过 slot_override 移除 h100（磁盘 cfg 仍含 h100）时，准入判定必须使用合并后的有效配置
+        slot1_path.write_text(
+            json.dumps(dict(legacy_h100_payload, blocker_gpu="h100"), ensure_ascii=False),
+            encoding="utf-8",
+        )
+        override_no_h100 = {
+            "slot_id": 1,
+            "label": "机器 #1",
+            "accountId": "default",
+            "gpuPool": ["g4"],
+            "selectedModel": None,
+            "keepaliveOnly": True,
+            "autoCacheDrive": False,
+        }
+        fake_popen = mock.Mock(pid=54321)
+        with mock.patch.object(server, "get_external_runtime", return_value={"available": False, "active": False}), \
+             mock.patch.object(server.model_catalog, "scan_drive_files", return_value={"available": True, "files": []}), \
+             mock.patch.object(server, "get_account_usage", return_value=usage_ok), \
+             mock.patch.object(server, "get_account_cloud_sessions", return_value=cloud_ok), \
+             mock.patch.object(server, "_has_local_colab_token", return_value=("/tmp/tok", True)), \
+             mock.patch.object(server, "ensure_unified_gateway", return_value=(True, "")), \
+             mock.patch.object(server.subprocess, "Popen", return_value=fake_popen):
+            ok_start, msg_start, code_start = server.start_independent_slot(
+                1, cfg_keep_h100, slot_override=override_no_h100
+            )
+        self.assertTrue(ok_start, f"带 slot_override 移除 H100 后应允许启动，实际: ({code_start}) {msg_start}")
+        self.assertEqual(code_start, 200)
+
+        # S9 & S13：清除账号登录态仅清理目标账号的已退出阻断槽位，绝不误清其他账号
+        ok_a2, _, a2 = server.account_pool.add_account(self.private_dir, label="副账号二")
+        self.assertTrue(ok_a2)
+        a2_id = a2["id"]
+        slot1_path.write_text(
+            json.dumps(dict(legacy_h100_payload, account_id="default", blocker_gpu="h100"), ensure_ascii=False),
+            encoding="utf-8",
+        )
+        slot2_path.write_text(
+            json.dumps(dict(legacy_h100_payload, slot_id=2, account_id=a2_id, blocker_gpu="h100"), ensure_ascii=False),
+            encoding="utf-8",
+        )
+        with mock.patch.object(server.account_pool, "clear_account_oauth_token_detailed", return_value=(True, "")), \
+             mock.patch.object(server.account_pool, "clear_account_local_caches", return_value=([], [])):
+            clr_res = server.setup_colab_logout(account_id=a2_id)
+        self.assertTrue(clr_res["ok"], clr_res)
+        self.assertEqual(json.loads(slot2_path.read_text(encoding="utf-8"))["state"], "stopped")
+        self.assertEqual(json.loads(slot2_path.read_text(encoding="utf-8"))["blocker_code"], "")
+        # 主账号的 slot-1 绝不可被误清，且非法 account_id 绝不静默回退 default
+        self.assertEqual(server._clear_slot_blocked_status_files(account_id="../bad-id"), [])
+        self.assertEqual(json.loads(slot1_path.read_text(encoding="utf-8"))["state"], "blocked")
+        self.assertEqual(json.loads(slot1_path.read_text(encoding="utf-8"))["blocker_code"], "GPU_TIER_INELIGIBLE")
+
+        # S10：无 machines 的旧单机配置（仅有顶层 gpuPool）下，slot-2 残留 blocked 必须判过期且不阻塞主账号
+        slot1_path.unlink(missing_ok=True)
+        slot2_path.write_text(
+            json.dumps(dict(legacy_h100_payload, slot_id=2, account_id="default", blocker_gpu="h100"), ensure_ascii=False),
+            encoding="utf-8",
+        )
+        legacy_single_cfg = {"gpuPool": ["g4", "a100", "h100"]}
+        self.assertTrue(server._is_slot_blocker_stale_for_config(2, json.loads(slot2_path.read_text(encoding="utf-8")), legacy_single_cfg))
+        rd_single = server.build_account_readiness("default", usage_ok, cloud_ok, True, cfg=legacy_single_cfg)
+        self.assertEqual(rd_single["status"], "ready")
+        self.assertEqual(rd_single["blocker_code"], "")
+
+        # S12：存活工作进程（get_slot_worker_pid > 0）的槽位绝不被清理覆写
+        slot1_path.write_text(
+            json.dumps(dict(legacy_h100_payload, blocker_gpu="h100"), ensure_ascii=False),
+            encoding="utf-8",
+        )
+        with mock.patch.object(server, "get_slot_worker_pid", side_effect=lambda sid: 99999 if sid == 1 else 0):
+            cleared_ids = server._clear_slot_blocked_status_files(account_id="default")
+        self.assertNotIn(1, cleared_ids)
+        self.assertEqual(json.loads(slot1_path.read_text(encoding="utf-8"))["state"], "blocked")
+
+        # S14：原子写盘权限 0600、不残留 .status.status.json.tmp，且写失败时清理 .tmp 且不损坏原文件
+        orig_raw = slot1_path.read_text(encoding="utf-8")
+        with mock.patch.object(server.os, "replace", side_effect=OSError("disk full")):
+            cleared_fail = server._clear_slot_blocked_status_files(slot_ids=[1])
+        self.assertEqual(cleared_fail, [])
+        self.assertEqual(slot1_path.read_text(encoding="utf-8"), orig_raw)
+        self.assertFalse((self.private_dir / "slot-1.status.json.tmp").exists())
+        self.assertFalse((self.private_dir / "slot-1.status.status.json.tmp").exists())
+
+        cleared_ok = server._clear_slot_blocked_status_files(slot_ids=[1])
+        self.assertEqual(cleared_ok, [1])
+        self.assertEqual(slot1_path.stat().st_mode & 0o777, 0o600)
+        self.assertFalse((self.private_dir / "slot-1.status.json.tmp").exists())
+        self.assertFalse((self.private_dir / "slot-1.status.status.json.tmp").exists())
+
+        # M1 回归：未规范化 cfg（machines 缺省 slot_id）配合 slot_override 移除 h100 时，也必须准确替换而非被旧项遮蔽
+        slot1_path.write_text(
+            json.dumps(dict(legacy_h100_payload, blocker_gpu="h100"), ensure_ascii=False),
+            encoding="utf-8",
+        )
+        raw_cfg_missing_sid = {"machines": [{"accountId": "default", "gpuPool": ["g4", "h100"]}]}
+        with mock.patch.object(server, "get_external_runtime", return_value={"available": False, "active": False}), \
+             mock.patch.object(server.model_catalog, "scan_drive_files", return_value={"available": True, "files": []}), \
+             mock.patch.object(server, "get_account_usage", return_value=usage_ok), \
+             mock.patch.object(server, "get_account_cloud_sessions", return_value=cloud_ok), \
+             mock.patch.object(server, "_has_local_colab_token", return_value=("/tmp/tok", True)), \
+             mock.patch.object(server, "ensure_unified_gateway", return_value=(True, "")), \
+             mock.patch.object(server.subprocess, "Popen", return_value=fake_popen):
+            ok_raw, msg_raw, code_raw = server.start_independent_slot(
+                1, raw_cfg_missing_sid, slot_override=override_no_h100
+            )
+        self.assertTrue(ok_raw, f"无 slot_id 的原始 cfg 配合 slot_override 应放行启动，实际: ({code_raw}) {msg_raw}")
+        self.assertEqual(code_raw, 200)
+
+        # L1 回归：_clear_slot_blocked_status_files 锁内重读最新落盘配置防 TOCTOU，且过滤非法越界 slot_ids
+        slot1_path.write_text(
+            json.dumps(dict(legacy_h100_payload, blocker_gpu="h100"), ensure_ascii=False),
+            encoding="utf-8",
+        )
+        server.save_config(cfg_keep_h100)
+        self.assertEqual(server._clear_slot_blocked_status_files(slot_ids=[0, 99, "../1"]), [])
+        # 即使调用方传入已过期旧快照 cfg_drop_a100_std（无 h100），但磁盘最新配置仍含 h100，锁内重读后绝不误清
+        self.assertEqual(server._clear_slot_blocked_status_files(only_stale_for_cfg=cfg_drop_a100_std), [])
+        self.assertEqual(json.loads(slot1_path.read_text(encoding="utf-8"))["state"], "blocked")
+
+        # L2 回归（1）：read_cluster_slots 读视图必须直接净化已过期的 blocked 槽位，不继续展示红框
+        cluster_view = server.read_cluster_slots(0, cfg_drop_a100_std, {}, [], {}, {})
+        slots_by_id = {int(s["slot_id"]): s for s in (cluster_view.get("slots") or [])}
+        if 1 in slots_by_id:
+            self.assertNotEqual(slots_by_id[1].get("state"), "blocked")
+            self.assertEqual(slots_by_id[1].get("blocker_code", ""), "")
+        self.assertEqual(cluster_view.get("blocked_count", 0), 0)
+
+        # L2 回归（2）：直接驱动 IndependentSlotWorker 验证命中 GPU_TIER_INELIGIBLE 时精准写入 blocker_gpu 且 reset/cleanup 清零
+        plan_path = self.private_dir / "slot-1.plan.json"
+        plan_path.write_text(json.dumps({
+            "slot_id": 1,
+            "label": "机器 #1",
+            "accountId": "default",
+            "gpuPool": ["g4", "h100"],
+            "keepaliveOnly": True,
+            "windowEnd": int(time.time()) + 3600,
+        }, ensure_ascii=False), encoding="utf-8")
+        with mock.patch.object(slot_worker, "PRIVATE_DIR", self.private_dir), \
+             mock.patch.object(slot_worker, "LOG_DIR", self.private_dir / "logs"), \
+             mock.patch.object(slot_worker, "WINDOW_LOG", self.private_dir / "logs" / "daily-window.log"), \
+             mock.patch.object(slot_worker, "ACQUIRE_LOG", self.private_dir / "logs" / "acquire-gpu.log"), \
+             mock.patch.object(slot_worker, "RATE_STATE", self.private_dir / ".colab-api-rate.json"):
+            worker = slot_worker.IndependentSlotWorker(1, plan_path)
+            worker.gpu_pool = ["h100"]
+            worker.state["preferred_gpu"] = "g4"
+            with mock.patch.object(slot_worker.signal, "signal"), \
+                 mock.patch.object(worker, "probe_session", return_value="OFFLINE"), \
+                 mock.patch.object(worker, "wait_rate_slot", return_value=0), \
+                 mock.patch.object(worker, "_run_cancellable", return_value=(1, "[colab-api] INELIGIBLE_RUNTIME_SPEC (allocating H100, code=403): denied")):
+                worker.run()
+            written = json.loads((self.private_dir / "slot-1.status.json").read_text(encoding="utf-8"))
+            self.assertEqual(written["state"], "blocked")
+            self.assertEqual(written["blocker_code"], "GPU_TIER_INELIGIBLE")
+            self.assertEqual(written["blocker_gpu"], "h100")
+            worker.reset_for_reacquire()
+            self.assertEqual(worker.state["blocker_gpu"], "")
+            worker.state["blocker_gpu"] = "h100"
+            worker.cleanup_session("test")
+            self.assertEqual(worker.state["blocker_gpu"], "")
 
 
 if __name__ == "__main__":

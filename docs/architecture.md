@@ -17,6 +17,7 @@
 3. **多机异构编排与抢卡限流层（`slot_orchestrator.py` + `slot_worker.py` + `acquire-gpu.sh` + `colab_api_assign.py` + `rate_limiter.py`）**
    - 支持单机窗口模式（`daily-window.sh`）与多机异构独立生命周期模式（`slot_orchestrator.py` 调度多个 `slot_worker.py`），每台机器拥有独立的模型、GPU 池、隧道端口、保活进程、日志与启停控制。
    - 优先使用官方 Colab API 异步分配，内置进程间限流器与指数退避/熔断策略，降低触发 HTTP `429` 频控的风险。
+   - 槽位命中不可重试 Fail-Fast 阻断（如 `GPU_TIER_INELIGIBLE`、`VERIFICATION_REQUIRED`）时在 `slot-*.status.json` 持久化阻断码与精确触发卡型 `blocker_gpu`；控制面在改配落盘、带 `slot_override` 启动、账号准入重检、清除/重绑登录态与手动停槽等生命周期节点按契约执行过期阻断自愈与 `0600` 原子清理（兼顾旧版状态文件兼容与运行中槽位保护）。
    - 自动识别云端已有或未纳管 `[?]` 孤儿实例，支持逐台接管保活、复用部署或安全释放。
 4. **统一部署与缓存加速层（`deploy-unified.sh` + `prepare_drive_token.py` + `deploy-unified-remote.sh` + `restore_cache.py`）**
    - 本地容器通过 `prepare_drive_token.py` 从本地 `rclone.conf` 解析短期有效的 `access_token` 与目标文件夹（默认 `LLM_Models`，可通过 `DRIVE_MODELS_DIR` 自定义）的文件索引，仅上传 `0600` 权限短效清单，**不在 Colab 侧安装或运行 `rclone`**。

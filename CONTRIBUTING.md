@@ -43,4 +43,5 @@ bash scripts/dev-local.sh start
 
 - 从 `main` 切出清晰语义分支（如 `feat/<name>`、`fix/<name>`、`docs/<name>`）；
 - 提交信息简明描述改动动机与影响范围；
-- PR 描述中说明改动背景、测试命令与验证结果。
+- PR 描述中说明改动背景、测试命令与验证结果；
+- **维护者协同补修与合入门禁**：建议在提交 PR 时保持勾选 GitHub 默认的 `Allow edits by maintainers`。当外部 PR 主体方向正确但存在阻断缺陷或边界遗漏时，维护者可直接向该 PR 分支叠加补修提交（完整保留原作者提交记录），在本地跑通 `bash scripts/check.sh` 并确认 GitHub Actions 全量 CI（`test-and-lint` 与 `docker-build-check`）变绿后再合入 `main`，确保 `main` 随时可发布且无已知回归；若原分支未开启维护者可编辑权限，则保留原作者提交与 `Co-authored-by` 另建分支通过同等门禁后合入。

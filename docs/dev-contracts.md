@@ -14,7 +14,8 @@
 | `docs/dev-contracts.md`（本文） | 全项目权威开发契约细则、关键常量/锁/状态码协议与测试映射 | 任何红线新增或变更**先更新本文，再同步精简摘要到 `AGENTS.md`** |
 | [`docs/architecture.md`](architecture.md) | 系统分层、访问模式与整体运行机制说明 | 面向理解系统原理，改动架构时同步 |
 | [`SECURITY.md`](../SECURITY.md) | 部署安全策略、信任边界与漏洞披露流程 | 面向运维与外部用户 |
-| [`CONTRIBUTING.md`](../CONTRIBUTING.md) | 环境准备、分支规范与 PR 提交流程 | 面向外部贡献者，引用契约文档而不重复全文 |
+| [`CONTRIBUTING.md`](../CONTRIBUTING.md) | 环境准备、分支规范与外部 PR 协同补修/合入门禁 | 面向外部贡献者与维护者，引用契约文档而不重复全文 |
+| `openspec/changes/` | 本地规格规划工作区（已 `.gitignore`，不提交公开仓），存放中大型变更与外部 PR 补修的提案、规格与任务清单 | 变更执行前先对齐提案与规格，完成后将持久规则收敛至 `docs/dev-contracts.md` 等公开文档 |
 
 ---
 
@@ -131,7 +132,19 @@
 - **跨轮日志防串读与终态保真**：未进入部署阶段（`deploy_started_at <= 0`）或新轮部署尚未写出 `>= threshold` 新行时绝不读取同槽位上一轮旧日志，时间戳优先解析 `STAGE_MARK` Unix epoch 避免跨时区偏差；在线回收必须先保留 `online_since` 完成历史封口再清零，失去活进程的僵尸活跃记录由启动与低频巡检自动封口为 `interrupted`。
 - **TTL / 条数清理与活跃保护**：`console_config.json` 的 `historyRetention` 默认 `30` 天 / `1000` 条，自动与手动清理仅删除终态记录并强制保护 `running`/`online` 活跃记录不被误删，手动清理支持 `dry_run` 预演统计；所有 `/api/history/*` 端点统一受控制台鉴权、写接口同源校验、参数白名单与全量脱敏保护。
 
-### 5.8 Token 用量、前缀缓存命中与双源防重契约（`app/token_usage.py` + `app/gateway.py` + `compat_proxy.py`）
+### 5.8 槽位 Fail-Fast 阻断与过期自愈契约（`slot-*.status.json`）
+- **精确阻断卡型归因与旧版兼容优先级**：
+  - `scripts/ninfer/slot_worker.py` 在命中 `GPU_TIER_INELIGIBLE` 写入 `state="blocked"` 时，必须持久化记录精确触发卡型 `blocker_gpu`（如 `h100`、`a100_std`），并在重置、停机或清理阻断时同步清零。
+  - 控制面解析历史 `slot-*.status.json` 时，**严禁将多卡池首选卡 `preferred_gpu`（即 `gpu_pool[0]`）排在 `last_error` 正则提取之前**；提取优先级必须为：`blocker_gpu` → `last_error` 中 `allocating <accel>`（兼容 `a100` 同时匹配 `a100`/`a100_std`）→ 仅非多卡池（`len(gpu_pool) <= 1`）回退 `preferred_gpu` → 多卡池兜底比较 `cur_pool != prev_pool`。
+- **账号重检与全路径生命周期清理**：
+  - `run_account_readiness_probe` 仅校验账号级 L1–L6 与纯 CPU 连通性，通过（无 `blocker_code`）后同步清理该账号已退出槽位的全部历史 `blocked` 状态（含 `VERIFICATION_REQUIRED`、`NO_GCP_PROJECT`、`API_NOT_ENABLED`、`BILLING_PENDING`、`AUTH_EXPIRED` 以及 `GPU_TIER_INELIGIBLE`，明确将「重检/验机」作为用户升级订阅套餐后的显式手动解锁入口；代码注释与单测须显式声明该语义）。
+  - 所有配置写盘入口（`POST /api/config`、`/api/action` 的 `start`/`save_and_restart`/`start_slot`/`start_slots`/`restart_slot`）在 `save_config` 与 `_cleanup_orphan_slot_files` 后，必须同步清理相对新配置已过期的非运行态 `blocked` 槽位文件；`start_independent_slot` 在携带 `slot_override` 时必须先合并临时配置视图再调用 `build_account_readiness`。
+  - 清除登录态（`setup_colab_logout`）、删除账号（`delete_colab_account_safe`）、重新 OAuth 绑定（`setup_colab_finish`）与清空手动 GCP 项目时，须同步清理目标账号下已退出槽位的历史阻断；无 `machines` 的旧单机配置中，`sid >= 2` 的非运行态残留阻断必须判定为过期。
+- **并发锁序、跨账号隔离与原子写盘**：
+  - 清理逻辑必须跳过存活工作进程（`get_slot_worker_pid(sid) > 0`），严守 `SLOT_OP_LOCK -> _CONFIG_LOCK` 锁序且仅清理目标账号或过期槽位。
+  - `stop_independent_slot` 与批量清理共用统一原子重置辅助函数：使用同目录 `st_path.with_name(f"{st_path.name}.tmp")` 以 `0600` 权限写入、`fsync` 后 `os.replace`，写失败时清理残留 `.tmp` 文件。
+
+### 5.9 Token 用量、前缀缓存命中与双源防重契约（`app/token_usage.py` + `app/gateway.py` + `compat_proxy.py`）
 - **纯标准库与隐私零原文底线**：`app/token_usage.py` 100% 仅用 Python 3.12 标准库，复用 `${COLAB_PRIVATE_DIR}/acquire-history.db`（`WAL`、`0600`）新增 `usage_events`、`usage_rollups` 与 `usage_remote_sync` 表；严格仅落盘数值统计与路由元数据，**严禁记录任何提示词、回答正文或密钥**，库锁冲突/只读异常降级跳过绝不阻塞推理转发。
 - **零缓冲旁路嗅探与透明注入**：`UsageStreamTap` 在流式透传循环内按行增量解析（单行缓冲上限 `1 MiB`，跳过媒体 `b64_json` 行）；OpenAI 流式 `stream_options.include_usage` 默认透明注入并在提取后剥离额外空 `choices` 尾块（可配置关闭）；Anthropic `/v1/messages` 输入总量按 `input_tokens + cache_read_input_tokens + cache_creation_input_tokens` 归一。
 - **双源防重与重启防回退**：本地网关转发时附加 `X-Colab-Gateway-Tracked: 1`，远端 `compat_proxy.py` 剥离该头并跳过远端计数；VPS+FRP 公网流量由远端计数并随 `keepalive.sh` 心跳 `usage_b64=` 回传，本地按 `(sync_key, boot_id)` 计算单调差值入账（`boot_id` 变更重置基线为 `0` 防负数）；远端 `/_compat/usage-stats` 仅限回环访问（非回环 `403`）；所有 `/api/usage/*` 端点受控制台鉴权、写接口同源校验与防 CSV 公式注入脱敏保护。
@@ -235,6 +248,7 @@
 | `tests/test_dev_contracts.py` | 机器契约守卫（AST 标准库导入边界、`requirements.txt` 锁版本、远端零 `rclone`、`COLAB_PRIVATE_DIR`、SHA-256、零外链 CDN、版本号同步、无凭据/路径泄露、契约文档链接与指令预算 + 反例自检） |
 | `tests/test_console_server.py` | 主控台路由、鉴权、`/v1/*` Fail-Closed 反代、脱敏、日志解析、保活续抢、CSS 嵌套 `@media` 守卫 |
 | `tests/test_multi_account.py` | 多账号沙箱隔离、1 账号 1 机拦截、`OCCUPIED` 停抢、账号登出/删除与凭据清理 |
+| `tests/test_save_readiness_and_multi_account_ui.py` | 配置保存、账号准入与槽位 Fail-Fast 阻断过期自愈（`blocker_gpu`、旧版 `last_error` 解析、重检/清登/停槽清理）及多账号 UI 回归 |
 | `tests/test_hf_modality_catalog.py` | Drive 索引串行防抢写、HF 模态分类、陷阱仓识别、显存匹配与 `deploy-spec` v1/v2 兼容 |
 | `tests/test_media_gateway.py` | 多模态路由网关、`multipart/form-data`、异步视频任务路由、路径防穿越与媒体端鉴权 |
 | `tests/test_cu_guard_and_ui.py` | CU 止损前置拦截与二次复核、独立保活槽位识别、前端 Node 沙盒逻辑、弹窗设计令牌守卫 |

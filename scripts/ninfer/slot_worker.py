@@ -289,6 +289,7 @@ class IndependentSlotWorker:
             "blocker_code": "",
             "blocker_title": "",
             "blocker_action": "",
+            "blocker_gpu": "",
             "quota_cap": False,
             "deploy_log": str(self.deploy_log),
             "stage_timings": {},
@@ -695,6 +696,7 @@ class IndependentSlotWorker:
             "blocker_code": "",
             "blocker_title": "",
             "blocker_action": "",
+            "blocker_gpu": "",
             "quota_cap": False,
         })
         self.write_status()
@@ -772,6 +774,7 @@ class IndependentSlotWorker:
                 self.state["blocker_code"] = ""
                 self.state["blocker_title"] = ""
                 self.state["blocker_action"] = ""
+                self.state["blocker_gpu"] = ""
             self.state["session"] = ""
             self.state["pid"] = 0
             self.write_status()
@@ -936,6 +939,7 @@ class IndependentSlotWorker:
                         self.state["blocker_code"] = b_code
                         self.state["blocker_title"] = b_title
                         self.state["blocker_action"] = b_action
+                        self.state["blocker_gpu"] = slug if b_code == "GPU_TIER_INELIGIBLE" else ""
                         self.state["next_retry_at"] = 0
                         self.state["last_error"] = f"{b_title}：{b_action}（原始回执：{one_line[:180]}）"
                         self.write_status()

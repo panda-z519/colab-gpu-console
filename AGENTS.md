@@ -42,6 +42,7 @@ bash scripts/check.sh
 - 自动降级换小模型；跳过 `/content` 8 GiB 磁盘水位前置检查；将 `vLLM-Omni` 装进系统 Python 而非独立 venv。
 - 绕过 `/v1/*` Fail-Closed 鉴权、写接口同源 `Origin`/`Referer` 校验、路径双重解码防穿越或 Webhook 防 SSRF；`parse_account_id` 遇非法 ID 静默回退 `default`。
 - 在 `web/index.html` 写 CSS 嵌套 `@media` 或未定义令牌（`--panel`/`--mono`）；绕过 CU 止损二次强制实时复核或保活自动续抢 TOCTOU 复核。
+- 解析旧版 `slot-*.status.json` 时用多卡池 `preferred_gpu` 覆盖 `last_error` 判定 `GPU_TIER_INELIGIBLE`；清理活跃运行中槽位或破坏 `SLOT_OP_LOCK -> _CONFIG_LOCK` 锁序。
 
 ## 3. 黄金样板锚点（新增代码优先照抄既有范式）
 
@@ -64,7 +65,7 @@ bash scripts/check.sh
 | 依赖、外部工具 SHA-256 或遗留脚本边界 | [`docs/dev-contracts.md` §2](docs/dev-contracts.md#2-架构与依赖边界契约) |
 | 本地隔离调试、`COLAB_PRIVATE_DIR` 或测试夹具 | [`docs/dev-contracts.md` §3](docs/dev-contracts.md#3-本地隔离开发与测试契约) |
 | 多账号池、登录态清理或「1 账号 1 机」三层拦截 | [`docs/dev-contracts.md` §4](docs/dev-contracts.md#4-多账号池与1-账号-1-机契约) |
-| 抢卡限流、退避、保活、续抢、CU 止损或 Drive 串行扫描 | [`docs/dev-contracts.md` §5](docs/dev-contracts.md#5-colab-调度保活与止损状态机契约) |
+| 抢卡限流、退避、保活、续抢、CU 止损、槽位阻断自愈或 Drive 串行扫描 | [`docs/dev-contracts.md` §5](docs/dev-contracts.md#5-colab-调度保活与止损状态机契约) |
 | 远端部署、零 `rclone` 缓存、模型目录或 `/v1` 多模态网关 | [`docs/dev-contracts.md` §6](docs/dev-contracts.md#6-远端部署缓存与多模态网关契约) |
 | 控制台鉴权、同端口 `/v1` Fail-Closed、CSRF、SSRF 或脱敏 | [`docs/dev-contracts.md` §7](docs/dev-contracts.md#7-安全鉴权与脱敏契约) |
 | `web/index.html` 样式、移动端防溢出、弹窗或渲染指纹 | [`docs/dev-contracts.md` §8](docs/dev-contracts.md#8-前端单文件-ui-与移动端兼容契约webindexhtml) |
