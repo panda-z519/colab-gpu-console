@@ -1,5 +1,24 @@
 # 更新日志（Changelog）
 
+## [6.9.4] - 2027-01-01
+
+### 高并发与低延迟全链路优化（零遥测）
+
+- **代理层 HTTP/1.1 长连接复用与协议安全加固（`scripts/ninfer/compat_proxy.py`）**：
+  - 客户端接入支持 HTTP/1.1 Keep-Alive（空闲 60s 静默回收）、双向 `TCP_NODELAY`、监听队列与默认并发上限扩容至 `128`（支持 `COLAB_COMPAT_PROXY_MAX_CONCURRENCY` 覆写 `4..512`），SSE 读取块扩大至 `16 KiB`。
+  - 新增线程安全 LIFO 本地**上游连接池** `_UpstreamConnectionPool`（默认容量 `32`、空闲 TTL `55s`）：出池前通过 `select.select` 空闲健康探针驱逐 FIN/RST 死连接，内置 `_closed` 关闭屏障与左端过期清理防泄漏，严格校验 `resp.isclosed()` / `resp.length` / `will_close` 兼容 Python 3.9–3.13；非幂等 `POST` 绝不对 `TimeoutError`/`socket.timeout` 或推理中途断连触发二次重发。
+  - 全路由未消费请求体强制 `Connection: close` 防 HTTP Desync，按 RFC 9112 §6.3 拦截 `CL+TE`、双不等 `Content-Length` 与非单值 `chunked` TE；修复 `HEAD` 透传响应 `Content-Length` 原样保留、定长提前 EOF 强制断连且死连接不回池，支持多行 `Connection` 头解析。
+- **FRP 预建连接池、`ninfer` 高并发默认配置与宿主机前缀缓存动态扩容（`scripts/ninfer/render_unified_config.py`、`app/model_catalog.py`、`scripts/ninfer/supervise.py`）**：
+  - `frpc.toml` 默认保持 `transport.tcpMux = true`（与标准 `frps` 默认握手一致）并开启 `transport.poolCount = 16`（支持 `FRP_POOL_COUNT` / `FRP_TCP_MUX` 环境变量覆写并做控制字符拦截）。
+  - `ninfer` 引擎默认配置升级：`max_concurrency = 16`（上限 `32`，`ninfer-all` 保持 `8`）、`max_pending_requests = 64`、`pending_timeout = "90s"`、`swa_kv_dtype = "fp8"`、`prefill_chunk = 2048`、`memory_headroom = "512MiB"`、`kv_dtype` 新增 `nvfp4`/`k8v4`（`ninfer-all` 严格拦截）、`proposal_head = "full"`、`draft_tokens = 7`；`host_cache_capacity` 前后端正则统一为 `auto|default|0B|<size>`，`"default"` 与 `"0B"` 显式写入 `[context_cache]`。
+  - `supervise.py` 新增按宿主机 `MemAvailable`（`>= 24 GiB` 且严格校验 `kB` 单位）自动计算并追加 `--host-cache-capacity`（35%，上限 `64 GiB`），仅在 `[context_cache]` 未显式声明 `host_capacity` 时生效。
+- **前端高级面板同步与全量回归单测（`web/index.html`、`tests/test_context_compat.py`、`scripts/ninfer/tests/test_media_deploy.py`）**：
+  - 模型高级面板补齐 `16/24/32` 与动态自定义并发档位及 `nvfp4`/`k8v4` 选项（`ninfer-all` 自动隐藏禁用并拦截保存），保存时完整保留全部扩展 `engine_args`；补齐 Python 3.9/3.11 双版本与 Node `vm` 真执行回归测试。
+
+### 升级说明
+
+- **零依赖变更，支持一键页面在线热更新**：运行中实例可直接在控制台点击「检查更新 → 一键在线热更新」无感升级至 `v6.9.4`（全程保留在线 GPU 与独立保活）。
+
 ## [6.9.3] - 2026-12-31
 
 ### 新功能与发布体验升级
