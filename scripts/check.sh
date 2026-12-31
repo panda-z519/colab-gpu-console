@@ -64,7 +64,7 @@ MODE="${MODE:-all}"
 run_shell_check() {
   echo "[check] 1/4 Shell 脚本语法检查（bash -n）..."
   local f
-  for f in colab.sh scripts/dev-local.sh scripts/check.sh scripts/ninfer/*.sh; do
+  for f in colab.sh scripts/dev-local.sh scripts/deploy-update.sh scripts/check.sh scripts/ninfer/*.sh; do
     bash -n "$f"
   done
   echo "[check]   通过"
@@ -94,30 +94,34 @@ PY
 }
 
 run_web_js_check() {
-  echo "[check] 3/4 web/index.html 内联 JS 语法检查（node --check）..."
+  echo "[check] 3/4 web/*.html 内联 JS 语法检查（node --check）..."
   if ! command -v node >/dev/null 2>&1; then
-    echo "[check] 错误：未找到 node 命令，无法校验 web/index.html 内联 JavaScript 语法（请先安装 Node.js >= 18）" >&2
+    echo "[check] 错误：未找到 node 命令，无法校验 web/*.html 内联 JavaScript 语法（请先安装 Node.js >= 18）" >&2
     exit 1
   fi
   python3 -B - <<'PY'
 import pathlib, re, subprocess, tempfile
 
-html = pathlib.Path("web/index.html").read_text(encoding="utf-8")
-blocks = re.findall(r"<script[^>]*>(.*?)</script>", html, flags=re.S | re.I)
-assert blocks, "No <script> block found in web/index.html"
+html_files = [pathlib.Path("web/index.html"), pathlib.Path("web/maintenance.html")]
 checked = 0
 with tempfile.TemporaryDirectory(prefix="colab-js-check-") as tmpdir:
     tmp_root = pathlib.Path(tmpdir)
-    for idx, code in enumerate(blocks, 1):
-        if not code.strip():
+    for html_path in html_files:
+        if not html_path.is_file():
             continue
-        tmp = tmp_root / f"script_{idx}.js"
-        tmp.write_text(code, encoding="utf-8")
-        res = subprocess.run(["node", "--check", str(tmp)], capture_output=True, text=True)
-        if res.returncode != 0:
-            raise SystemExit(f"JS syntax error in script #{idx}:\n{res.stderr}")
-        checked += 1
-assert checked > 0, "web/index.html 中所有 <script> 块均为空"
+        html = html_path.read_text(encoding="utf-8")
+        blocks = re.findall(r"<script[^>]*>(.*?)</script>", html, flags=re.S | re.I)
+        assert blocks, f"No <script> block found in {html_path}"
+        for idx, code in enumerate(blocks, 1):
+            if not code.strip():
+                continue
+            tmp = tmp_root / f"{html_path.stem}_script_{idx}.js"
+            tmp.write_text(code, encoding="utf-8")
+            res = subprocess.run(["node", "--check", str(tmp)], capture_output=True, text=True)
+            if res.returncode != 0:
+                raise SystemExit(f"JS syntax error in {html_path} script #{idx}:\n{res.stderr}")
+            checked += 1
+assert checked > 0, "web/*.html 中所有 <script> 块均为空"
 print(f"[check]   通过（已校验 {checked} 个内联 <script> 块）")
 PY
 }

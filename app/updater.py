@@ -38,6 +38,47 @@ MAX_EXTRACTED_BYTES = 64 * 1024 * 1024
 MAX_TAR_MEMBERS = 600
 MAX_BACKUP_KEEP = 2
 
+DEPLOYING_STATE_FILENAME = ".deploying.json"
+DEFAULT_DEPLOYING_TTL_SEC = 180
+MIN_DEPLOYING_TTL_SEC = 15
+MAX_DEPLOYING_TTL_SEC = 900
+VALID_DEPLOYING_STAGES = frozenset({
+    "starting",
+    "downloading",
+    "extracting",
+    "verifying",
+    "applying",
+    "building",
+    "restarting",
+    "resuming_keepalive",
+})
+VALID_DEPLOYING_SOURCES = frozenset({"hot_update", "docker_deploy", "manual"})
+
+_DEPLOY_BEARER_RE = re.compile(r"\b(Bearer)\s+[^\s\"',}]+", re.I)
+_DEPLOY_SK_RE = re.compile(r"\bsk-[A-Za-z0-9_-]{8,}\b")
+_DEPLOY_HF_RE = re.compile(r"hf_[A-Za-z0-9]{10,}")
+_DEPLOY_GH_RE = re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{10,}|github_pat_[A-Za-z0-9_]{20,})\b")
+_DEPLOY_GOOGLE_RE = re.compile(r"ya29\.[A-Za-z0-9._-]{8,}")
+_DEPLOY_URL_CRED_RE = re.compile(r"(https?://)([^/\s:@]+):([^/\s@]+)@", re.I)
+_DEPLOY_KV_SECRET_RE = re.compile(
+    r"([\"']?(?:api[_-]?key|token|authorization|secret|password|passwd|access_token|refresh_token|client_secret|frp_token)[\"']?(?:\s*[:=]\s*|\s+)[\"']?)[^\s\"',}&]+",
+    re.I,
+)
+
+
+def _redact_deploying_message(text):
+    """对落盘至 .deploying.json 与 0644 公开维护镜像文件的提示文案做凭据脱敏。"""
+    if not text:
+        return ""
+    s = str(text)
+    s = _DEPLOY_URL_CRED_RE.sub(r"\1***:***@", s)
+    s = _DEPLOY_BEARER_RE.sub(r"\1 ***", s)
+    s = _DEPLOY_SK_RE.sub("sk-***", s)
+    s = _DEPLOY_HF_RE.sub("hf_***", s)
+    s = _DEPLOY_GH_RE.sub("gh_***", s)
+    s = _DEPLOY_GOOGLE_RE.sub("ya29.***", s)
+    return _DEPLOY_KV_SECRET_RE.sub(r"\1***", s).strip()
+
 ALLOWED_DOWNLOAD_HOSTS = frozenset({
     "api.github.com",
     "github.com",
@@ -104,6 +145,196 @@ class _SafeGitHubRedirectHandler(urllib.request.HTTPRedirectHandler):
 
 def _now_str():
     return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+
+def get_deploying_state_path(private_dir):
+    return Path(private_dir) / DEPLOYING_STATE_FILENAME
+
+
+def _get_maintenance_mirror_path():
+    raw = (os.environ.get("COLAB_MAINTENANCE_MIRROR_FILE") or "").strip()
+    if not raw or "\x00" in raw:
+        return None
+    try:
+        return Path(raw).expanduser()
+    except Exception:
+        return None
+
+
+def _atomic_write_json_file(target_path, payload, mode=0o600):
+    target_path = Path(target_path)
+    target_path.parent.mkdir(parents=True, exist_ok=True)
+    if mode == 0o600:
+        try:
+            os.chmod(str(target_path.parent), 0o700)
+        except OSError:
+            pass
+    tmp_path = target_path.parent / f".{target_path.name}.tmp.{os.getpid()}.{threading.get_ident()}"
+    data = json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
+    fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(str(tmp_path), mode)
+        tmp_path.replace(target_path)
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def _sync_maintenance_mirror(payload):
+    mirror = _get_maintenance_mirror_path()
+    if mirror is None:
+        return
+    try:
+        if payload is None:
+            mirror.unlink(missing_ok=True)
+        else:
+            _atomic_write_json_file(mirror, payload, mode=0o644)
+    except OSError:
+        pass
+
+
+def _empty_deploying_state():
+    return {
+        "active": False,
+        "stage": "",
+        "source": "",
+        "from_version": "",
+        "target_version": "",
+        "message": "",
+        "started_at": 0,
+        "updated_at": 0,
+        "elapsed_sec": 0,
+        "ttl_sec": 0,
+    }
+
+
+def read_deploying_state(private_dir, now_ts=None):
+    """读取并校验 private/.deploying.json 更新维护状态；损坏或超 TTL 自动清理并返回非活跃态。"""
+    p = get_deploying_state_path(private_dir)
+    if not p.is_file():
+        return _empty_deploying_state()
+    now = int(time.time()) if now_ts is None else int(now_ts)
+    try:
+        raw = json.loads(p.read_text(encoding="utf-8"))
+    except OSError:
+        return _empty_deploying_state()
+    except (json.JSONDecodeError, ValueError):
+        clear_deploying_state(private_dir)
+        return _empty_deploying_state()
+    if not isinstance(raw, dict) or raw.get("active") is not True:
+        clear_deploying_state(private_dir)
+        return _empty_deploying_state()
+    try:
+        ttl = int(raw.get("ttl_sec") or DEFAULT_DEPLOYING_TTL_SEC)
+    except (TypeError, ValueError):
+        ttl = DEFAULT_DEPLOYING_TTL_SEC
+    ttl = max(MIN_DEPLOYING_TTL_SEC, min(ttl, MAX_DEPLOYING_TTL_SEC))
+    try:
+        started_at = int(raw.get("started_at") or 0)
+    except (TypeError, ValueError):
+        started_at = 0
+    try:
+        updated_at = int(raw.get("updated_at") or started_at or 0)
+    except (TypeError, ValueError):
+        updated_at = started_at
+    if started_at <= 0:
+        started_at = updated_at
+    if (
+        updated_at <= 0
+        or updated_at > now + 60
+        or (now - updated_at) > ttl
+        or (started_at > 0 and (now - started_at) > max(ttl * 2, 600))
+    ):
+        clear_deploying_state(private_dir)
+        return _empty_deploying_state()
+    stage = str(raw.get("stage") or "starting").strip().lower()
+    if stage not in VALID_DEPLOYING_STAGES:
+        stage = "restarting"
+    source = str(raw.get("source") or "hot_update").strip().lower()
+    if source not in VALID_DEPLOYING_SOURCES:
+        source = "hot_update"
+    return {
+        "active": True,
+        "stage": stage,
+        "source": source,
+        "from_version": str(raw.get("from_version") or "").strip()[:32],
+        "target_version": str(raw.get("target_version") or "").strip()[:32],
+        "message": _redact_deploying_message(raw.get("message") or "")[:240],
+        "started_at": started_at,
+        "updated_at": updated_at,
+        "elapsed_sec": max(0, now - started_at),
+        "ttl_sec": ttl,
+    }
+
+
+def write_deploying_state(
+    private_dir,
+    *,
+    stage,
+    source="hot_update",
+    from_version="",
+    target_version="",
+    message="",
+    ttl_sec=DEFAULT_DEPLOYING_TTL_SEC,
+    started_at=None,
+):
+    """原子落盘脱敏更新中标记（0600），供热更新与宿主机 Docker 发布共享。"""
+    now = int(time.time())
+    eff_stage = str(stage or "starting").strip().lower()
+    if eff_stage not in VALID_DEPLOYING_STAGES:
+        eff_stage = "starting"
+    eff_source = str(source or "hot_update").strip().lower()
+    if eff_source not in VALID_DEPLOYING_SOURCES:
+        eff_source = "hot_update"
+    try:
+        eff_ttl = max(MIN_DEPLOYING_TTL_SEC, min(int(ttl_sec), MAX_DEPLOYING_TTL_SEC))
+    except (TypeError, ValueError):
+        eff_ttl = DEFAULT_DEPLOYING_TTL_SEC
+    eff_started = 0
+    if started_at is not None:
+        try:
+            eff_started = int(started_at)
+        except (TypeError, ValueError):
+            eff_started = 0
+    if eff_started <= 0:
+        prev = read_deploying_state(private_dir, now_ts=now)
+        if prev.get("active") and prev.get("source") == eff_source and prev.get("started_at", 0) > 0:
+            eff_started = int(prev["started_at"])
+        else:
+            eff_started = now
+    payload = {
+        "active": True,
+        "stage": eff_stage,
+        "source": eff_source,
+        "from_version": str(from_version or "").strip()[:32],
+        "target_version": str(target_version or "").strip()[:32],
+        "message": _redact_deploying_message(message)[:240],
+        "started_at": eff_started,
+        "updated_at": now,
+        "ttl_sec": eff_ttl,
+    }
+    try:
+        _atomic_write_json_file(get_deploying_state_path(private_dir), payload, mode=0o600)
+        _sync_maintenance_mirror(payload)
+    except OSError:
+        pass
+    return payload
+
+
+def clear_deploying_state(private_dir):
+    """清理更新中标记与宿主机镜像文件。"""
+    try:
+        get_deploying_state_path(private_dir).unlink(missing_ok=True)
+    except OSError:
+        pass
+    _sync_maintenance_mirror(None)
 
 
 def get_update_repo():
@@ -776,8 +1007,32 @@ class UpdateManager:
         return self.get_snapshot(auto_update_enabled=auto_update_enabled, check_interval_sec=eff_interval)
 
     def _set_apply_state(self, **kwargs):
+        now_ep = int(time.time())
         with self._lock:
             self._apply_state.update(kwargs)
+            if self._apply_state.get("in_progress") or str(self._apply_state.get("stage") or "") == "restarting":
+                if not int(self._apply_state.get("started_at") or 0):
+                    self._apply_state["started_at"] = now_ep
+                self._apply_state["updated_at_epoch"] = now_ep
+            else:
+                self._apply_state["started_at"] = 0
+                self._apply_state["updated_at_epoch"] = 0
+            snap = dict(self._apply_state)
+        in_prog = bool(snap.get("in_progress"))
+        stage = str(snap.get("stage") or "").strip().lower()
+        if in_prog or stage == "restarting":
+            write_deploying_state(
+                self.private_dir,
+                stage=stage or "starting",
+                source="hot_update",
+                from_version=self.current_version,
+                target_version=str(snap.get("target_version") or "").strip(),
+                message=str(snap.get("message") or "").strip(),
+                ttl_sec=DEFAULT_DEPLOYING_TTL_SEC,
+                started_at=int(snap.get("started_at") or now_ep),
+            )
+        elif stage in ("failed", "requires_rebuild", "done", "idle"):
+            clear_deploying_state(self.private_dir)
 
     def _run_apply_job(self, repo, target_tag, target_version, tarball_url, upgrade_cmd):
         tmp_dir = Path(tempfile.mkdtemp(prefix="colab-console-update-"))
@@ -908,6 +1163,7 @@ class UpdateManager:
                 return False, 400, f"当前已是最新版本（v{self.current_version}），无需更新", self.get_snapshot(auto_update_enabled=auto_update_enabled)
             if not tarball_url or not is_trusted_download_url(tarball_url, repo):
                 return False, 400, "远端版本缺少受信任的官方下载归档地址", self.get_snapshot(auto_update_enabled=auto_update_enabled)
+            now_ep = int(time.time())
             self._apply_state.update({
                 "in_progress": True,
                 "stage": "starting",
@@ -915,8 +1171,19 @@ class UpdateManager:
                 "target_version": target_version,
                 "requires_rebuild": False,
                 "upgrade_cmd": runtime["upgrade_cmd"],
+                "started_at": now_ep,
+                "updated_at_epoch": now_ep,
                 "error": "",
             })
+        write_deploying_state(
+            self.private_dir,
+            stage="starting",
+            source="hot_update",
+            from_version=self.current_version,
+            target_version=target_version,
+            message=f"准备更新至 v{target_version}…",
+            ttl_sec=DEFAULT_DEPLOYING_TTL_SEC,
+        )
 
         if async_run:
             threading.Thread(

@@ -8,6 +8,7 @@ import ast
 import builtins
 import pathlib
 import re
+import symtable
 import sys
 import unittest
 
@@ -46,6 +47,7 @@ PRIVATE_DIR_AWARE_FILES = (
     "app/timing_history.py",
     "app/token_usage.py",
     "scripts/dev-local.sh",
+    "scripts/deploy-update.sh",
     "scripts/ninfer/daily-window.sh",
     "scripts/ninfer/deploy-unified.sh",
     "scripts/ninfer/acquire-gpu.sh",
@@ -159,6 +161,59 @@ def find_disallowed_imports(source_text, rel_path, local_mods=None):
             if top not in stdlib and top not in mods and top not in allowed_ext:
                 disallowed.add(top)
     return sorted(disallowed)
+
+
+def find_undefined_names(source_text, rel_path="<memory>"):
+    """基于 Python 标准库 symtable 的全作用域未定义名称检查（精确覆盖推导式、lambda、嵌套类/函数与 global/nonlocal）。"""
+    builtin_names = set(dir(builtins)) | {
+        "__file__",
+        "__name__",
+        "__doc__",
+        "__package__",
+        "__spec__",
+        "__builtins__",
+        "__cached__",
+        "__loader__",
+        "__annotations__",
+        "__conditional_annotations__",
+        "__class__",
+        "__classdict__",
+        "__debug__",
+    }
+    root_tbl = symtable.symtable(source_text, rel_path, "exec")
+
+    module_defined = set(builtin_names)
+    for sym in root_tbl.get_symbols():
+        if sym.is_assigned() or sym.is_imported() or sym.is_namespace():
+            module_defined.add(sym.get_name())
+
+    def _collect_global_assigns(tbl):
+        for child in tbl.get_children():
+            for sym in child.get_symbols():
+                if sym.is_declared_global() and (sym.is_assigned() or sym.is_imported()):
+                    module_defined.add(sym.get_name())
+            _collect_global_assigns(child)
+
+    _collect_global_assigns(root_tbl)
+    findings = []
+
+    def _walk(tbl):
+        scope_name = tbl.get_name()
+        for sym in tbl.get_symbols():
+            name = sym.get_name()
+            if name in module_defined or (name.startswith("__") and name.endswith("__")):
+                continue
+            if not sym.is_referenced():
+                continue
+            if sym.is_parameter() or sym.is_local() or sym.is_free() or sym.is_imported() or sym.is_assigned() or sym.is_namespace():
+                continue
+            if sym.is_global():
+                findings.append((tbl.get_lineno(), scope_name, name))
+        for child in tbl.get_children():
+            _walk(child)
+
+    _walk(root_tbl)
+    return findings
 
 
 def find_remote_rclone_violations(text):
@@ -588,18 +643,19 @@ class DevContractsGuardTest(unittest.TestCase):
         )
 
     def test_web_index_has_zero_external_cdn_assets(self):
-        """契约 2.1：web/index.html 必须保持单文件零外部 CDN JS/CSS 依赖。"""
-        html = (ROOT / "web" / "index.html").read_text(encoding="utf-8")
-        hits = find_external_web_assets(html)
-        self.assertEqual(
-            hits,
-            [],
-            msg=(
-                f"web/index.html 检测到外部 http(s) 或 // 脚本/样式引用：{hits}。\n"
-                "修复建议：本项目前端坚持零构建链、零外链单文件原则，请移除外部 CDN 引用，"
-                "详见 docs/dev-contracts.md 第 2.1 节。"
-            ),
-        )
+        """契约 2.1：web/index.html 与 web/maintenance.html 必须保持单文件零外部 CDN JS/CSS 依赖。"""
+        for rel in ("web/index.html", "web/maintenance.html"):
+            html = (ROOT / rel).read_text(encoding="utf-8")
+            hits = find_external_web_assets(html)
+            self.assertEqual(
+                hits,
+                [],
+                msg=(
+                    f"{rel} 检测到外部 http(s) 或 // 脚本/样式引用：{hits}。\n"
+                    "修复建议：本项目前端坚持零构建链、零外链单文件原则，请移除外部 CDN 引用，"
+                    "详见 docs/dev-contracts.md 第 2.1 节。"
+                ),
+            )
 
     def test_app_version_matches_latest_changelog_entry(self):
         """契约 9.2：app/server.py 的 APP_VERSION 必须与 CHANGELOG.md 顶部版本号同步。"""
@@ -641,8 +697,10 @@ class DevContractsGuardTest(unittest.TestCase):
         scan_files = [
             *(ROOT / "app").glob("*.py"),
             ROOT / "web" / "index.html",
+            ROOT / "web" / "maintenance.html",
             ROOT / "colab.sh",
             ROOT / "scripts" / "dev-local.sh",
+            ROOT / "scripts" / "deploy-update.sh",
             ROOT / "scripts" / "check.sh",
             *(ROOT / "scripts" / "ninfer").glob("*.py"),
             *(ROOT / "scripts" / "ninfer").glob("*.sh"),
@@ -714,6 +772,24 @@ class DevContractsGuardTest(unittest.TestCase):
             ),
         )
 
+    def test_python_sources_have_no_undefined_names(self):
+        """契约 10：app/*.py 与 scripts/ninfer/*.py 全作用域 symtable 校验（精确拦截推导式/lambda/嵌套闭包 NameError）。"""
+        offenders = {}
+        for folder in (ROOT / "app", ROOT / "scripts" / "ninfer"):
+            for path in sorted(folder.glob("*.py")):
+                rel = path.relative_to(ROOT).as_posix()
+                hits = find_undefined_names(path.read_text(encoding="utf-8"), rel)
+                if hits:
+                    offenders[rel] = hits
+        self.assertEqual(
+            offenders,
+            {},
+            msg=(
+                f"检测到未定义变量引用（运行期触发 NameError）：{offenders}。\n"
+                "修复建议：修正变量/函数名拼写或补齐作用域绑定。"
+            ),
+        )
+
 
 class ContractGuardSelfTest(unittest.TestCase):
     """反例自检：验证各项契约守卫在面对真实违规样本时确实能够报错拦截，杜绝空壳守卫。"""
@@ -758,7 +834,7 @@ class ContractGuardSelfTest(unittest.TestCase):
             ["docs/no-such-file.md", "docs/dev-contracts.md#does-not-exist"],
         )
 
-        # 6. 反例：未定义变量/函数（复现 v6.9.0 session_name 与 parse_meta 故障）必被拦截，合法属性 setter/闭包不误报
+        # 6. 反例：未定义变量/函数（复现 v6.9.0 session_name 与 parse_meta 故障）必被 AST 与 symtable 双守卫拦截，合法属性 setter/闭包/global 不误报
         bad_py = (
             "def parse_keepalive_info(active_sess):\n"
             "    return sync_fn(session_name)\n"
@@ -778,6 +854,14 @@ class ContractGuardSelfTest(unittest.TestCase):
             find_undefined_names_in_python(bad_py, "bad_sample.py"),
             [(2, "parse_keepalive_info", "session_name"), (4, "_resolve_round", "parse_meta")],
         )
+        self.assertEqual(
+            find_undefined_names("def f(active_sess):\n    return session_name\n", "sample.py"),
+            [(1, "f", "session_name")],
+        )
+        self.assertTrue(find_undefined_names("def f(items):\n    a = [x for x in items]\n    return x\n", "sample.py"))
+        self.assertTrue(find_undefined_names("def f():\n    g = lambda sess: sess\n    return sess\n", "sample.py"))
+        self.assertTrue(find_undefined_names("def f():\n    if True:\n        def inner(sess): return sess\n    return sess\n", "sample.py"))
+        self.assertEqual(find_undefined_names("def a():\n    global _G\n    _G = 1\ndef b():\n    return _G\n", "sample.py"), [])
 
 
 if __name__ == "__main__":

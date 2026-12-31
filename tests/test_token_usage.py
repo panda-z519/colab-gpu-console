@@ -706,6 +706,71 @@ class TokenUsageEndToEndTest(unittest.TestCase):
             finally:
                 server.stop_unified_gateway()
 
+    def test_round_context_no_name_error_and_keepalive_log_strips_usage_b64(self):
+        """回归：_resolve_usage_round_context 正确计算本轮 CU；保活详情与人读日志剥离原始 usage_b64 长串。"""
+        snap = {
+            "boot_id": "boot-strip-001",
+            "requests": 2,
+            "errors": 0,
+            "input_tokens": 1000,
+            "cache_read_tokens": 800,
+            "cache_creation_tokens": 0,
+            "output_tokens": 120,
+            "reasoning_tokens": 20,
+            "cache_hit_requests": 2,
+            "fallback_retries": 0,
+            "by_model": {
+                "qwen4-35b-a3b-uncensored": {
+                    "requests": 2,
+                    "errors": 0,
+                    "input_tokens": 1000,
+                    "cache_read_tokens": 800,
+                    "cache_creation_tokens": 0,
+                    "output_tokens": 120,
+                    "reasoning_tokens": 20,
+                    "cache_hit_requests": 2,
+                    "fallback_retries": 0,
+                }
+            },
+        }
+        tok = base64.urlsafe_b64encode(json.dumps(snap, separators=(",", ":")).encode("utf-8")).decode("ascii")
+        raw_line = f"ALIVE 2026-12-31 19:24:37 第 1 次双保险真保活在线（mode=dual kernel=OK torch=off free=1.0G health=200 uptime=1234 rtt=13ms usage_b64={tok}）"
+        ka_file = self.private_dir / "keepalive-g4-ninfer.status"
+        ka_file.write_text(raw_line + "\n", encoding="utf-8")
+        meta_file = self.private_dir / "daily-window.meta"
+        now_ts = int(time.time())
+        meta_file.write_text(
+            f"RUN_STARTED_AT={now_ts - 3600}\nONLINE_SINCE={now_ts - 1800}\nSTART_BALANCE=100.0\n",
+            encoding="utf-8",
+        )
+        with mock.patch.object(server, "PRIVATE_DIR", self.private_dir), \
+             mock.patch.object(server, "LOG_DIR", self.private_dir / "logs"), \
+             mock.patch.object(server, "META_FILE", meta_file), \
+             mock.patch.object(server, "ACTIVE_PLAN_FILE", self.private_dir / "active-deploy-plan.json"), \
+             mock.patch.object(server, "PID_FILE", self.private_dir / "daily-window.pid"), \
+             mock.patch.object(server, "_REMOTE_USAGE_SEEN_B64", {}), \
+             mock.patch.object(server, "is_keepalive_running", return_value=True), \
+             mock.patch.object(server, "get_running_process", return_value=(99999, False)), \
+             mock.patch.object(server, "get_colab_usage", return_value={"known": True, "balance": 95.5, "rate": 2.0}):
+            info = server.parse_keepalive_info("g4-ninfer", 99999, {}, account_id="default")
+            self.assertEqual(info["status"], "ONLINE")
+            self.assertEqual(info["remote_health"], "200")
+            self.assertNotIn("usage_b64=", info["detail"])
+            self.assertIn("health=200", info["detail"])
+
+            human_line = server.humanize_log_text(raw_line)
+            self.assertNotIn("usage_b64=", human_line)
+            self.assertIn("rtt=13ms", human_line)
+
+            sm = token_usage.query_usage_summary(range_key="all", db_path=self.db_path)
+            self.assertEqual(sm["totals"]["requests"], 2)
+            self.assertEqual(sm["totals"]["cache_read_tokens"], 800)
+
+            dummy_handler = object.__new__(server.ConsoleHandler)
+            _rids, round_cu = dummy_handler._resolve_usage_round_context("round")
+            self.assertIsNotNone(round_cu)
+            self.assertAlmostEqual(float(round_cu), 4.5, places=2)
+
     def test_analytics_granularity_percentiles_heatmap_and_log_query(self):
         """验证小时/日双粒度趋势、P50/P95 分位数、缓存节省估算、84 天热力图、低命中告警与日志搜索/过滤/排序。"""
         now = int(time.time())

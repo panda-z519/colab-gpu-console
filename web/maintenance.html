@@ -1,0 +1,266 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Colab 算力驾驶舱 · 正在更新切换</title>
+<style>
+  :root {
+    --bg: #f6f8fb;
+    --card: #ffffff;
+    --border: rgba(15, 23, 42, 0.1);
+    --text: #0f172a;
+    --muted: #64748b;
+    --accent: #2563eb;
+    --accent-soft: rgba(37, 99, 235, 0.12);
+    --warn: #d97706;
+    --warn-soft: rgba(217, 119, 6, 0.14);
+    --danger: #dc2626;
+    --danger-soft: rgba(220, 38, 38, 0.12);
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #0b1120;
+      --card: #111827;
+      --border: rgba(148, 163, 184, 0.18);
+      --text: #f8fafc;
+      --muted: #94a3b8;
+      --accent: #3b82f6;
+      --accent-soft: rgba(59, 130, 246, 0.16);
+      --warn: #f59e0b;
+      --warn-soft: rgba(245, 158, 11, 0.16);
+      --danger: #f87171;
+      --danger-soft: rgba(248, 113, 113, 0.16);
+    }
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    min-height: 100vh;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 24px;
+    background: var(--bg);
+    color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Microsoft YaHei", sans-serif;
+  }
+  .box {
+    width: 100%;
+    max-width: 520px;
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: 18px;
+    padding: 28px 26px;
+    box-shadow: 0 18px 40px rgba(15, 23, 42, 0.08);
+  }
+  .pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    padding: 5px 12px;
+    border-radius: 999px;
+    font-size: 12px;
+    font-weight: 600;
+    background: var(--accent-soft);
+    color: var(--accent);
+  }
+  .pill.is-danger {
+    background: var(--danger-soft);
+    color: var(--danger);
+  }
+  .dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: currentColor;
+    animation: pulse 1.4s ease-in-out infinite;
+  }
+  @keyframes pulse {
+    0%, 100% { opacity: 1; transform: scale(1); }
+    50% { opacity: 0.35; transform: scale(0.8); }
+  }
+  h1 {
+    margin: 14px 0 8px;
+    font-size: 20px;
+    line-height: 1.35;
+  }
+  p {
+    margin: 0 0 16px;
+    font-size: 14px;
+    line-height: 1.6;
+    color: var(--muted);
+  }
+  .meta {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 10px 18px;
+    padding: 12px 14px;
+    border-radius: 12px;
+    border: 1px solid var(--border);
+    font-size: 13px;
+    color: var(--muted);
+    margin-bottom: 18px;
+  }
+  .meta strong { color: var(--text); font-weight: 600; }
+  .actions {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+  }
+  .btn {
+    appearance: none;
+    border: 1px solid var(--border);
+    background: var(--accent);
+    color: #fff;
+    font-size: 13px;
+    font-weight: 600;
+    padding: 8px 16px;
+    border-radius: 10px;
+    cursor: pointer;
+  }
+  .hint {
+    font-size: 12px;
+    color: var(--muted);
+  }
+</style>
+</head>
+<body>
+  <main class="box" role="status" aria-live="polite">
+    <div class="pill" id="statusPill"><span class="dot"></span><span id="pillText">正在检测服务状态</span></div>
+    <h1 id="titleEl">控制台正在切换服务…</h1>
+    <p id="descEl">正在确认当前是否处于版本更新切换窗口；云端已在线 GPU 与推理服务不受控制台重启影响。</p>
+    <div class="meta" id="metaBox">
+      <span>当前阶段：<strong id="stageVal">检测中</strong></span>
+      <span>目标版本：<strong id="verVal">--</strong></span>
+      <span>已等待：<strong id="elapsedVal">0s</strong></span>
+    </div>
+    <div class="actions">
+      <span class="hint" id="hintEl">每 1.5 秒自动探测 /healthz，就绪后自动跳回</span>
+      <button type="button" class="btn" id="btnRetry">立即重试</button>
+    </div>
+  </main>
+<script>
+(function () {
+  var startedMs = Date.now();
+  var stageMap = {
+    starting: "准备更新",
+    downloading: "下载更新包",
+    extracting: "安全解压校验",
+    verifying: "语法预检",
+    applying: "原子替换代码",
+    building: "构建新镜像",
+    restarting: "平滑切换容器",
+    resuming_keepalive: "恢复云端保活"
+  };
+  var pillEl = document.getElementById("statusPill");
+  var pillText = document.getElementById("pillText");
+  var titleEl = document.getElementById("titleEl");
+  var descEl = document.getElementById("descEl");
+  var stageVal = document.getElementById("stageVal");
+  var verVal = document.getElementById("verVal");
+  var elapsedVal = document.getElementById("elapsedVal");
+  var hintEl = document.getElementById("hintEl");
+  var btnRetry = document.getElementById("btnRetry");
+  var inMaintenance = false;
+  var healthSaysUpdating = false;
+
+  function renderMaintenance(raw) {
+    if (!raw || raw.active !== true) {
+      inMaintenance = false;
+      pillEl.className = "pill is-danger";
+      pillText.textContent = "后端暂不可达";
+      titleEl.textContent = "暂时无法连接控制台服务";
+      descEl.textContent = "未检测到进行中的版本更新任务，可能是容器异常停止或反向代理暂不可达；页面仍在自动重连。";
+      stageVal.textContent = "未在更新中";
+      verVal.textContent = "--";
+      return;
+    }
+    var ttlSec = Math.min(Math.max(Number(raw.ttl_sec || 180), 15), 900);
+    var updAt = Number(raw.updated_at || raw.started_at || 0);
+    var nowSec = Math.floor(Date.now() / 1000);
+    if (updAt <= 0 || updAt > (nowSec + 60) || (nowSec - updAt) > ttlSec) {
+      renderMaintenance(null);
+      return;
+    }
+    inMaintenance = true;
+    var st = String(raw.stage || "restarting");
+    var src = raw.source === "docker_deploy" ? "镜像固化发布" : "在线热更新";
+    var ver = String(raw.target_version || "").trim();
+    pillEl.className = "pill";
+    pillText.textContent = "正在更新 · " + src;
+    titleEl.textContent = ver ? ("正在更新至 v" + ver + " · 请稍候") : "正在更新控制台 · 请稍候";
+    descEl.textContent = String(raw.message || "服务正在平滑切换至新版本，完成后将自动跳回主页；云端已在线 GPU 与推理入口保持不受影响。");
+    stageVal.textContent = stageMap[st] || st;
+    verVal.textContent = ver ? ("v" + ver) : "最新版";
+    if (Number(raw.started_at || 0) > 0) {
+      startedMs = Number(raw.started_at) * 1000;
+    }
+  }
+
+  function loadMaintenanceState() {
+    return fetch("/maintenance-state.json?_t=" + Date.now(), { cache: "no-store" })
+      .then(function (r) { return r.ok ? r.json() : null; })
+      .then(function (data) {
+        if (!data && healthSaysUpdating) return;
+        renderMaintenance(data);
+      })
+      .catch(function () {
+        if (!healthSaysUpdating) renderMaintenance(null);
+      });
+  }
+
+  function buildRecoveryRedirectUrl(currentHref, version, nowMs) {
+    var cleanVer = String(version || "ok").replace(/[^0-9A-Za-z._-]/g, "") || "ok";
+    var stamp = cleanVer + "_" + Number(nowMs || Date.now());
+    try {
+      var u = new URL(String(currentHref || window.location.href));
+      if (u.pathname === "/maintenance.html") {
+        u.pathname = "/";
+      }
+      u.searchParams.set("_upd", stamp);
+      return u.toString();
+    } catch (_) {
+      return "/?_upd=" + encodeURIComponent(stamp);
+    }
+  }
+
+  function probeHealth() {
+    var sec = Math.max(0, Math.floor((Date.now() - startedMs) / 1000));
+    elapsedVal.textContent = sec + "s";
+    fetch("/healthz?_t=" + Date.now(), { cache: "no-store" })
+      .then(function (r) { return r.ok ? r.json() : null; })
+      .then(function (d) {
+        if (!d || d.ok !== true) {
+          healthSaysUpdating = false;
+          return;
+        }
+        if (d.updating === true && d.maintenance && d.maintenance.active) {
+          healthSaysUpdating = true;
+          renderMaintenance(d.maintenance);
+          return;
+        }
+        healthSaysUpdating = false;
+        hintEl.textContent = "服务已就绪（v" + (d.version || "") + "），正在跳转…";
+        setTimeout(function () {
+          window.location.replace(buildRecoveryRedirectUrl(window.location.href, d.version || "ok", Date.now()));
+        }, 500);
+      })
+      .catch(function () {
+        healthSaysUpdating = false;
+        if (!inMaintenance) loadMaintenanceState();
+      });
+  }
+
+  btnRetry.addEventListener("click", function () {
+    loadMaintenanceState().finally(probeHealth);
+  });
+
+  loadMaintenanceState().finally(probeHealth);
+  setInterval(probeHealth, 1500);
+  setInterval(loadMaintenanceState, 4000);
+})();
+</script>
+</body>
+</html>

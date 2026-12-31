@@ -5896,6 +5896,9 @@ main.container {
 .cmd.state-warn {
   border-color: var(--warn-border);
 }
+.cmd.state-updating {
+  border-color: var(--accent);
+}
 .cmd-top {
   display: flex;
   gap: 20px;
@@ -13705,6 +13708,9 @@ const App = {
   staleHtmlWarned: false,
   updateReloadPending: false,
   updateInfo: null,
+  maintenance: null,
+  lastMaintenanceActiveAt: 0,
+  lastMaintenanceSnapshot: null,
   updatePollTimer: 0,
   updateRestartWatchTimer: 0,
   endpoint: {
@@ -13970,6 +13976,147 @@ function dismissMilestone() {
 }
 
 /* ===== 底部悬浮灵动状态岛（无全屏遮罩：部署中常驻收起胶囊，上线自动展开，异常亮红展开） ===== */
+function resolveEffectiveMaintenance(appState, nowMs) {
+  const st = appState || App;
+  const now = Number(nowMs || Date.now());
+  const empty = {
+    active: false,
+    stage: "",
+    source: "",
+    fromVersion: "",
+    targetVersion: "",
+    message: "",
+    startedAt: 0,
+    elapsedSec: 0,
+    ttlSec: 0,
+    keepaliveRecovering: false,
+    reconnecting: false,
+  };
+  const kaStatus = String(st?.keepalive?.status || "");
+  const kaRunning = Boolean(st?.keepalive?.process_running);
+  const kaElapsed = Number(st?.keepalive?.elapsed_seconds || 0);
+  const kaStartingGrace = Boolean(kaStatus === "STARTING" && kaRunning && kaElapsed <= 45);
+  const maint = st?.maintenance && typeof st.maintenance === "object" ? st.maintenance : null;
+  const kaRec = Boolean(maint?.keepalive_recovering || kaStartingGrace);
+
+  if (st?.online && maint && maint.active) {
+    return {
+      active: true,
+      stage: String(maint.stage || "starting"),
+      source: String(maint.source || "hot_update"),
+      fromVersion: String(maint.from_version || st?.version || ""),
+      targetVersion: String(maint.target_version || ""),
+      message: String(maint.message || ""),
+      startedAt: Number(maint.started_at || 0),
+      elapsedSec: Math.max(0, Number(maint.elapsed_sec || 0)),
+      ttlSec: Number(maint.ttl_sec || 180),
+      keepaliveRecovering: kaRec,
+      reconnecting: Boolean(maint.stage === "restarting"),
+    };
+  }
+  const applySt = st?.updateInfo?.apply_state && typeof st.updateInfo.apply_state === "object"
+    ? st.updateInfo.apply_state
+    : null;
+  if (st?.online && applySt && (applySt.in_progress || applySt.stage === "restarting")) {
+    return {
+      active: true,
+      stage: String(applySt.stage || "starting"),
+      source: "hot_update",
+      fromVersion: String(st?.version || ""),
+      targetVersion: String(applySt.target_version || ""),
+      message: String(applySt.message || ""),
+      startedAt: 0,
+      elapsedSec: 0,
+      ttlSec: 180,
+      keepaliveRecovering: kaRec,
+      reconnecting: Boolean(applySt.stage === "restarting"),
+    };
+  }
+  if (st?.updateReloadPending || st?.updateRestartWatchTimer) {
+    const prev = st?.lastMaintenanceSnapshot || {};
+    return {
+      active: true,
+      stage: String(prev.stage || "restarting"),
+      source: String(prev.source || "hot_update"),
+      fromVersion: String(prev.from_version || st?.version || ""),
+      targetVersion: String(prev.target_version || ""),
+      message: String(prev.message || "正在等待新版本服务恢复并自动重连…"),
+      startedAt: Number(prev.started_at || 0),
+      elapsedSec: st?.lastMaintenanceActiveAt ? Math.max(0, Math.floor((now - Number(st.lastMaintenanceActiveAt)) / 1000)) : 0,
+      ttlSec: Number(prev.ttl_sec || 180),
+      keepaliveRecovering: kaRec,
+      reconnecting: true,
+    };
+  }
+  if (!st?.online && st?.lastMaintenanceSnapshot && Number(st?.lastMaintenanceActiveAt || 0) > 0) {
+    const prev = st.lastMaintenanceSnapshot;
+    const ttlMs = Math.min(Math.max(Number(prev.ttl_sec || 180) * 1000, 30000), 180000);
+    const deltaMs = now - Number(st.lastMaintenanceActiveAt);
+    if (deltaMs >= 0 && deltaMs <= ttlMs) {
+      return {
+        active: true,
+        stage: String(prev.stage || "restarting"),
+        source: String(prev.source || "docker_deploy"),
+        fromVersion: String(prev.from_version || st?.version || ""),
+        targetVersion: String(prev.target_version || ""),
+        message: String(prev.message || "服务正在切换至新版本，自动重连中…"),
+        startedAt: Number(prev.started_at || 0),
+        elapsedSec: Math.max(0, Math.floor(deltaMs / 1000)),
+        ttlSec: Math.round(ttlMs / 1000),
+        keepaliveRecovering: true,
+        reconnecting: true,
+      };
+    }
+  }
+  return { ...empty, keepaliveRecovering: kaRec };
+}
+
+function formatMaintenanceStageCopy(maint, isOffline) {
+  const m = maint || {};
+  const srcLabel = m.source === "docker_deploy" ? "镜像固化发布" : "在线热更新";
+  const verSuffix = m.targetVersion ? ` v${m.targetVersion}` : "";
+  const elapsedTxt = m.elapsedSec > 0 ? ` · 已耗时 ${m.elapsedSec}s` : "";
+  if (isOffline || m.stage === "restarting") {
+    return {
+      pill: "正在切换服务",
+      headline: `正在更新至${verSuffix || "新版本"} · 服务切换重连中…`,
+      sub: `${srcLabel}正在平滑重启控制台，页面将自动检测并刷新；云端已在线 GPU 与推理入口保持不受影响。`,
+      hint: `自动重连中${elapsedTxt}`,
+      btnLabel: "正在切换服务…",
+    };
+  }
+  if (m.stage === "building") {
+    return {
+      pill: "镜像构建中",
+      headline: `正在更新至${verSuffix || "新版本"} · 构建新镜像中…`,
+      sub: m.message || `${srcLabel}正在宿主机拉取代码并构建新镜像，完成后将平滑切换容器；云端 GPU 保持在线。`,
+      hint: `${srcLabel}进行中${elapsedTxt}`,
+      btnLabel: "正在构建更新…",
+    };
+  }
+  if (m.stage === "resuming_keepalive") {
+    return {
+      pill: "恢复保活中",
+      headline: `已切换至${verSuffix || "新版本"} · 正在恢复云端保活心跳…`,
+      sub: m.message || "新版本控制台已上线，正在自动续接云端实例双保险保活，通常 10~20 秒完成。",
+      hint: `保活自动续接中${elapsedTxt}`,
+      btnLabel: "恢复保活中…",
+    };
+  }
+  return {
+    pill: "正在更新",
+    headline: `正在更新至${verSuffix || "新版本"} · ${srcLabel}进行中…`,
+    sub: m.message || `${srcLabel}正在下载校验并准备切换服务，期间暂停写入操作，云端 GPU 保持在线。`,
+    hint: `完成后自动刷新${elapsedTxt}`,
+    btnLabel: "正在更新中…",
+  };
+}
+
+function isOrbKeepaliveRecovering() {
+  const m = resolveEffectiveMaintenance(App, Date.now());
+  return Boolean(m.active || m.keepaliveRecovering);
+}
+
 function isOrbKeepaliveHealthy() {
   const slots = Array.isArray(App.cluster?.slots) ? App.cluster.slots : [];
   const onlineSlots = slots.filter(s => s.state === "online");
@@ -14395,6 +14542,14 @@ function updateStatusOrbContent() {
     stateKind = "ok";
     shortTitle = `${activeCount} 台保活中`;
     fullTitle = `云端已有 ${activeCount} 台实例 · 防回收保活护航中`;
+  } else if (!kaOk && isOrbKeepaliveRecovering()) {
+    const maintOrb = resolveEffectiveMaintenance(App, Date.now());
+    stateKind = "warn";
+    card.classList.add("is-warn");
+    shortTitle = maintOrb.active ? "系统更新中" : "保活恢复中";
+    fullTitle = maintOrb.active
+      ? "控制台正在更新切换 · 云端 GPU 保持在线"
+      : "控制台刚恢复 · 正在建立保活心跳…";
   } else if (!modelOk && !kaOk) {
     stateKind = "danger";
     card.classList.add("is-danger");
@@ -14574,6 +14729,13 @@ function updateStatusOrbContent() {
       kEl.className = "orb-ind-val ok";
       kEl.title = kaBeatShort && kaBeatShort !== "-" ? `最近心跳 ${kaBeatShort}` : "";
       setHtmlIfChanged(kEl, `<span class="pill-dot is-pulsing"></span><span class="orb-ind-txt">保活 ${modeTag} · #${kaCnt}</span>`);
+    } else if (isOrbKeepaliveRecovering()) {
+      const maintKa = resolveEffectiveMaintenance(App, Date.now());
+      kEl.className = "orb-ind-val info";
+      kEl.title = maintKa.active
+        ? "控制台正在版本更新切换，完成后自动续接保活"
+        : "保活进程刚拉起，正在等待首条云端心跳返回（通常 10~20 秒）";
+      setHtmlIfChanged(kEl, `<span class="pill-dot is-pulsing"></span><span class="orb-ind-txt">${maintKa.active ? "更新切换中" : "保活恢复中…"}</span>`);
     } else if (App.running && !App.stopping && (App.pos >= 2 && App.pos <= 4 || Number(App.cluster?.deploying_count || 0) > 0)) {
       kEl.className = "orb-ind-val info";
       kEl.title = "模型正在自动部署，系统将同步拉起并核对双保险保活";
@@ -16242,6 +16404,15 @@ function computeCommandState(fr, env) {
     });
     return res;
   }
+  if (e.updating) {
+    const copy = formatMaintenanceStageCopy(e.maintenance, !e.online);
+    Object.assign(res, {
+      mode: "updating", stateCls: "state-updating", pillCls: "pill accent", pillText: copy.pill, pulse: true,
+      headline: copy.headline, sub: copy.sub, hint: copy.hint,
+      buttons: [{ id: "btnStartMain", label: copy.btnLabel, cls: "btn btn-lg btn-primary", disabled: true, icon: "play", action: "none" }],
+    });
+    return res;
+  }
   if (!e.online) {
     Object.assign(res, {
       mode: "offline", stateCls: "state-danger", pillCls: "pill danger", pillText: "本地服务离线",
@@ -17697,7 +17868,10 @@ function syncTopStatusPills() {
   let colabTxt = "Colab: 检测中";
   let topColabTxt = "检测中";
   let balShort = "CU --";
-  if (!App.online) {
+  const effMaintTop = resolveEffectiveMaintenance(App, Date.now());
+  if (!App.online && effMaintTop.active) {
+    colabCls = "top-pill warn"; colabTxt = "更新切换中"; topColabTxt = "更新切换中"; balShort = "更新中";
+  } else if (!App.online) {
     colabCls = "top-pill err"; colabTxt = "后端离线"; topColabTxt = "后端离线"; balShort = "离线";
   } else if (isMultiAccts) {
     const readyCnt = acctsPool.filter(a => {
@@ -17786,8 +17960,9 @@ function syncTopStatusPills() {
   }
   const iosMobMachinesBadge = document.getElementById("iosMobMachinesBadge");
   if (iosMobMachinesBadge) {
-    const mCls = !App.online ? "err" : (App.running ? "ok" : (App.acquiring ? "accent" : (pf.colabOk ? "ok" : "warn")));
-    const mTxt = !App.online ? "后端离线" : (App.running ? "运行中" : (App.acquiring ? "调度中" : (pf.colabOk ? "已就绪" : "待配置")));
+    const mobUpdating = Boolean(!App.online && resolveEffectiveMaintenance(App, Date.now()).active);
+    const mCls = mobUpdating ? "warn" : (!App.online ? "err" : (App.running ? "ok" : (App.acquiring ? "accent" : (pf.colabOk ? "ok" : "warn"))));
+    const mTxt = mobUpdating ? "更新中" : (!App.online ? "后端离线" : (App.running ? "运行中" : (App.acquiring ? "调度中" : (pf.colabOk ? "已就绪" : "待配置"))));
     setClassIfChanged(iosMobMachinesBadge, `ios-mob-head-badge ${mCls}`);
     setTextIfChanged(iosMobMachinesBadge, mTxt);
   }
@@ -19507,9 +19682,12 @@ function renderCockpit() {
   const fr = computeFleetReadiness();
   const managedNames = Array.isArray(App.managedMachineNames) ? App.managedMachineNames : [];
   const hasManaged = managedNames.length > 0;
+  const effMaintCmd = resolveEffectiveMaintenance(App, Date.now());
   const env = {
     online: Boolean(App.online),
-    loading: Boolean(!App.online && (App.pollTick === 0 || (App.pollTick === 1 && App.syncInFlight))),
+    loading: Boolean(!App.online && !effMaintCmd.active && (App.pollTick === 0 || (App.pollTick === 1 && App.syncInFlight))),
+    updating: Boolean(effMaintCmd.active),
+    maintenance: effMaintCmd,
     extActive: Boolean(App.external?.available && App.external?.active),
     stopping: Boolean(App.stopping),
     stopPending: App.schedulerStatus === "stop_pending",
@@ -19709,6 +19887,14 @@ function renderCockpit() {
       setClassIfChanged(heroKa, "pill accent pill-btn");
       setHtmlIfChanged(heroKa, '<span class="pill-dot is-pulsing"></span>部署护航中');
       heroKa.title = "模型正在自动部署，系统将同步拉起并核对双保险保活（点击可查看保活日志）";
+    }
+  } else if (App.hasMachine && !kaRunning && isOrbKeepaliveRecovering()) {
+    const recTxt = resolveEffectiveMaintenance(App, Date.now()).active ? "系统更新中" : "保活恢复中";
+    if (kaPill) { setClassIfChanged(kaPill, "pill warn"); setTextIfChanged(kaPill, recTxt); }
+    if (heroKa) {
+      setClassIfChanged(heroKa, "pill warn pill-btn");
+      setHtmlIfChanged(heroKa, `<span class="pill-dot is-pulsing"></span>${escapeHtml(recTxt)}`);
+      heroKa.title = "控制台刚完成版本切换，正在自动建立首条云端保活心跳（通常 10~20 秒）";
     }
   } else if (App.hasMachine && !kaRunning) {
     if (kaPill) { setClassIfChanged(kaPill, "pill danger"); setTextIfChanged(kaPill, "保活未运行"); }
@@ -21069,6 +21255,23 @@ async function syncStatus() {
       App.updateInfo = { ...s.update, runtime: s.update.runtime || prevRuntime };
       if (typeof renderUpdateUI === "function") renderUpdateUI();
     }
+    App.maintenance = (s.maintenance && typeof s.maintenance === "object") ? s.maintenance : null;
+    if (App.maintenance && App.maintenance.active) {
+      App.lastMaintenanceSnapshot = { ...App.maintenance };
+      App.lastMaintenanceActiveAt = Date.now();
+      if (App.maintenance.stage === "restarting" && !App.updateRestartWatchTimer && typeof window.watchServerRestartAfterUpdate === "function") {
+        window.watchServerRestartAfterUpdate(
+          App.maintenance.target_version || "",
+          App.maintenance.from_version || App.version,
+          false,
+          App.maintenance.source || "hot_update",
+          true,
+        );
+      }
+    } else if (!(App.updateInfo?.apply_state?.in_progress) && !App.updateRestartWatchTimer && !App.updateReloadPending) {
+      App.lastMaintenanceSnapshot = null;
+      App.lastMaintenanceActiveAt = 0;
+    }
     if (s.endpoint) App.endpoint = resolveDisplayEndpoint(s.endpoint);
 
     // 多通道强感知提醒（冻结横幅 + 清脆提示音 + 页签标题 + 桌面通知）
@@ -21211,6 +21414,15 @@ async function syncStatus() {
       console.error("[syncStatus] 状态同步异常:", err);
     }
     App.online = false;
+    App.maintenance = null;
+    const effM = resolveEffectiveMaintenance(App, Date.now());
+    if (effM.active) {
+      if (!App.updateRestartWatchTimer && typeof window.watchServerRestartAfterUpdate === "function") {
+        window.watchServerRestartAfterUpdate(effM.targetVersion || "", effM.fromVersion || App.version, true, effM.source || "hot_update", true);
+      }
+    } else if (typeof window.probeStaticMaintenanceState === "function") {
+      window.probeStaticMaintenanceState();
+    }
     try {
       renderCockpit();
     } catch (_) {}
@@ -25177,6 +25389,7 @@ document.addEventListener("DOMContentLoaded", () => {
     if (App.updatePollTimer) { clearInterval(App.updatePollTimer); App.updatePollTimer = 0; }
     if (App.updateRestartWatchTimer) { clearInterval(App.updateRestartWatchTimer); App.updateRestartWatchTimer = 0; }
   }
+  window.stopUpdatePolling = stopUpdatePolling;
 
   function evaluateUpdateRestartProbe(healthData, targetVer, prevVer, sawDisconnect, sameVerStreak) {
     const beforeVer = String(prevVer || "").trim();
@@ -25242,13 +25455,49 @@ document.addEventListener("DOMContentLoaded", () => {
     }
   } catch (_) {}
 
-  function watchServerRestartAfterUpdate(targetVer, prevVer, initialSawDisconnect = false) {
+  async function probeStaticMaintenanceState() {
+    if (App._maintProbeInFlight) return;
+    App._maintProbeInFlight = true;
+    try {
+      const resp = await fetch(`/maintenance-state.json?_t=${Date.now()}`, { cache: "no-store" });
+      if (!resp.ok) return;
+      const raw = await resp.json().catch(() => null);
+      if (!raw || raw.active !== true) return;
+      const ttlSec = Math.min(Math.max(Number(raw.ttl_sec || 180), 15), 900);
+      const updAt = Number(raw.updated_at || raw.started_at || 0);
+      const nowSec = Math.floor(Date.now() / 1000);
+      if (updAt <= 0 || updAt > (nowSec + 60) || (nowSec - updAt) > ttlSec) return;
+      App.lastMaintenanceSnapshot = raw;
+      App.lastMaintenanceActiveAt = Date.now();
+      if (!App.updateRestartWatchTimer) {
+        watchServerRestartAfterUpdate(raw.target_version || "", raw.from_version || App.version, true, raw.source || "docker_deploy", true);
+      }
+      renderCockpit();
+    } catch (_) {
+      // 未配置反代维护状态文件时静默跳过，保持正常离线判定
+    } finally {
+      App._maintProbeInFlight = false;
+    }
+  }
+  window.probeStaticMaintenanceState = probeStaticMaintenanceState;
+
+  function watchServerRestartAfterUpdate(targetVer, prevVer, initialSawDisconnect = false, sourceKind = "hot_update", initialSawUpdating = false) {
     stopUpdatePolling();
     const beforeVer = String(prevVer || App.version || "");
+    const allowSameVerReload = sourceKind === "docker_deploy";
     let tries = 0;
     let sawDisconnect = Boolean(initialSawDisconnect);
+    let sawUpdating = Boolean(initialSawUpdating);
     let sameVerStreak = 0;
     let probeInFlight = false;
+    const finishWatchAsTimeout = (msg) => {
+      stopUpdatePolling();
+      App.maintenance = null;
+      App.lastMaintenanceSnapshot = null;
+      App.lastMaintenanceActiveAt = 0;
+      if (msg) showToast(msg);
+      try { renderCockpit(); } catch (_) {}
+    };
     App.updateRestartWatchTimer = setInterval(async () => {
       if (probeInFlight) return;
       probeInFlight = true;
@@ -25262,6 +25511,28 @@ document.addEventListener("DOMContentLoaded", () => {
         });
         if (resp.ok) {
           const data = await resp.json().catch(() => ({}));
+          if (data && data.updating === true && data.maintenance && data.maintenance.active) {
+            sawUpdating = true;
+            App.maintenance = data.maintenance;
+            App.lastMaintenanceSnapshot = { ...data.maintenance };
+            App.lastMaintenanceActiveAt = Date.now();
+            try { renderCockpit(); } catch (_) {}
+            if (tries >= 60) {
+              finishWatchAsTimeout("等待服务更新重启超时，请检查容器状态或手动刷新页面");
+            }
+            return;
+          }
+          if (allowSameVerReload && (sawDisconnect || sawUpdating) && data && data.ok === true && data.updating !== true) {
+            App.updateReloadPending = true;
+            stopUpdatePolling();
+            showToast(`控制台已完成更新（v${data.version || targetVer || beforeVer}），正在刷新页面…`);
+            setTimeout(() => {
+              const bustUrl = buildCacheBustedReloadUrl(window.location.href, data.version || targetVer || "reloaded", Date.now());
+              if (bustUrl) window.location.replace(bustUrl);
+              else window.location.reload();
+            }, 900);
+            return;
+          }
           const judge = evaluateUpdateRestartProbe(data, targetVer, beforeVer, sawDisconnect, sameVerStreak);
           sameVerStreak = judge.nextSameVerStreak;
           if (judge.action === "reload") {
@@ -25276,8 +25547,7 @@ document.addEventListener("DOMContentLoaded", () => {
             return;
           }
           if (judge.action === "stale_failed") {
-            stopUpdatePolling();
-            showToast(judge.msg);
+            finishWatchAsTimeout(judge.msg);
             fetchUpdateStatus(false).catch(() => {});
             return;
           }
@@ -25292,12 +25562,12 @@ document.addEventListener("DOMContentLoaded", () => {
         if (abortTimer) clearTimeout(abortTimer);
         probeInFlight = false;
       }
-      if (tries >= 45) {
-        stopUpdatePolling();
-        showToast("等待服务热重启超时，请手动强刷页面确认版本");
+      if (tries >= 60) {
+        finishWatchAsTimeout("等待服务更新重启超时，请检查容器状态或手动刷新页面");
       }
     }, 1500);
   }
+  window.watchServerRestartAfterUpdate = watchServerRestartAfterUpdate;
 
   function startUpdateProgressPolling(targetVer, prevVer) {
     stopUpdatePolling();

@@ -4,12 +4,14 @@
 import io
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
 import tarfile
 import tempfile
 import threading
+import time
 import unittest
 import urllib.error
 import urllib.request
@@ -665,6 +667,1046 @@ class UpdaterFrontendSandboxTests(unittest.TestCase):
         self.assertEqual(len(res["replacedUrls"]), 1)
         self.assertIn("_upd=6.9.1_", res["replacedUrls"][0])
         self.assertTrue(res["replacedUrls"][0].endswith("#sec"))
+
+    def test_deploying_state_ttl_mirror_and_auto_resume_standalone_keepalive(self):
+        """S1/S2/S4/S5/S6/S8/S10：验证 .deploying.json 0600 落盘、镜像、TTL/坏数据清理与容器重启独立保活自愈。"""
+        with tempfile.TemporaryDirectory(prefix="colab-deploy-state-") as td:
+            priv = Path(td) / "private"
+            priv.mkdir(parents=True, exist_ok=True)
+            mirror = Path(td) / "maintenance-state.json"
+
+            with mock.patch.dict(os.environ, {"COLAB_MAINTENANCE_MIRROR_FILE": str(mirror)}, clear=False):
+                # 1. 写入与读取正常活跃态 + 0600 / 0644 权限
+                now_base = int(time.time())
+                written = updater.write_deploying_state(
+                    priv,
+                    stage="building",
+                    source="docker_deploy",
+                    from_version="6.9.1",
+                    target_version="6.9.2",
+                    message="构建镜像中",
+                    ttl_sec=120,
+                    started_at=now_base - 5,
+                )
+                self.assertTrue(written["active"])
+                st_file = updater.get_deploying_state_path(priv)
+                self.assertEqual(st_file.stat().st_mode & 0o777, 0o600)
+                self.assertTrue(mirror.is_file())
+                self.assertEqual(mirror.stat().st_mode & 0o777, 0o644)
+
+                read_ok = updater.read_deploying_state(priv, now_ts=int(written["updated_at"]) + 10)
+                self.assertTrue(read_ok["active"])
+                self.assertEqual(read_ok["stage"], "building")
+                self.assertEqual(read_ok["source"], "docker_deploy")
+                self.assertEqual(read_ok["target_version"], "6.9.2")
+
+                # /healthz 脱敏暴露 updating=True 与最小字段（S8）
+                with mock.patch.object(server, "PRIVATE_DIR", priv), \
+                     mock.patch.object(server, "is_dev_test_mode", return_value=True):
+                    snap_m = server._get_maintenance_snapshot()
+                    self.assertTrue(snap_m["active"])
+                    self.assertEqual(snap_m["stage"], "building")
+                    self.assertNotIn("backup_dir", snap_m)
+
+                # 2. 超 TTL 自动过期清理（S10 防永久卡死）
+                read_exp = updater.read_deploying_state(priv, now_ts=int(written["updated_at"]) + 125)
+                self.assertFalse(read_exp["active"])
+                self.assertFalse(st_file.exists())
+                self.assertFalse(mirror.exists())
+
+                # 3. 损坏 JSON 自动清理不崩（S6）
+                st_file.write_text("{bad-json", encoding="utf-8")
+                self.assertFalse(updater.read_deploying_state(priv)["active"])
+                self.assertFalse(st_file.exists())
+
+            # 4. 容器重启后独立保活自愈（S4/S5：恢复布防中的 default，跳过 GONE 与显式停止）
+            (priv / "keepalive-g4-ninfer.meta.json").write_text(
+                json.dumps({"session": "g4-ninfer", "account_id": "default", "armed": True}),
+                encoding="utf-8",
+            )
+            (priv / "keepalive-a100-ninfer.meta.json").write_text(
+                json.dumps({"session": "a100-ninfer", "account_id": "default", "armed": True}),
+                encoding="utf-8",
+            )
+            (priv / "keepalive-a100-ninfer.status").write_text(
+                "GONE 2026-12-31 19:00:00 会话已下线\n",
+                encoding="utf-8",
+            )
+            updater.write_deploying_state(
+                priv,
+                stage="restarting",
+                source="docker_deploy",
+                from_version="6.9.1",
+                target_version=server.APP_VERSION,
+                message="平滑切换中",
+            )
+
+            started_calls = []
+
+            def fake_start_ka(sess, cfg=None, account_id="default"):
+                started_calls.append((sess, account_id))
+                return True, f"started {sess}"
+
+            with mock.patch.object(server, "PRIVATE_DIR", priv), \
+                 mock.patch.object(server, "RESUME_FILE", priv / ".resume-on-boot"), \
+                 mock.patch.object(server, "STOPPING_FILE", priv / "console.stop-requested"), \
+                 mock.patch.object(server, "EXPLICIT_STOP_FILE", priv / ".explicit-stop-release"), \
+                 mock.patch.object(server, "is_keepalive_running", return_value=False), \
+                 mock.patch.object(server, "start_session_keepalive", side_effect=fake_start_ka), \
+                 mock.patch.object(server, "load_config", return_value={}):
+                res = server._auto_resume_after_restart()
+                self.assertTrue(res["resumed"])
+                self.assertEqual(started_calls, [("g4-ninfer", "default")])
+                # 启动自愈完成后 .deploying.json 已自动清理，并进入 45s 保活宽限期
+                self.assertFalse(updater.read_deploying_state(priv)["active"])
+                maint = server._get_maintenance_snapshot(keepalive_info={"status": "STARTING"})
+                self.assertFalse(maint["active"])
+                self.assertTrue(maint["keepalive_recovering"])
+
+                # 反例：显式停止期间绝不误拉任何独立保活（S5）
+                started_calls.clear()
+                (priv / ".explicit-stop-release").write_text(f"{int(time.time())}\nmanual\n", encoding="utf-8")
+                res_stop = server._resume_standalone_keepalives_after_restart()
+                self.assertEqual(res_stop["resumed"], [])
+                self.assertEqual(res_stop["skipped"], "explicit_stop")
+                self.assertEqual(started_calls, [])
+
+    def test_frontend_maintenance_and_keepalive_recovery_state_matrix(self):
+        """S1/S2/S4/S9/S10：在 Node vm 真实执行前端更新态与保活恢复状态组合表。"""
+        node_code = r"""
+            const fs = require("fs");
+            const vm = require("vm");
+            const html = fs.readFileSync(process.argv[1], "utf8");
+
+            function extractFn(name) {
+              const idx = html.indexOf("function " + name + "(");
+              if (idx < 0) throw new Error("missing " + name);
+              const open = html.indexOf("{", idx);
+              let depth = 0, inStr = "", esc = false;
+              for (let i = open; i < html.length; i++) {
+                const ch = html[i];
+                if (inStr) {
+                  if (esc) { esc = false; continue; }
+                  if (ch === "\\") { esc = true; continue; }
+                  if (ch === inStr) inStr = "";
+                  continue;
+                }
+                if (ch === '"' || ch === "'" || ch === "`") { inStr = ch; continue; }
+                if (ch === "{") depth++;
+                else if (ch === "}") {
+                  depth--;
+                  if (depth === 0) return html.slice(idx, i + 1);
+                }
+              }
+              throw new Error("unclosed " + name);
+            }
+
+            const sandbox = { App: { version: "6.9.1" }, Date, Math, Number, String, Boolean, Array };
+            vm.createContext(sandbox);
+            const snippet = [
+              extractFn("resolveEffectiveMaintenance"),
+              extractFn("formatMaintenanceStageCopy"),
+              extractFn("computeCommandState"),
+            ].join("\n\n");
+            vm.runInContext(snippet, sandbox);
+
+            const now = 1798717000000;
+            const baseFr = { rows: [], counts: { online: 0, acquiring: 0, running: 0, ready: 1, pending: 0, cloud: 0, total: 1 }, globalBlocked: false };
+
+            // 1) 在线 + 构建中 -> mode=updating（禁写按钮）
+            const m1 = sandbox.resolveEffectiveMaintenance({
+              online: true, version: "6.9.1",
+              maintenance: { active: true, stage: "building", source: "docker_deploy", target_version: "6.9.2", elapsed_sec: 12, ttl_sec: 180 }
+            }, now);
+            const c1 = sandbox.computeCommandState(baseFr, { online: true, updating: m1.active, maintenance: m1 });
+
+            // 2) 断连 + 未超 TTL 更新快照 -> mode=updating（不报红灯离线）
+            const m2 = sandbox.resolveEffectiveMaintenance({
+              online: false, version: "6.9.1",
+              lastMaintenanceActiveAt: now - 8000,
+              lastMaintenanceSnapshot: { active: true, stage: "restarting", source: "docker_deploy", target_version: "6.9.2", ttl_sec: 180 }
+            }, now);
+            const c2 = sandbox.computeCommandState(baseFr, { online: false, updating: m2.active, maintenance: m2 });
+
+            // 3) 断连 + 无更新标记 -> mode=offline（S9 真故障不被遮掩）
+            const m3 = sandbox.resolveEffectiveMaintenance({ online: false, version: "6.9.1" }, now);
+            const c3 = sandbox.computeCommandState(baseFr, { online: false, updating: m3.active, maintenance: m3 });
+
+            // 4) 断连 + 超 TTL 更新快照 -> mode=offline（S10 超时退出更新态）
+            const m4 = sandbox.resolveEffectiveMaintenance({
+              online: false, version: "6.9.1",
+              lastMaintenanceActiveAt: now - 200000,
+              lastMaintenanceSnapshot: { active: true, stage: "restarting", source: "docker_deploy", target_version: "6.9.2", ttl_sec: 180 }
+            }, now);
+            const c4 = sandbox.computeCommandState(baseFr, { online: false, updating: m4.active, maintenance: m4 });
+
+            // 5) 在线 + 保活刚起 STARTING <=45s -> keepaliveRecovering=true（S4 不闪红）
+            const m5 = sandbox.resolveEffectiveMaintenance({
+              online: true, version: "6.9.2",
+              keepalive: { status: "STARTING", process_running: true, elapsed_seconds: 12 }
+            }, now);
+
+            // 6) 在线 + 保活 STARTING >45s 且无后端宽限 -> keepaliveRecovering=false（S4 超期报红）
+            const m6 = sandbox.resolveEffectiveMaintenance({
+              online: true, version: "6.9.2",
+              keepalive: { status: "STARTING", process_running: true, elapsed_seconds: 60 }
+            }, now);
+
+            // 7) 反例回归：曾在线收到 maintenance.active=true 后断连且超 TTL -> 必须退出更新态转为 offline（防永久假更新）
+            const m7 = sandbox.resolveEffectiveMaintenance({
+              online: false, version: "6.9.1",
+              maintenance: { active: true, stage: "restarting", source: "docker_deploy", target_version: "6.9.2", ttl_sec: 180 },
+              lastMaintenanceActiveAt: now - 200000,
+              lastMaintenanceSnapshot: { active: true, stage: "restarting", source: "docker_deploy", target_version: "6.9.2", ttl_sec: 180 }
+            }, now);
+            const c7 = sandbox.computeCommandState(baseFr, { online: false, updating: m7.active, maintenance: m7 });
+
+            console.log(JSON.stringify({ m1, c1, m2, c2, m3, c3, m4, c4, m5, m6, m7, c7 }));
+        """
+        proc = subprocess.run(
+            ["node", "-e", node_code, str(ROOT_DIR / "web" / "index.html")],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, msg=f"Node vm 执行失败: {proc.stderr}")
+        res = json.loads(proc.stdout.strip())
+        self.assertTrue(res["m1"]["active"])
+        self.assertEqual(res["c1"]["mode"], "updating")
+        self.assertEqual(res["c1"]["pillText"], "镜像构建中")
+        self.assertTrue(res["c1"]["buttons"][0]["disabled"])
+        self.assertTrue(res["m2"]["active"])
+        self.assertEqual(res["c2"]["mode"], "updating")
+        self.assertEqual(res["c2"]["pillText"], "正在切换服务")
+        self.assertFalse(res["m3"]["active"])
+        self.assertEqual(res["c3"]["mode"], "offline")
+        self.assertEqual(res["c3"]["pillText"], "本地服务离线")
+        self.assertFalse(res["m4"]["active"])
+        self.assertEqual(res["c4"]["mode"], "offline")
+        self.assertTrue(res["m5"]["keepaliveRecovering"])
+        self.assertFalse(res["m6"]["keepaliveRecovering"])
+        self.assertFalse(res["m7"]["active"])
+        self.assertEqual(res["c7"]["mode"], "offline")
+
+    def test_multi_account_keepalive_resume_building_preserve_healthz_redaction_and_deploy_script_cli(self):
+        """S3/S5/S7/S8：多账号保活自愈边界、building 不被旧容器重启误清、真实 HTTP /healthz 脱敏与发布脚本参数校验。"""
+        with tempfile.TemporaryDirectory(prefix="colab-maint-e2e-") as td:
+            priv = Path(td) / "private"
+            priv.mkdir(parents=True, exist_ok=True)
+            # 1) 多账号：acct-2 已注册且布防；acct-ghost 未注册跳过；acct-disarmed armed=False 跳过
+            (priv / "keepalive-acct-2--g4-ninfer.meta.json").write_text(
+                json.dumps({"session": "g4-ninfer", "account_id": "acct-2", "armed": True}),
+                encoding="utf-8",
+            )
+            (priv / "keepalive-acct-ghost--l4-ninfer.meta.json").write_text(
+                json.dumps({"session": "l4-ninfer", "account_id": "acct-ghost", "armed": True}),
+                encoding="utf-8",
+            )
+            (priv / "keepalive-t4-ninfer.meta.json").write_text(
+                json.dumps({"session": "t4-ninfer", "account_id": "default", "armed": False}),
+                encoding="utf-8",
+            )
+            # 2) docker_deploy building 阶段即使旧容器重启也不得被自动清除（#5 回归）
+            updater.write_deploying_state(
+                priv,
+                stage="building",
+                source="docker_deploy",
+                from_version=server.APP_VERSION,
+                target_version=server.APP_VERSION,
+                message="构建中 token=sk-secret1234567890abcdef",
+            )
+            resumed_calls = []
+
+            def fake_start(sess, cfg=None, account_id="default"):
+                resumed_calls.append((sess, account_id))
+                return True, "ok"
+
+            with mock.patch.object(server, "PRIVATE_DIR", priv), \
+                 mock.patch.object(server, "RESUME_FILE", priv / ".resume-on-boot"), \
+                 mock.patch.object(server, "STOPPING_FILE", priv / "console.stop-requested"), \
+                 mock.patch.object(server, "EXPLICIT_STOP_FILE", priv / ".explicit-stop-release"), \
+                 mock.patch.object(server, "is_keepalive_running", return_value=False), \
+                 mock.patch.object(server, "start_session_keepalive", side_effect=fake_start), \
+                 mock.patch.object(server, "load_config", return_value={}), \
+                 mock.patch.object(server.account_pool, "list_accounts", return_value=[{"id": "default"}, {"id": "acct-2"}]):
+                server._auto_resume_after_restart()
+                self.assertEqual(resumed_calls, [("g4-ninfer", "acct-2")])
+                # building 阶段标记必须保持活跃不被误清
+                self.assertTrue(updater.read_deploying_state(priv)["active"])
+                self.assertEqual(updater.read_deploying_state(priv)["stage"], "building")
+                # 保活宽限期内 IDLE/STALE 也受保护（#3 回归）
+                maint_idle = server._get_maintenance_snapshot(keepalive_info={"status": "IDLE"})
+                self.assertTrue(maint_idle["keepalive_recovering"])
+
+                # 3) 真实 HTTP /healthz 接缝验证脱敏（S8）
+                httpd = server.ReusableThreadingTCPServer(("127.0.0.1", 0), server.ConsoleHandler)
+                port = httpd.server_address[1]
+                t = threading.Thread(target=httpd.serve_forever, daemon=True)
+                t.start()
+                try:
+                    with mock.patch.object(server, "is_dev_test_mode", return_value=True):
+                        with urllib.request.urlopen(f"http://127.0.0.1:{port}/healthz", timeout=5) as resp:
+                            self.assertEqual(resp.status, 200)
+                            body = json.loads(resp.read().decode("utf-8"))
+                            self.assertTrue(body["ok"])
+                            self.assertTrue(body["updating"])
+                            self.assertEqual(body["maintenance"]["stage"], "building")
+                            self.assertNotIn("sk-secret1234567890abcdef", body["maintenance"]["message"])
+                finally:
+                    httpd.shutdown()
+                    httpd.server_close()
+
+        # 4) scripts/deploy-update.sh 参数校验（--help 与非法 --ttl）
+        script_path = str(ROOT_DIR / "scripts" / "deploy-update.sh")
+        p_help = subprocess.run(["bash", script_path, "--help"], capture_output=True, text=True, timeout=10)
+        self.assertEqual(p_help.returncode, 0)
+        p_bad = subprocess.run(["bash", script_path, "--ttl", "abc"], capture_output=True, text=True, timeout=10)
+        self.assertEqual(p_bad.returncode, 2)
+        p_miss = subprocess.run(["bash", script_path, "--ttl"], capture_output=True, text=True, timeout=10)
+        self.assertEqual(p_miss.returncode, 2)
+
+    def test_frontend_sync_status_reaches_window_update_watchers(self):
+        """High #1 回归：DOMContentLoaded 挂载到 window 后，顶层 syncStatus() 可真实调用 watchServerRestartAfterUpdate 与 probeStaticMaintenanceState。"""
+        node_code = r"""
+            const fs = require("fs");
+            const vm = require("vm");
+            const html = fs.readFileSync(process.argv[1], "utf8");
+
+            // 静态核验挂载与调用走 window.*
+            for (const needle of [
+              "window.stopUpdatePolling = stopUpdatePolling;",
+              "window.probeStaticMaintenanceState = probeStaticMaintenanceState;",
+              "window.watchServerRestartAfterUpdate = watchServerRestartAfterUpdate;",
+              "typeof window.watchServerRestartAfterUpdate === \"function\"",
+              "typeof window.probeStaticMaintenanceState === \"function\"",
+            ]) {
+              if (!html.includes(needle)) throw new Error("missing expected binding: " + needle);
+            }
+
+            function extractFn(name) {
+              let idx = html.indexOf("async function " + name + "(");
+              if (idx < 0) idx = html.indexOf("function " + name + "(");
+              if (idx < 0) throw new Error("missing " + name);
+              const open = html.indexOf("{", idx);
+              let depth = 0, inStr = "", esc = false;
+              for (let i = open; i < html.length; i++) {
+                const ch = html[i];
+                if (inStr) {
+                  if (esc) { esc = false; continue; }
+                  if (ch === "\\") { esc = true; continue; }
+                  if (ch === inStr) inStr = "";
+                  continue;
+                }
+                if (ch === '"' || ch === "'" || ch === "`") { inStr = ch; continue; }
+                if (ch === "{") depth++;
+                else if (ch === "}") {
+                  depth--;
+                  if (depth === 0) return html.slice(idx, i + 1);
+                }
+              }
+              throw new Error("unclosed " + name);
+            }
+
+            let nextTimerId = 100;
+            const timers = new Map();
+            let apiStatusBehavior = async () => ({});
+            let fetchCalls = [];
+            const sandbox = {
+              Date, Math, Number, String, Boolean, Array, Object, URL, Promise, console,
+              setInterval(fn, ms) { const id = ++nextTimerId; timers.set(id, { fn, ms }); return id; },
+              clearInterval(id) { timers.delete(id); },
+              setTimeout(fn, ms) { return 1; },
+              clearTimeout() {},
+              document: { getElementById: () => null },
+              App: {
+                version: "6.9.1",
+                online: false,
+                syncInFlight: false,
+                pollTick: 0,
+                updatePollTimer: 0,
+                updateRestartWatchTimer: 0,
+                updateReloadPending: false,
+                maintenance: null,
+                lastMaintenanceSnapshot: null,
+                lastMaintenanceActiveAt: 0,
+                _maintProbeInFlight: false,
+                prevNotify: { init: true, pos: 0, acquired: false, hasMachine: false, publicOk: false, circuitOpen: false },
+                milestone: { key: "" },
+              },
+              apiRequest: async (path) => apiStatusBehavior(path),
+              fetch: async (url) => {
+                fetchCalls.push(String(url));
+                return {
+                  ok: true,
+                  json: async () => ({
+                    active: true,
+                    stage: "restarting",
+                    source: "docker_deploy",
+                    from_version: "6.9.1",
+                    target_version: "6.9.2",
+                    started_at: Math.floor(Date.now() / 1000) - 5,
+                    updated_at: Math.floor(Date.now() / 1000) - 2,
+                    ttl_sec: 180,
+                  }),
+                };
+              },
+              renderGpuStage() {},
+              renderCockpit() {},
+              applyOrphanVisibility() {},
+              pruneStartingSlotIds() {},
+              hasManagedMachineForOrb: () => false,
+              isKeepaliveRunningForOrb: () => false,
+              showToast() {},
+              pushLocalEvent() {},
+              maybeBrowserNotify() {},
+              triggerMilestone() {},
+              dismissMilestone() {},
+              resolveDisplayEndpoint: (ep) => ep,
+              gpuShort: (g) => String(g || ""),
+              fetchLogs: async () => {},
+              loadOrbKeepaliveLogs() {},
+              buildCacheBustedReloadUrl: () => "",
+              evaluateUpdateRestartProbe: () => ({ action: "wait", nextSameVerStreak: 0 }),
+              fetchUpdateStatus: async () => ({}),
+            };
+            sandbox.window = { location: { href: "http://127.0.0.1:18889/", replace() {}, reload() {} } };
+            vm.createContext(sandbox);
+
+            // 模拟真实作用域：syncStatus 与 resolveEffectiveMaintenance 在顶层，3 个 watcher 在 DOMContentLoaded 闭包内
+            const topCode = [
+              extractFn("resolveEffectiveMaintenance"),
+              extractFn("syncStatus"),
+            ].join("\n\n");
+            const closureCode = `(function () {
+              ${extractFn("stopUpdatePolling")}
+              window.stopUpdatePolling = stopUpdatePolling;
+              ${extractFn("probeStaticMaintenanceState")}
+              window.probeStaticMaintenanceState = probeStaticMaintenanceState;
+              ${extractFn("watchServerRestartAfterUpdate")}
+              window.watchServerRestartAfterUpdate = watchServerRestartAfterUpdate;
+            })();`;
+            vm.runInContext(topCode + "\n" + closureCode, sandbox);
+
+            (async () => {
+              // 场景 A：/api/status 返回 stage === "restarting" -> 顶层 syncStatus 必须真实拉起 updateRestartWatchTimer
+              apiStatusBehavior = async () => ({
+                ok: true,
+                version: "6.9.1",
+                maintenance: {
+                  active: true,
+                  stage: "restarting",
+                  source: "docker_deploy",
+                  from_version: "6.9.1",
+                  target_version: "6.9.2",
+                  ttl_sec: 180,
+                },
+              });
+              await sandbox.syncStatus();
+              const timerAfterRestarting = sandbox.App.updateRestartWatchTimer;
+              if (!timerAfterRestarting) throw new Error("expected App.updateRestartWatchTimer to be started in restarting stage");
+
+              // 清理后测试场景 B：/api/status 失败且无本地维护快照 -> 顶层 syncStatus 必须真实触发 window.probeStaticMaintenanceState()
+              sandbox.window.stopUpdatePolling();
+              sandbox.App.maintenance = null;
+              sandbox.App.lastMaintenanceSnapshot = null;
+              sandbox.App.lastMaintenanceActiveAt = 0;
+              fetchCalls = [];
+              apiStatusBehavior = async () => { throw new Error("HTTP 502"); };
+              await sandbox.syncStatus();
+              await new Promise((r) => setTimeout(r, 20));
+              const probedStatic = fetchCalls.some((u) => u.startsWith("/maintenance-state.json"));
+              const timerAfterStaticProbe = sandbox.App.updateRestartWatchTimer;
+              sandbox.window.stopUpdatePolling();
+
+              console.log(JSON.stringify({
+                timerAfterRestarting,
+                probedStatic,
+                timerAfterStaticProbe,
+                hasWindowExports: {
+                  stop: typeof sandbox.window.stopUpdatePolling === "function",
+                  probe: typeof sandbox.window.probeStaticMaintenanceState === "function",
+                  watch: typeof sandbox.window.watchServerRestartAfterUpdate === "function",
+                },
+              }));
+            })().catch((err) => {
+              console.error(err);
+              process.exit(1);
+            });
+        """
+        proc = subprocess.run(
+            ["node", "-e", node_code, str(ROOT_DIR / "web" / "index.html")],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, msg=f"Node vm 校验失败: {proc.stderr}")
+        res = json.loads(proc.stdout.strip())
+        self.assertGreater(res["timerAfterRestarting"], 0)
+        self.assertTrue(res["probedStatic"])
+        self.assertGreater(res["timerAfterStaticProbe"], 0)
+        self.assertTrue(all(res["hasWindowExports"].values()))
+
+    def test_deploy_update_handoff_online_slots_and_restart_resume_loop(self):
+        """High #2 回归：deploy-update.sh 仅对存在活跃 PID 的在线槽位写 0600 meta 并标记 handed_off，严禁误复活残留旧槽位。"""
+        script_path = str(ROOT_DIR / "scripts" / "deploy-update.sh")
+        with tempfile.TemporaryDirectory(prefix="colab-handoff-test-") as td:
+            priv = Path(td) / "private"
+            priv.mkdir(parents=True, exist_ok=True)
+            # 1) 合法在线 default 槽位（带活跃 slot-1.pid）
+            (priv / "slot-1.pid").write_text("12345\n", encoding="utf-8")
+            (priv / "slot-1.status.json").write_text(
+                json.dumps({"state": "online", "session": "g4-ninfer", "account_id": "default"}),
+                encoding="utf-8",
+            )
+            # 2) 合法在线多账号槽位（带活跃 slot-2.pid）
+            (priv / "slot-2.pid").write_text("12346\n", encoding="utf-8")
+            (priv / "slot-2.status.json").write_text(
+                json.dumps({"state": "online", "session": "l4-ninfer-2", "account_id": "acct-2"}),
+                encoding="utf-8",
+            )
+            # 3) 非在线（acquiring）槽位 -> 跳过
+            (priv / "slot-3.pid").write_text("12347\n", encoding="utf-8")
+            (priv / "slot-3.status.json").write_text(
+                json.dumps({"state": "acquiring", "session": "a100-ninfer-3", "account_id": "default"}),
+                encoding="utf-8",
+            )
+            # 4) 非法会话名与非法账号 ID -> 严格拒绝，不得静默回退 default
+            (priv / "slot-4.pid").write_text("12348\n", encoding="utf-8")
+            (priv / "slot-4.status.json").write_text(
+                json.dumps({"state": "online", "session": "../evil", "account_id": "default"}),
+                encoding="utf-8",
+            )
+            (priv / "slot-5.pid").write_text("12349\n", encoding="utf-8")
+            (priv / "slot-5.status.json").write_text(
+                json.dumps({"state": "online", "session": "t4-ninfer-5", "account_id": "INVALID!!"}),
+                encoding="utf-8",
+            )
+            # 5) 无 slot-6.pid 的历史残留在线文件（上次发布 kill -9 后已停止的旧槽位）-> 必须跳过，严禁复活
+            (priv / "slot-6.status.json").write_text(
+                json.dumps({"state": "online", "session": "stale-old-ninfer", "account_id": "default"}),
+                encoding="utf-8",
+            )
+
+            env = os.environ.copy()
+            env["COLAB_PRIVATE_DIR"] = str(priv)
+            p_handoff = subprocess.run(
+                ["bash", script_path, "--handoff-only"],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(p_handoff.returncode, 0, msg=f"handoff 失败: {p_handoff.stderr}")
+
+            meta_def = priv / "keepalive-g4-ninfer.meta.json"
+            meta_a2 = priv / "keepalive-acct-2--l4-ninfer-2.meta.json"
+            self.assertTrue(meta_def.is_file())
+            self.assertTrue(meta_a2.is_file())
+            self.assertEqual(meta_def.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(meta_a2.stat().st_mode & 0o777, 0o600)
+            self.assertFalse((priv / "keepalive-a100-ninfer-3.meta.json").exists())
+            self.assertFalse((priv / "keepalive-t4-ninfer-5.meta.json").exists())
+            self.assertFalse((priv / "keepalive-stale-old-ninfer.meta.json").exists())
+
+            # 交接完成后 slot-1/2 状态已收敛为 handed_off，模拟用户事后停保活再发布也不会二次复活
+            s1_after = json.loads((priv / "slot-1.status.json").read_text(encoding="utf-8"))
+            self.assertEqual(s1_after["state"], "handed_off")
+            self.assertGreater(int(s1_after.get("handed_off_at") or 0), 0)
+
+            d_def = json.loads(meta_def.read_text(encoding="utf-8"))
+            d_a2 = json.loads(meta_a2.read_text(encoding="utf-8"))
+            self.assertEqual((d_def["session"], d_def["account_id"], d_def["armed"]), ("g4-ninfer", "default", True))
+            self.assertEqual((d_a2["session"], d_a2["account_id"], d_a2["armed"]), ("l4-ninfer-2", "acct-2", True))
+
+            # 闭环验证：新容器启动调用 _resume_standalone_keepalives_after_restart() 必须全部接管
+            resumed = []
+
+            def fake_start(sess, cfg=None, account_id="default"):
+                resumed.append((sess, account_id))
+                return True, "ok"
+
+            with mock.patch.object(server, "PRIVATE_DIR", priv), \
+                 mock.patch.object(server, "STOPPING_FILE", priv / "console.stop-requested"), \
+                 mock.patch.object(server, "EXPLICIT_STOP_FILE", priv / ".explicit-stop-release"), \
+                 mock.patch.object(server, "is_keepalive_running", return_value=False), \
+                 mock.patch.object(server, "start_session_keepalive", side_effect=fake_start), \
+                 mock.patch.object(server, "load_config", return_value={}), \
+                 mock.patch.object(server.account_pool, "list_accounts", return_value=[{"id": "default"}, {"id": "acct-2"}]):
+                out = server._resume_standalone_keepalives_after_restart()
+                self.assertEqual(sorted(resumed), [("g4-ninfer", "default"), ("l4-ninfer-2", "acct-2")])
+                self.assertEqual(len(out["resumed"]), 2)
+
+            # 模拟用户事后手动撤防（删除 meta.json），再次执行 deploy-update.sh 绝不复活已 handed_off 槽位
+            meta_def.unlink()
+            p_second = subprocess.run(
+                ["bash", script_path, "--handoff-only"],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(p_second.returncode, 0)
+            self.assertFalse(meta_def.exists())
+
+            # 反例：容器内无任何存活 slot_worker（--active-slots NONE）时，即使盘上有 slot-7.pid+online 也不交接
+            priv_none = Path(td) / "private-none"
+            priv_none.mkdir(parents=True, exist_ok=True)
+            (priv_none / "slot-7.pid").write_text("54321\n", encoding="utf-8")
+            (priv_none / "slot-7.status.json").write_text(
+                json.dumps({"state": "online", "session": "dead-worker-ninfer", "account_id": "default"}),
+                encoding="utf-8",
+            )
+            env_none = os.environ.copy()
+            env_none["COLAB_PRIVATE_DIR"] = str(priv_none)
+            p_none = subprocess.run(
+                ["bash", script_path, "--handoff-only", "--active-slots", "NONE"],
+                env=env_none,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(p_none.returncode, 0)
+            self.assertEqual(list(priv_none.glob("keepalive-*.meta.json")), [])
+
+            # 反例：处于显式停止窗口内不得写入任何交接 meta
+            priv_stop = Path(td) / "private-stop"
+            priv_stop.mkdir(parents=True, exist_ok=True)
+            (priv_stop / "slot-1.pid").write_text("12345\n", encoding="utf-8")
+            (priv_stop / "slot-1.status.json").write_text(
+                json.dumps({"state": "online", "session": "g4-ninfer", "account_id": "default"}),
+                encoding="utf-8",
+            )
+            (priv_stop / ".explicit-stop-release").write_text(f"{int(time.time())}\nmanual\n", encoding="utf-8")
+            env_stop = os.environ.copy()
+            env_stop["COLAB_PRIVATE_DIR"] = str(priv_stop)
+            p_stop = subprocess.run(
+                ["bash", script_path, "--handoff-only"],
+                env=env_stop,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(p_stop.returncode, 0)
+            self.assertEqual(list(priv_stop.glob("keepalive-*.meta.json")), [])
+
+    def test_read_deploying_state_preserves_files_on_transient_permission_error(self):
+        """Medium #3 回归：瞬时 OSError（如 PermissionError）仅返回非活跃态，绝不误删 .deploying.json 与镜像文件。"""
+        with tempfile.TemporaryDirectory(prefix="colab-deploy-eperm-") as td:
+            priv = Path(td) / "private"
+            mirror = Path(td) / "mirror" / "maintenance-state.json"
+            with mock.patch.dict(os.environ, {"COLAB_MAINTENANCE_MIRROR_FILE": str(mirror)}):
+                updater.write_deploying_state(
+                    priv,
+                    stage="restarting",
+                    source="docker_deploy",
+                    from_version="6.9.1",
+                    target_version="6.9.2",
+                    message="切换容器中",
+                    ttl_sec=180,
+                )
+                st_file = updater.get_deploying_state_path(priv)
+                self.assertTrue(st_file.is_file())
+                self.assertTrue(mirror.is_file())
+
+                orig_read_text = Path.read_text
+
+                def flaky_read_text(self_path, *args, **kwargs):
+                    if self_path == st_file:
+                        raise PermissionError("transient EACCES")
+                    return orig_read_text(self_path, *args, **kwargs)
+
+                with mock.patch.object(Path, "read_text", flaky_read_text):
+                    res = updater.read_deploying_state(priv)
+                    self.assertFalse(res["active"])
+
+                # 瞬时 OSError 后两个文件均完好保留
+                self.assertTrue(st_file.is_file())
+                self.assertTrue(mirror.is_file())
+                recovered = updater.read_deploying_state(priv)
+                self.assertTrue(recovered["active"])
+                self.assertEqual(recovered["stage"], "restarting")
+
+                # 对比：内容损坏（JSONDecodeError）仍按预期清理两个文件
+                st_file.write_text("{corrupt", encoding="utf-8")
+                self.assertFalse(updater.read_deploying_state(priv)["active"])
+                self.assertFalse(st_file.exists())
+                self.assertFalse(mirror.exists())
+
+    def test_startup_keepalive_recovery_serializes_reload_before_resume(self):
+        """Medium #4 回归：启动保活自愈必须在单锁内先重载旧保活再补拉独立保活，严禁并发双起 keepalive.sh。"""
+        events = []
+        active_workers = 0
+        max_concurrent = 0
+        ev_lock = threading.Lock()
+
+        def fake_reload():
+            nonlocal active_workers, max_concurrent
+            with ev_lock:
+                active_workers += 1
+                max_concurrent = max(max_concurrent, active_workers)
+                events.append("reload:start")
+            time.sleep(0.05)
+            with ev_lock:
+                events.append("reload:end")
+                active_workers -= 1
+            return ["g4-ninfer"]
+
+        def fake_resume(max_age_seconds=900):
+            nonlocal active_workers, max_concurrent
+            with ev_lock:
+                active_workers += 1
+                max_concurrent = max(max_concurrent, active_workers)
+                events.append("resume:start")
+            time.sleep(0.02)
+            with ev_lock:
+                events.append("resume:end")
+                active_workers -= 1
+            return {"resumed": True, "reason": "ok", "standalone_resumed": []}
+
+        with mock.patch.object(server, "_reload_stale_keepalives_after_restart", side_effect=fake_reload), \
+             mock.patch.object(server, "_auto_resume_after_restart", side_effect=fake_resume):
+            t1 = threading.Thread(target=server._run_startup_keepalive_recovery)
+            t2 = threading.Thread(target=server._run_startup_keepalive_recovery)
+            t1.start()
+            t2.start()
+            t1.join(timeout=5)
+            t2.join(timeout=5)
+
+        self.assertEqual(max_concurrent, 1)
+        self.assertEqual(
+            events,
+            [
+                "reload:start", "reload:end", "resume:start", "resume:end",
+                "reload:start", "reload:end", "resume:start", "resume:end",
+            ],
+        )
+
+        # 异常兜底：reload 抛异常时 resume 仍须执行以清理 .deploying.json
+        resumed_after_err = []
+        with mock.patch.object(server, "_reload_stale_keepalives_after_restart", side_effect=RuntimeError("boom")), \
+             mock.patch.object(server, "_auto_resume_after_restart", side_effect=lambda max_age_seconds=900: resumed_after_err.append(True) or {"resumed": False}):
+            out = server._run_startup_keepalive_recovery()
+            self.assertEqual(out["reloaded"], [])
+            self.assertEqual(resumed_after_err, [True])
+
+        # 源码接缝：__main__ 仅启动单一 _run_startup_keepalive_recovery 线程，绝不并排双线程
+        server_src = (ROOT_DIR / "app" / "server.py").read_text(encoding="utf-8")
+        main_block = server_src.split('if __name__ == "__main__":', 1)[1]
+        self.assertIn("target=_run_startup_keepalive_recovery", main_block)
+        self.assertNotIn("target=_auto_resume_after_restart", main_block)
+        self.assertNotIn("target=_reload_stale_keepalives_after_restart", main_block)
+
+    def test_maintenance_html_recovery_redirect_preserves_path_query_and_hash(self):
+        """Low #5 回归：web/maintenance.html 就绪跳转保留原路径/查询参数/#hash，仅在 /maintenance.html 时回退 /。"""
+        node_code = r"""
+            const fs = require("fs");
+            const vm = require("vm");
+            const html = fs.readFileSync(process.argv[1], "utf8");
+            const idx = html.indexOf("function buildRecoveryRedirectUrl(");
+            if (idx < 0) throw new Error("missing buildRecoveryRedirectUrl");
+            const open = html.indexOf("{", idx);
+            let depth = 0, inStr = "", esc = false, fnSrc = "";
+            for (let i = open; i < html.length; i++) {
+              const ch = html[i];
+              if (inStr) {
+                if (esc) { esc = false; continue; }
+                if (ch === "\\") { esc = true; continue; }
+                if (ch === inStr) inStr = "";
+                continue;
+              }
+              if (ch === '"' || ch === "'" || ch === "`") { inStr = ch; continue; }
+              if (ch === "{") depth++;
+              else if (ch === "}") {
+                depth--;
+                if (depth === 0) { fnSrc = html.slice(idx, i + 1); break; }
+              }
+            }
+            if (!fnSrc) throw new Error("unclosed buildRecoveryRedirectUrl");
+            const sandbox = { URL, Date, Number, String, encodeURIComponent, window: { location: { href: "https://example.com/" } } };
+            vm.createContext(sandbox);
+            vm.runInContext(fnSrc, sandbox);
+
+            const r1 = sandbox.buildRecoveryRedirectUrl("https://console.example.com/sub/path?slot=2&tab=logs#detail", "6.9.2", 1700000000000);
+            const r2 = sandbox.buildRecoveryRedirectUrl("https://console.example.com/maintenance.html?from=nginx#top", "6.9.2", 1700000000000);
+            const r3 = sandbox.buildRecoveryRedirectUrl("https://console.example.com/?_upd=old_1&slot=1#panel", "6.9.2", 1700000000000);
+            const r4 = sandbox.buildRecoveryRedirectUrl("not a valid url", "6.9.2", 1700000000000);
+            console.log(JSON.stringify({ r1, r2, r3, r4 }));
+        """
+        proc = subprocess.run(
+            ["node", "-e", node_code, str(ROOT_DIR / "web" / "maintenance.html")],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, msg=f"Node vm 执行失败: {proc.stderr}")
+        res = json.loads(proc.stdout.strip())
+        self.assertEqual(res["r1"], "https://console.example.com/sub/path?slot=2&tab=logs&_upd=6.9.2_1700000000000#detail")
+        self.assertEqual(res["r2"], "https://console.example.com/?from=nginx&_upd=6.9.2_1700000000000#top")
+        self.assertEqual(res["r3"], "https://console.example.com/?_upd=6.9.2_1700000000000&slot=1#panel")
+        self.assertEqual(res["r4"], "/?_upd=6.9.2_1700000000000")
+
+    def test_deploy_update_root_owner_preservation_and_build_heartbeat(self):
+        """Review High #1 & Medium #4 回归：宿主机 root 写盘自动对齐容器 UID/不锁死目录；docker build 期间有心跳且退出先停心跳再清标记。"""
+        script_src = (ROOT_DIR / "scripts" / "deploy-update.sh").read_text(encoding="utf-8")
+        # 1) 验证脚本在 build 前后挂接心跳，且 clear_state 先停心跳再删除标记
+        self.assertIn("start_build_heartbeat", script_src)
+        self.assertIn("stop_build_heartbeat", script_src)
+        idx_clear = script_src.index("clear_state() {")
+        clear_body = script_src[idx_clear : idx_clear + 260]
+        self.assertLess(clear_body.index("stop_build_heartbeat"), clear_body.index(".deploying.json"))
+        idx_build = script_src.index("docker compose build")
+        self.assertLess(script_src.index('start_build_heartbeat "$BUILD_MSG"'), idx_build)
+        self.assertGreater(script_src.index("stop_build_heartbeat", idx_build), idx_build)
+
+        # 2) 提取 write_state 内嵌 Python 并在模拟 root(euid=0) 下真执行，验证自动 chown 至 private 目录非 root 属主且不误 chmod 0700
+        m_py = re.search(r"write_state\(\)\s*\{.*?<<'PY'\n(.*?)\nPY", script_src, flags=re.S)
+        self.assertIsNotNone(m_py)
+        write_py = m_py.group(1)
+
+        with tempfile.TemporaryDirectory(prefix="colab-owner-test-") as td:
+            priv = Path(td) / "private"
+            priv.mkdir(parents=True, exist_ok=True)
+            mirror = Path(td) / "mirror" / "maintenance-state.json"
+
+            chown_calls = []
+            chmod_calls = []
+            orig_stat = Path.stat
+            orig_chmod = os.chmod
+
+            class _FakeStat:
+                def __init__(self, real_st, uid, gid):
+                    self._real = real_st
+                    self.st_uid = uid
+                    self.st_gid = gid
+
+                def __getattr__(self, name):
+                    return getattr(self._real, name)
+
+            def fake_stat(self_p, *args, **kwargs):
+                real = orig_stat(self_p, *args, **kwargs)
+                if self_p == priv:
+                    return _FakeStat(real, 1000, 1000)
+                return real
+
+            def fake_chown(path_str, uid, gid):
+                chown_calls.append((Path(path_str).name, uid, gid))
+
+            def fake_chmod(path_str, mode):
+                chmod_calls.append((str(path_str), mode))
+                return orig_chmod(path_str, mode)
+
+            fake_argv = [
+                "write_state",
+                str(priv),
+                str(mirror),
+                "building",
+                "6.9.2",
+                "6.9.3",
+                "构建测试",
+                "180",
+                str(int(time.time())),
+            ]
+            with mock.patch.object(sys, "argv", fake_argv), \
+                 mock.patch.object(os, "geteuid", return_value=0), \
+                 mock.patch.object(os, "chown", side_effect=fake_chown), \
+                 mock.patch.object(os, "chmod", side_effect=fake_chmod), \
+                 mock.patch.object(Path, "stat", fake_stat):
+                exec(compile(write_py, "deploy-update:write_state", "exec"), {"__name__": "__main__"})
+
+            # 0600 的 .deploying.json 临时文件必须被 chown 为 1000:1000；0644 镜像文件不 chown；priv 目录不被覆写为 0700
+            self.assertTrue(any(name.startswith("..deploying.json.tmp.") and (u, g) == (1000, 1000) for name, u, g in chown_calls), msg=f"chown_calls={chown_calls}")
+            self.assertFalse(any("maintenance-state.json" in name for name, _, _ in chown_calls), msg=f"mirror should not be chowned: {chown_calls}")
+            self.assertFalse(any(p == str(priv) and m == 0o700 for p, m in chmod_calls), msg=f"should not chmod foreign-owned priv dir: {chmod_calls}")
+            self.assertTrue((priv / ".deploying.json").is_file())
+            self.assertTrue(mirror.is_file())
+            self.assertEqual(mirror.stat().st_mode & 0o777, 0o644)
+
+    def test_frontend_same_version_docker_deploy_fast_switch_reloads_immediately(self):
+        """Review Medium #3 回归：同版本 docker_deploy 极速切完容器时，首轮 /healthz 即可立即刷新而不卡死 90s 超时。"""
+        node_code = r"""
+            const fs = require("fs");
+            const vm = require("vm");
+            const html = fs.readFileSync(process.argv[1], "utf8");
+
+            function extractFn(name) {
+              let idx = html.indexOf("async function " + name + "(");
+              if (idx < 0) idx = html.indexOf("function " + name + "(");
+              if (idx < 0) throw new Error("missing " + name);
+              const open = html.indexOf("{", idx);
+              let depth = 0, inStr = "", esc = false;
+              for (let i = open; i < html.length; i++) {
+                const ch = html[i];
+                if (inStr) {
+                  if (esc) { esc = false; continue; }
+                  if (ch === "\\") { esc = true; continue; }
+                  if (ch === inStr) inStr = "";
+                  continue;
+                }
+                if (ch === '"' || ch === "'" || ch === "`") { inStr = ch; continue; }
+                if (ch === "{") depth++;
+                else if (ch === "}") {
+                  depth--;
+                  if (depth === 0) return html.slice(idx, i + 1);
+                }
+              }
+              throw new Error("unclosed " + name);
+            }
+
+            async function runCase(sourceKind, fromVer, targetVer, healthVer) {
+              let nextId = 10;
+              const intervals = new Map();
+              const replacedUrls = [];
+              const toasts = [];
+              const sandbox = {
+                Date, Math, Number, String, Boolean, Array, Object, URL, Promise, console,
+                setInterval(fn, ms) { const id = ++nextId; intervals.set(id, fn); return id; },
+                clearInterval(id) { intervals.delete(id); },
+                setTimeout(fn, ms) { fn(); return 1; },
+                clearTimeout() {},
+                document: { getElementById: () => null },
+                App: {
+                  version: fromVer,
+                  online: true,
+                  syncInFlight: false,
+                  pollTick: 0,
+                  updatePollTimer: 0,
+                  updateRestartWatchTimer: 0,
+                  updateReloadPending: false,
+                  maintenance: null,
+                  lastMaintenanceSnapshot: null,
+                  lastMaintenanceActiveAt: 0,
+                  _maintProbeInFlight: false,
+                  prevNotify: { init: true, pos: 0, acquired: false, hasMachine: false, publicOk: false, circuitOpen: false },
+                  milestone: { key: "" },
+                },
+                apiRequest: async () => ({
+                  ok: true,
+                  version: fromVer,
+                  maintenance: {
+                    active: true,
+                    stage: "restarting",
+                    source: sourceKind,
+                    from_version: fromVer,
+                    target_version: targetVer,
+                    ttl_sec: 180,
+                  },
+                }),
+                // 模拟极速切换：首轮 /healthz 探测时新容器已恢复且 updating=false
+                fetch: async () => ({
+                  ok: true,
+                  status: 200,
+                  json: async () => ({ ok: true, version: healthVer, updating: false }),
+                }),
+                renderGpuStage() {},
+                renderCockpit() {},
+                applyOrphanVisibility() {},
+                pruneStartingSlotIds() {},
+                hasManagedMachineForOrb: () => false,
+                isKeepaliveRunningForOrb: () => false,
+                showToast(m) { toasts.push(String(m)); },
+                pushLocalEvent() {},
+                maybeBrowserNotify() {},
+                triggerMilestone() {},
+                dismissMilestone() {},
+                resolveDisplayEndpoint: (ep) => ep,
+                gpuShort: (g) => String(g || ""),
+                fetchLogs: async () => {},
+                loadOrbKeepaliveLogs() {},
+                fetchUpdateStatus: async () => ({}),
+              };
+              sandbox.window = {
+                location: {
+                  href: "https://console.example.com/?tab=overview",
+                  replace(u) { replacedUrls.push(String(u)); },
+                  reload() { replacedUrls.push("RELOAD"); },
+                },
+              };
+              vm.createContext(sandbox);
+              const code = [
+                extractFn("resolveEffectiveMaintenance"),
+                extractFn("syncStatus"),
+                `(function () {
+                  ${extractFn("stopUpdatePolling")}
+                  window.stopUpdatePolling = stopUpdatePolling;
+                  ${extractFn("evaluateUpdateRestartProbe")}
+                  ${extractFn("buildCacheBustedReloadUrl")}
+                  ${extractFn("watchServerRestartAfterUpdate")}
+                  window.watchServerRestartAfterUpdate = watchServerRestartAfterUpdate;
+                })();`,
+              ].join("\n\n");
+              vm.runInContext(code, sandbox);
+
+              await sandbox.syncStatus();
+              const timerId = sandbox.App.updateRestartWatchTimer;
+              const tick = intervals.get(timerId);
+              if (typeof tick !== "function") throw new Error("watch timer not started");
+              await tick();
+              const out = {
+                reloadPending: sandbox.App.updateReloadPending,
+                timerAfterTick: sandbox.App.updateRestartWatchTimer,
+                replacedUrls,
+                toasts,
+              };
+              sandbox.window.stopUpdatePolling();
+              return out;
+            }
+
+            (async () => {
+              // 同版本 docker_deploy（targetVer 为空，evaluateUpdateRestartProbe 不会命中版本变化，纯靠 initialSawUpdating+allowSameVerReload 立即刷新）
+              const dockerRes = await runCase("docker_deploy", "6.9.2", "", "6.9.2");
+              // 反例：hot_update 升级目标 6.9.2，但首轮仍返回旧版 6.9.1 且未断连，绝不得误刷
+              const hotRes = await runCase("hot_update", "6.9.1", "6.9.2", "6.9.1");
+              console.log(JSON.stringify({ dockerRes, hotRes }));
+            })().catch((e) => { console.error(e); process.exit(1); });
+        """
+        proc = subprocess.run(
+            ["node", "-e", node_code, str(ROOT_DIR / "web" / "index.html")],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, msg=f"Node vm 失败: {proc.stderr}")
+        res = json.loads(proc.stdout.strip())
+        # 同版本 docker_deploy 极速切换 -> 首轮探测即刻刷新
+        self.assertTrue(res["dockerRes"]["reloadPending"])
+        self.assertEqual(res["dockerRes"]["timerAfterTick"], 0)
+        self.assertEqual(len(res["dockerRes"]["replacedUrls"]), 1)
+        self.assertIn("_upd=6.9.2_", res["dockerRes"]["replacedUrls"][0])
+        # 反例：hot_update 同版本未断连不得在首轮误刷
+        self.assertFalse(res["hotRes"]["reloadPending"])
+        self.assertEqual(res["hotRes"]["replacedUrls"], [])
+
+    def test_write_deploying_state_redacts_secrets_in_disk_and_mirror(self):
+        """Review Low #5 回归：write_deploying_state 落盘 0600 与 0644 公开镜像文件前必须脱敏所有凭据。"""
+        with tempfile.TemporaryDirectory(prefix="colab-deploy-redact-") as td:
+            priv = Path(td) / "private"
+            mirror = Path(td) / "mirror" / "maintenance-state.json"
+            dirty_msg = (
+                "更新异常 https://alice:superpass123@example.com/a "
+                "Authorization: Bearer eyJhbGciOiJ_secret_tok "
+                "sk-live1234567890abcdef token=my_raw_tok_999"
+            )
+            with mock.patch.dict(os.environ, {"COLAB_MAINTENANCE_MIRROR_FILE": str(mirror)}):
+                updater.write_deploying_state(
+                    priv,
+                    stage="building",
+                    source="hot_update",
+                    from_version="6.9.1",
+                    target_version="6.9.2",
+                    message=dirty_msg,
+                )
+                raw_priv = updater.get_deploying_state_path(priv).read_text(encoding="utf-8")
+                raw_mirror = mirror.read_text(encoding="utf-8")
+                read_back = updater.read_deploying_state(priv)["message"]
+
+            for secret in ("superpass123", "eyJhbGciOiJ_secret_tok", "sk-live1234567890abcdef", "my_raw_tok_999"):
+                self.assertNotIn(secret, raw_priv)
+                self.assertNotIn(secret, raw_mirror)
+                self.assertNotIn(secret, read_back)
 
 
 if __name__ == "__main__":

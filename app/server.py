@@ -229,9 +229,24 @@ CACHE_RESULT_ZH = {
 }
 
 
+_KEEPALIVE_USAGE_B64_STRIP_RE = re.compile(r"\s*\busage_b64=[A-Za-z0-9_-]{4,16384}={0,2}")
+_POST_RESTART_KA_GRACE_SEC = 45.0
+_POST_RESTART_KA_GRACE_UNTIL = 0.0
+_POST_RESTART_KA_LOCK = threading.Lock()
+
+
+def _strip_internal_keepalive_tokens(text):
+    """剥离保活日志/状态中仅供后台同步解析的 usage_b64=... 内部编码串，保持面向用户的展示清爽可读。"""
+    s = str(text or "")
+    if "usage_b64=" not in s:
+        return s
+    s = _KEEPALIVE_USAGE_B64_STRIP_RE.sub("", s)
+    return re.sub(r"\s+([）)])", r"\1", s).strip()
+
+
 def humanize_log_text(text):
     """将英文 CLI/脚本日志转译为易懂的简体中文提示，同时保留关键状态码与参数。"""
-    s = (text or "").strip()
+    s = _strip_internal_keepalive_tokens(text).strip()
     if not s:
         return ""
 
@@ -4059,7 +4074,7 @@ def parse_keepalive_info(active_sess, pid, cfg, account_id="default"):
         return info
 
     kind, last_time_str, detail = head_match.group(1), head_match.group(2), head_match.group(3).strip()
-    info["detail"] = detail
+    info["detail"] = _strip_internal_keepalive_tokens(detail)
     info["last_beat"] = last_time_str.split(" ")[-1]
 
     # 解析双保险内核 + Torch 结构化字段
@@ -9681,53 +9696,273 @@ def _has_preserved_session_for_resume():
     return False
 
 
-def _auto_resume_after_restart(max_age_seconds=RESUME_MAX_AGE_SECONDS):
-    """新容器启动时检测热重启标记：在有效窗口内自动无损续接调度与保活，绝不漏接被回收。"""
-    if not RESUME_FILE.is_file():
-        return {"resumed": False, "reason": "no_marker"}
-    marker = read_env_kv(RESUME_FILE)
-    if is_stopping() or _is_explicit_stop_active():
-        RESUME_FILE.unlink(missing_ok=True)
-        return {"resumed": False, "reason": "explicit_stop"}
-    now = int(time.time())
-    detached_at = clamp_int(marker.get("DETACHED_AT", 0), 0, 2**31 - 1, 0)
-    if detached_at <= 0 or (now - detached_at) > max(1, int(max_age_seconds)):
-        RESUME_FILE.unlink(missing_ok=True)
-        return {"resumed": False, "reason": "expired"}
-    existing_pid, _ = get_running_process()
-    if existing_pid:
-        RESUME_FILE.unlink(missing_ok=True)
-        return {"resumed": False, "reason": "already_running"}
-    end_epoch = clamp_int(marker.get("END_EPOCH", 0), 0, 2**31 - 1, 0)
-    if end_epoch > 0 and now >= end_epoch:
-        RESUME_FILE.unlink(missing_ok=True)
-        return {"resumed": False, "reason": "window_closed"}
-    was_paused = str(marker.get("PAUSED", "0")).strip() == "1"
-    if was_paused and not _has_preserved_session_for_resume():
-        RESUME_FILE.unlink(missing_ok=True)
-        return {"resumed": False, "reason": "was_paused_idle"}
-    if not META_FILE.is_file():
-        RESUME_FILE.unlink(missing_ok=True)
-        return {"resumed": False, "reason": "no_meta"}
+def _mark_post_restart_keepalive_grace(seconds=_POST_RESTART_KA_GRACE_SEC):
+    global _POST_RESTART_KA_GRACE_UNTIL
     try:
-        res = subprocess.run(
-            ["bash", str(ROOT / "scripts" / "ninfer" / "daily-window.sh"), "resume"],
-            cwd=str(ROOT),
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            timeout=15,
+        dur = max(0.0, float(seconds))
+    except (TypeError, ValueError):
+        dur = _POST_RESTART_KA_GRACE_SEC
+    with _POST_RESTART_KA_LOCK:
+        _POST_RESTART_KA_GRACE_UNTIL = max(_POST_RESTART_KA_GRACE_UNTIL, time.monotonic() + dur)
+
+
+def _get_post_restart_keepalive_grace_remaining():
+    with _POST_RESTART_KA_LOCK:
+        rem = _POST_RESTART_KA_GRACE_UNTIL - time.monotonic()
+    return max(0, int(rem + 0.999)) if rem > 0 else 0
+
+
+def _resume_standalone_keepalives_after_restart():
+    """新容器或热重启启动时，自动为已布防（keepalive-*.meta.json）的独立保活会话恢复 keepalive.sh，避免升级重启后误报保活中断。"""
+    if is_stopping() or _is_explicit_stop_active():
+        return {"resumed": [], "skipped": "explicit_stop"}
+    resumed = []
+    skipped = []
+    try:
+        meta_files = sorted(PRIVATE_DIR.glob("keepalive-*.meta.json"))
+    except OSError:
+        meta_files = []
+    if not meta_files:
+        return {"resumed": resumed, "skipped": skipped}
+    try:
+        cfg = load_config()
+    except Exception:
+        cfg = {}
+    valid_aids = {account_pool.DEFAULT_ACCOUNT_ID}
+    try:
+        for acct in account_pool.list_accounts(PRIVATE_DIR):
+            aid_item = str((acct or {}).get("id") or "").strip().lower()
+            if aid_item:
+                valid_aids.add(aid_item)
+    except Exception:
+        pass
+    for mp in meta_files:
+        try:
+            meta = json.loads(mp.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError, ValueError):
+            skipped.append({"file": mp.name, "reason": "bad_json"})
+            continue
+        if not isinstance(meta, dict) or meta.get("armed") is not True:
+            skipped.append({"file": mp.name, "reason": "not_armed"})
+            continue
+        sess = str(meta.get("session") or "").strip()
+        aid, ok_id = account_pool.parse_account_id(meta.get("account_id"))
+        if not sess or not SESSION_NAME_RE.match(sess) or not ok_id or aid not in valid_aids:
+            skipped.append({"file": mp.name, "reason": "invalid_target"})
+            continue
+        if is_keepalive_running(sess, account_id=aid):
+            skipped.append({"session": sess, "account_id": aid, "reason": "already_running"})
+            continue
+        ka_key = account_pool.account_scoped_key(aid, sess)
+        st_path = PRIVATE_DIR / f"keepalive-{ka_key}.status"
+        if st_path.is_file():
+            try:
+                st_txt = st_path.read_text(encoding="utf-8", errors="ignore").strip()
+                if st_txt == "GONE" or st_txt.startswith("GONE "):
+                    skipped.append({"session": sess, "account_id": aid, "reason": "already_gone"})
+                    continue
+            except OSError:
+                pass
+        ok_start, msg_start = start_session_keepalive(sess, cfg=cfg, account_id=aid)
+        if ok_start:
+            resumed.append({"session": sess, "account_id": aid, "msg": msg_start})
+            print(f"[hot-resume] 已自动恢复独立保活：{sess}（账号：{aid}）", flush=True)
+        else:
+            skipped.append({"session": sess, "account_id": aid, "reason": msg_start})
+    if resumed:
+        _mark_post_restart_keepalive_grace()
+    return {"resumed": resumed, "skipped": skipped}
+
+
+def _get_maintenance_snapshot(keepalive_info=None, cloud_items=None):
+    """合成当前脱敏更新/维护态快照（融合磁盘 .deploying.json、内存热更新进度与重启后保活恢复宽限期）。"""
+    disk = updater.read_deploying_state(PRIVATE_DIR)
+    active = bool(disk.get("active"))
+    stage = str(disk.get("stage") or "")
+    source = str(disk.get("source") or "")
+    from_ver = str(disk.get("from_version") or APP_VERSION)
+    target_ver = str(disk.get("target_version") or "")
+    message = str(disk.get("message") or "")
+    started_at = int(disk.get("started_at") or 0)
+    updated_at = int(disk.get("updated_at") or 0)
+    elapsed_sec = int(disk.get("elapsed_sec") or 0)
+    ttl_sec = int(disk.get("ttl_sec") or 0)
+
+    if not is_dev_test_mode():
+        try:
+            snap = get_update_manager().get_snapshot(auto_update_enabled=False, include_runtime=False)
+            apply_st = snap.get("apply_state") if isinstance(snap, dict) else {}
+            if isinstance(apply_st, dict) and (apply_st.get("in_progress") or apply_st.get("stage") == "restarting"):
+                now = int(time.time())
+                mem_started = int(apply_st.get("started_at") or started_at or now)
+                mem_updated = int(apply_st.get("updated_at_epoch") or mem_started)
+                mem_ttl = ttl_sec or updater.DEFAULT_DEPLOYING_TTL_SEC
+                if (now - mem_updated) <= mem_ttl and (now - mem_started) <= max(mem_ttl * 2, 600):
+                    active = True
+                    stage = str(apply_st.get("stage") or stage or "starting")
+                    source = "hot_update"
+                    from_ver = APP_VERSION
+                    target_ver = str(apply_st.get("target_version") or target_ver or "")
+                    message = str(apply_st.get("message") or message or "正在执行在线更新…")
+                    started_at = mem_started
+                    updated_at = mem_updated
+                    elapsed_sec = max(0, now - started_at)
+                    ttl_sec = mem_ttl
+        except Exception:
+            pass
+
+    grace_rem = 0 if (is_stopping() or _is_explicit_stop_active()) else _get_post_restart_keepalive_grace_remaining()
+    ka_recovering = False
+    if grace_rem > 0:
+        recovering_states = ("STARTING", "IDLE", "STALE")
+        if isinstance(keepalive_info, dict) and str(keepalive_info.get("status") or "") in recovering_states:
+            ka_recovering = True
+        elif isinstance(cloud_items, list):
+            for it in cloud_items:
+                ka = it.get("keepalive") if isinstance(it, dict) else None
+                if isinstance(ka, dict) and str(ka.get("status") or "") in recovering_states:
+                    ka_recovering = True
+                    break
+        else:
+            try:
+                for mp in PRIVATE_DIR.glob("keepalive-*.meta.json"):
+                    try:
+                        mdata = json.loads(mp.read_text(encoding="utf-8"))
+                    except (OSError, json.JSONDecodeError, ValueError):
+                        continue
+                    if not isinstance(mdata, dict) or mdata.get("armed") is not True:
+                        continue
+                    st_f = PRIVATE_DIR / (mp.name[: -len(".meta.json")] + ".status")
+                    if st_f.is_file():
+                        head = st_f.read_text(encoding="utf-8", errors="ignore").strip()
+                        if not (head == "GONE" or head.startswith("GONE ") or head.startswith("ALIVE ")):
+                            ka_recovering = True
+                            break
+                    else:
+                        ka_recovering = True
+                        break
+            except OSError:
+                pass
+
+    safe_msg = redact_secrets(message)[:240] if (active and message) else ""
+    return {
+        "active": bool(active),
+        "stage": stage,
+        "source": source,
+        "from_version": from_ver if active else "",
+        "target_version": target_ver if active else "",
+        "message": safe_msg,
+        "started_at": started_at if active else 0,
+        "updated_at": updated_at if active else 0,
+        "elapsed_sec": elapsed_sec if active else 0,
+        "ttl_sec": ttl_sec if active else 0,
+        "keepalive_recovering": bool(ka_recovering),
+        "keepalive_grace_remaining_sec": grace_rem if ka_recovering else 0,
+    }
+
+
+_STARTUP_KEEPALIVE_RECOVERY_LOCK = threading.Lock()
+
+
+def _run_startup_keepalive_recovery(max_age_seconds=RESUME_MAX_AGE_SECONDS):
+    """启动时串行执行保活自愈：先重载旧保活脚本，再补拉独立保活与续接调度，杜绝并发双起 keepalive.sh。"""
+    with _STARTUP_KEEPALIVE_RECOVERY_LOCK:
+        reloaded = []
+        try:
+            reloaded = _reload_stale_keepalives_after_restart()
+            if reloaded:
+                _mark_post_restart_keepalive_grace()
+        except Exception as exc:
+            print(f"[hot-resume] 启动重载旧保活脚本异常（继续执行独立保活恢复）：{exc}", flush=True)
+        resume_res = _auto_resume_after_restart(max_age_seconds=max_age_seconds)
+        return {"reloaded": reloaded, "resume": resume_res}
+
+
+def _auto_resume_after_restart(max_age_seconds=RESUME_MAX_AGE_SECONDS):
+    """新容器启动时检测热重启标记：在有效窗口内自动无损续接调度与独立保活，并在完成后收口更新维护标记。"""
+    deploy_state = updater.read_deploying_state(PRIVATE_DIR)
+    should_clear_deploy = bool(
+        deploy_state.get("active")
+        and not (deploy_state.get("source") == "docker_deploy" and deploy_state.get("stage") == "building")
+        and (
+            deploy_state.get("stage") in ("restarting", "resuming_keepalive")
+            or deploy_state.get("source") == "hot_update"
         )
-        RESUME_FILE.unlink(missing_ok=True)
-        msg = (res.stdout or res.stderr or "").strip()
-        if res.returncode == 0:
-            print(f"[hot-resume] 热重启自动接管成功：{msg}", flush=True)
-            return {"resumed": True, "reason": "ok", "msg": msg}
-        print(f"[hot-resume] 热重启续接未拉起（rc={res.returncode}）：{msg}", flush=True)
-        return {"resumed": False, "reason": "resume_failed", "msg": msg}
-    except Exception as exc:
-        RESUME_FILE.unlink(missing_ok=True)
-        return {"resumed": False, "reason": f"error:{type(exc).__name__}"}
+    )
+    if should_clear_deploy:
+        updater.write_deploying_state(
+            PRIVATE_DIR,
+            stage="resuming_keepalive",
+            source=deploy_state.get("source") or "hot_update",
+            from_version=deploy_state.get("from_version") or "",
+            target_version=deploy_state.get("target_version") or APP_VERSION,
+            message=f"已切换至 v{APP_VERSION}，正在恢复云端实例保活心跳…",
+            ttl_sec=deploy_state.get("ttl_sec") or updater.DEFAULT_DEPLOYING_TTL_SEC,
+            started_at=deploy_state.get("started_at") or None,
+        )
+
+    standalone_res = _resume_standalone_keepalives_after_restart()
+    legacy_res = {"resumed": False, "reason": "no_marker"}
+
+    if RESUME_FILE.is_file():
+        marker = read_env_kv(RESUME_FILE)
+        if is_stopping() or _is_explicit_stop_active():
+            RESUME_FILE.unlink(missing_ok=True)
+            legacy_res = {"resumed": False, "reason": "explicit_stop"}
+        else:
+            now = int(time.time())
+            detached_at = clamp_int(marker.get("DETACHED_AT", 0), 0, 2**31 - 1, 0)
+            existing_pid, _ = get_running_process()
+            end_epoch = clamp_int(marker.get("END_EPOCH", 0), 0, 2**31 - 1, 0)
+            was_paused = str(marker.get("PAUSED", "0")).strip() == "1"
+            if detached_at <= 0 or (now - detached_at) > max(1, int(max_age_seconds)):
+                RESUME_FILE.unlink(missing_ok=True)
+                legacy_res = {"resumed": False, "reason": "expired"}
+            elif existing_pid:
+                RESUME_FILE.unlink(missing_ok=True)
+                legacy_res = {"resumed": False, "reason": "already_running"}
+            elif end_epoch > 0 and now >= end_epoch:
+                RESUME_FILE.unlink(missing_ok=True)
+                legacy_res = {"resumed": False, "reason": "window_closed"}
+            elif was_paused and not _has_preserved_session_for_resume():
+                RESUME_FILE.unlink(missing_ok=True)
+                legacy_res = {"resumed": False, "reason": "was_paused_idle"}
+            elif not META_FILE.is_file():
+                RESUME_FILE.unlink(missing_ok=True)
+                legacy_res = {"resumed": False, "reason": "no_meta"}
+            else:
+                try:
+                    res = subprocess.run(
+                        ["bash", str(ROOT / "scripts" / "ninfer" / "daily-window.sh"), "resume"],
+                        cwd=str(ROOT),
+                        stdin=subprocess.DEVNULL,
+                        capture_output=True,
+                        text=True,
+                        timeout=15,
+                    )
+                    RESUME_FILE.unlink(missing_ok=True)
+                    msg = (res.stdout or res.stderr or "").strip()
+                    if res.returncode == 0:
+                        print(f"[hot-resume] 热重启自动接管成功：{msg}", flush=True)
+                        legacy_res = {"resumed": True, "reason": "ok", "msg": msg}
+                    else:
+                        print(f"[hot-resume] 热重启续接未拉起（rc={res.returncode}）：{msg}", flush=True)
+                        legacy_res = {"resumed": False, "reason": "resume_failed", "msg": msg}
+                except Exception as exc:
+                    RESUME_FILE.unlink(missing_ok=True)
+                    legacy_res = {"resumed": False, "reason": f"error:{type(exc).__name__}"}
+
+    if should_clear_deploy:
+        updater.clear_deploying_state(PRIVATE_DIR)
+
+    if standalone_res.get("resumed"):
+        return {
+            "resumed": True,
+            "reason": legacy_res.get("reason") if legacy_res.get("resumed") else "standalone_keepalive",
+            "standalone_resumed": standalone_res["resumed"],
+            "legacy": legacy_res,
+        }
+    return {**legacy_res, "standalone_resumed": []}
 
 
 def wake_paused_process(pid):
@@ -11921,7 +12156,14 @@ class ConsoleHandler(http.server.BaseHTTPRequestHandler):
             return
 
         if path == "/healthz":
-            self.send_json({"ok": True, "service": "colab-gpu-console", "version": APP_VERSION})
+            maint = _get_maintenance_snapshot()
+            self.send_json({
+                "ok": True,
+                "service": "colab-gpu-console",
+                "version": APP_VERSION,
+                "updating": bool(maint.get("active")),
+                "maintenance": maint,
+            })
             return
 
         if path.startswith("/v1/"):
@@ -14685,6 +14927,10 @@ class ConsoleHandler(http.server.BaseHTTPRequestHandler):
                     check_interval_sec=_get_update_check_interval_sec(cfg),
                 )
             ),
+            "maintenance": _get_maintenance_snapshot(
+                keepalive_info=keepalive_info,
+                cloud_items=(cloud.get("items") if isinstance(cloud, dict) else None),
+            ),
             "timestamp": datetime.now().strftime("%H:%M:%S"),
         })
 
@@ -15049,8 +15295,7 @@ if __name__ == "__main__":
 
         signal.signal(signal.SIGTERM, _on_sigterm)
         threading.Thread(target=ensure_unified_gateway, daemon=True).start()
-        threading.Thread(target=_auto_resume_after_restart, daemon=True).start()
-        threading.Thread(target=_reload_stale_keepalives_after_restart, daemon=True).start()
+        threading.Thread(target=_run_startup_keepalive_recovery, daemon=True).start()
         threading.Thread(target=_startup_history_housekeep, daemon=True).start()
         threading.Thread(target=fetch_status_probes, daemon=True).start()
         threading.Thread(target=model_catalog.scan_drive_files, args=(PRIVATE_DIR, True), daemon=True).start()
