@@ -56,7 +56,7 @@ import updater  # noqa: E402
 
 MAX_MACHINES = account_pool.MAX_MACHINES
 
-APP_VERSION = "6.9.4"
+APP_VERSION = "6.10.0"
 HOST = os.environ.get("COLAB_CONSOLE_HOST", "127.0.0.1")
 PORT = int(os.environ.get("COLAB_CONSOLE_PORT", "18888"))
 CONSOLE_AUTH_TOKEN = os.environ.get("COLAB_CONSOLE_AUTH_TOKEN", "").strip()
@@ -15827,8 +15827,7 @@ def _startup_history_housekeep():
         pass
 
 
-def main():
-    global _ACTIVE_HTTPD, _CONSOLE_AUTH_BOOTSTRAPPED
+if __name__ == "__main__":
     ensure_ssh_keypair()
     _CONSOLE_AUTH_BOOTSTRAPPED = True
     if not console_auth.is_auth_disabled_by_env():
@@ -15874,7 +15873,3 @@ def main():
     if _SERVER_REEXEC_REQUESTED.is_set():
         print("[updater] 端口已释放，正在执行原地无感热重启以加载新版本...", flush=True)
         os.execv(sys.executable, [sys.executable, "-B", str(Path(__file__).resolve()), *sys.argv[1:]])
-
-
-if __name__ == "__main__":
-    main()

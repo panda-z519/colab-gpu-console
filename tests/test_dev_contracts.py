@@ -692,6 +692,15 @@ class DevContractsGuardTest(unittest.TestCase):
         )
         self.assertIn(f'id="btnVersionUpdate" title="查看当前版本、检查更新或一键在线热更新">v{app_ver}</button>', html)
         self.assertIn(f'id="iosMobVersionVal">v{app_ver} ›</span>', html)
+        login_html = (ROOT / "web" / "login.html").read_text(encoding="utf-8")
+        self.assertIn(
+            f'<span class="ver-pill">v{app_ver}</span>',
+            login_html,
+            msg=(
+                f"版本号不一致：web/login.html 未包含 v{app_ver}。\n"
+                "修复建议：同步修改 web/login.html 顶部的 ver-pill 版本号。"
+            ),
+        )
 
     def test_no_secrets_or_personal_paths_in_production_files(self):
         """契约 7.2：生产代码、前端、脚本、容器配置与文档严禁硬编码个人绝对路径或真实密钥。"""

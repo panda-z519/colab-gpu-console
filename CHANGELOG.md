@@ -1,5 +1,24 @@
 # 更新日志（Changelog）
 
+## [6.10.0] - 2027-01-01
+
+### 新功能与安全加固
+
+- **内置管理员登录门禁，可替代外部反代登录认证（`app/console_auth.py`、`app/server.py`、`web/login.html`）**：
+  - 新增纯标准库认证模块 `app/console_auth.py` 与零外链独立登录页 `web/login.html`，默认自动初始化 `${COLAB_PRIVATE_DIR}/credentials/console_auth.json`（`0600` 原子落盘，默认账号 `admin`、默认密码 `colab-admin`），并在首次初始化时于启动日志打印安全提醒。
+  - 支持在配置文件中直接修改账号或写入临时明文密码（服务自动实时迁移为 `scrypt` 随机盐哈希并清除明文；非法明文不降级为默认密码并自动清盘）；支持环境变量 `COLAB_CONSOLE_AUTH_USER` / `COLAB_CONSOLE_AUTH_PASS` / `COLAB_CONSOLE_AUTH_DISABLED`。
+  - 完整安全防护：`HttpOnly; SameSite=Lax`（HTTPS / 可信反代自动加 `Secure`）会话 Cookie、持久化会话表（`0600`）、同源 CSRF 校验、IP 滑动窗口防爆破限流（15 分钟内连续失败 5 次锁定 15 分钟并返回 `429 Retry-After`，反代下按最右可信 `X-Real-IP` / `X-Forwarded-For` 解析防伪造）、防账号枚举提示；登录页提供静态折叠「首次登录 / 忘记密码？」指引，登录前绝不泄露默认密码状态，使用默认密码登录后弹出强化引导卡片提示立即修改。
+  - 同端口 `/v1/*` 推理网关在登录门禁启用且未配置 `API_TOKEN` 时强制 Fail-Closed 拦截，并扩展 `redact_secrets` 覆盖 `cgc_pat_*`、`sk-colab-*`、`scrypt$`/`pbkdf2_sha256$` 哈希及引号敏感键值（防 ReDoS）。
+- **后台「安全与密钥」设置页与脚本令牌管理（`web/index.html`、`app/server.py`）**：
+  - 系统设置弹窗新增第 5 个标签页「安全与密钥」，统一提供管理员账号修改、登录密码修改（需校验当前密码、内置防爆破限流、强密码一键生成与 4 段强度评估、修改后自动撤销其他设备会话）、推理网关 `API_TOKEN` 获取/复制/热轮换（原位保留 `.env` 注释与 `export ` 前缀并热同步运行中网关；环境变量托管时只读保护）、控制台脚本个人访问令牌（`cgc_pat_*`，仅存 SHA-256 哈希、创建时一次性展示与随时吊销）、全部设备下线以及顶栏退出登录按钮。
+  - 所有密码与密钥输入框统一采用无边框内联 SVG 眼睛图标切换显隐，全面适配 `320px`/`375px` 移动端窄屏防挤压溢出；新增 `tests/test_console_auth.py` 16 组后端单测、安全反例与前端真执行测试，同步更新 `scripts/check.sh`、`scripts/dev-local.sh`、`docker-compose.yml` 与契约文档。
+
+### 升级说明
+
+- **零依赖变更，支持一键在线热更新**：现有部署可直接通过控制台「检查更新 → 一键在线热更新」升级至 `v6.10.0`（或使用 `bash scripts/deploy-update.sh` 固化镜像，不释放运行中 GPU）。
+- **存量用户首次升级登录后务必改密**：升级重启后首次访问控制台将自动跳转至内置登录页 `/login`，请使用默认账号 `admin` 与默认密码 `colab-admin` 登录（登录页内「首次登录 / 忘记密码？」亦有说明），进入后请按提示立即修改密码；亦可先编辑 `private/credentials/console_auth.json` 再重启。
+- **使用反代替代 Cloudflare Access 提醒**：若通过 Nginx / Caddy / Cloudflare Tunnel 暴露公网，建议在配置中开启 `COLAB_TRUST_PROXY_HEADERS=1` 并由反代覆写 `X-Real-IP` 与 `X-Forwarded-Proto: https`，确认新登录页工作正常后再移除旧的外部登录认证。
+
 ## [6.9.4] - 2027-01-01
 
 ### 高并发与低延迟全链路优化（零遥测）
