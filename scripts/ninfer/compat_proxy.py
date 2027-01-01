@@ -2201,15 +2201,14 @@ def get_effective_max_context(spec: dict):
         return None
     engine = str(spec.get("engine") or "").strip()
     engine_args = spec.get("engine_args") if isinstance(spec.get("engine_args"), dict) else {}
-    raw = None
-    if engine == "llama.cpp" and engine_args.get("ctx_size") is not None:
-        raw = engine_args.get("ctx_size")
-    else:
-        raw = spec.get("max_context")
     try:
-        val = int(raw)
+        if engine == "llama.cpp":
+            # 远端独立脚本，与 model_catalog.request_context_limit 保持一致。
+            total = int(engine_args.get("ctx_size") or min(int(spec.get("max_context") or 32768), 65536))
+            return max(1, total // max(1, int(engine_args.get("parallel") or 4)))
+        val = int(spec.get("max_context"))
         return val if val > 0 else None
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
 
 
@@ -2243,9 +2242,17 @@ def enrich_models_payload(payload: dict, spec: dict) -> dict:
                     if orig_id and orig_id != spec_model_id:
                         item["x_upstream_model_id"] = orig_id
             if max_ctx is not None and engine != "sd.cpp":
-                item["context_length"] = max_ctx
-                item["max_context"] = max_ctx
-                item["max_model_len"] = max_ctx
+                limit = max_ctx
+                if engine == "llama.cpp":
+                    meta = item.get("meta")
+                    # llama-server 原生单槽上限是 meta.n_ctx，训练长度不代表可用容量。
+                    native_ctx = meta.get("n_ctx") if isinstance(meta, dict) else None
+                    for live in (item.get("context_length"), item.get("max_context"), item.get("max_model_len"), native_ctx):
+                        if type(live) is int and live > 0:
+                            limit = min(limit, live)
+                item["context_length"] = limit
+                item["max_context"] = limit
+                item["max_model_len"] = limit
             if engine:
                 item["x_engine"] = engine
             if modality:

@@ -783,6 +783,126 @@ class PerMachinePreflightBackendTest(unittest.TestCase):
         legacy_mock.assert_not_called()
         slot_mock.assert_not_called()
 
+    def test_http_start_defers_uncached_hf_size_and_ignores_keepalive_model(self):
+        a2, a3 = self.add_accounts("副2", "副3")
+        usage = {"known": True, "balance": 80.0, "rate": 0.0, "assignments": 0, "error": ""}
+        cloud = {"known": True, "items": [], "error": ""}
+        repo, filename = "DemoOrg/Uncached", "uncached.gguf"
+        uncached = {"repo": repo, "file": filename, "assets": [{"name": filename, "repo": repo}],
+                    "engine_args": {"parallel": 8}}
+        stale = {"file": "stale.gguf", "engine_args": {"parallel": "16"}, "size_bytes": "stale"}
+        for found in (True, False):
+            with self.subTest(found=found):
+                def lookup(requested_repo, **kwargs):
+                    if requested_repo != repo:
+                        return {"ok": False, "http_status": 503, "msg": "offline"}
+                    if not found:
+                        return {"ok": False, "http_status": 404, "msg": "HF 404: missing model"}
+                    server.model_catalog._put_cached_hf_asset_meta(repo, filename, 4 * GIB, "")
+                    return {"ok": True}
+
+                patches = self.probe_patches(usage, cloud, extra={a2: (usage, cloud), a3: (usage, cloud)})
+                start = mock.Mock(return_value=(True, "已独立启动", 200))
+                patches.extend([
+                    mock.patch.object(server.model_catalog, "HF_META_CACHE", {}),
+                    mock.patch.object(server.model_catalog, "list_hf_model_files", side_effect=lookup),
+                    mock.patch.object(server, "start_independent_slot", start),
+                ])
+                config = {"autoCacheDrive": False, "machines": [
+                    machine(1, "default", HF_MODEL), machine(2, a2, uncached), machine(3, a3, stale, keepalive=True),
+                ]}
+                st, data = self.run_with(patches, lambda: self.post_action({"action": "start", "config": config}))
+                self.assertEqual(st, 200, data)
+                expected = [1, 2, 3] if found else [1, 3]
+                self.assertEqual(data["started"], expected)
+                self.assertEqual([c.args[0] for c in start.call_args_list], expected)
+                machines = start.call_args_list[0].args[1]["machines"]
+                self.assertIsNone(machines[2]["selectedModel"])
+                if found:
+                    self.assertEqual(machines[1]["selectedModel"]["size_bytes"], 4 * GIB)
+                    self.assertEqual(machines[1]["selectedModel"]["engine_args"], {"parallel": 8})
+                    self.assertFalse(data["skipped"])
+                else:
+                    self.assertEqual([row["slot_id"] for row in data["skipped"]], [2])
+                    self.assertEqual(data["skipped"][0]["status"], "pending")
+                    self.assertIn("HF 404", data["skipped"][0]["reason"])
+
+    def test_restart_slot_resolves_missing_size_before_stopping(self):
+        aid, = self.add_accounts("副2")
+        repo, name = "DemoOrg/Restart", "restart.gguf"
+        model = {"file": name, "repo": repo, "engine_args": {"parallel": 8}}
+        for shape, sid, payload in (
+            ("top", 1, {"config": {"selectedModel": model, "gpuPool": ["g4"], "machines": []}}),
+            ("default", 1, {"config": {"machines": [machine(1, "default", model)]}}),
+            ("override", 1, {"slot_config": machine(1, "default", model)}),
+            ("combined", 1, {"config": {"machines": [machine(1, "default", keepalive=True)]},
+                             "slot_config": machine(1, "default", model)}),
+            ("multi", 2, {"config": {"machines": [machine(1, "default", keepalive=True), machine(2, aid, model)]}}),
+        ):
+            events = []
+            body = {"action": "restart_slot", "slot_id": sid, **payload}
+
+            def resolve(requested_repo, **kwargs):
+                events.append("lookup")
+                self.assertEqual(requested_repo, repo)
+                if not found:
+                    return {"ok": False, "http_status": 404, "msg": "HF 404"}
+                server.model_catalog._put_cached_hf_asset_meta(repo, name, 4 * GIB, "")
+                return {"ok": True}
+
+            original_save = server.save_config
+
+            def save(cfg):
+                events.append("save")
+                return original_save(cfg)
+
+            with self.subTest(shape=shape), \
+                 mock.patch.object(server, "CONFIG_FILE", self.private_dir / f"{shape}.json"), \
+                 mock.patch.object(server.model_catalog, "HF_META_CACHE", {}), \
+                 mock.patch.object(server, "_get_drive_scan", return_value=DRIVE_DOWN), \
+                 mock.patch.object(server.model_catalog, "list_hf_model_files", side_effect=resolve), \
+                 mock.patch.object(server, "get_slot_worker_pid", return_value=12345), \
+                 mock.patch.object(server, "save_config", side_effect=save) as saved, \
+                 mock.patch.object(server, "stop_independent_slot", side_effect=lambda _: events.append("stop") or {"ok": True}) as stop, \
+                 mock.patch.object(server, "start_independent_slot", return_value=(True, "ok", 200)) as start:
+                found = False
+                st, data = self.post_action(body)
+                self.assertEqual(st, 400, data)
+                self.assertIn("HF 404", data["msg"])
+                self.assertEqual(events, ["lookup"])
+                saved.assert_not_called()
+                stop.assert_not_called()
+                start.assert_not_called()
+                self.assertFalse(server.CONFIG_FILE.exists())
+
+                found = True
+                events.clear()
+                st, data = self.post_action(body)
+                self.assertEqual(st, 200, data)
+                self.assertEqual(events, ["lookup"] + (["save"] if "config" in payload else []) + ["stop"])
+                start.assert_called_once()
+                cfg = start.call_args.args[1]
+                target = server._resolve_slot_config_from_cfg(sid, cfg, start.call_args.kwargs["slot_override"])
+                self.assertEqual(target["selectedModel"]["size_bytes"], 4 * GIB)
+                if "slot_config" not in payload:
+                    persisted = json.loads(server.CONFIG_FILE.read_text(encoding="utf-8"))
+                    if sid == 1:
+                        self.assertEqual(persisted["selectedModel"]["size_bytes"], 4 * GIB)
+                    if persisted["machines"]:
+                        self.assertEqual(persisted["machines"][sid - 1]["selectedModel"]["assets"][0]["size"], 4 * GIB)
+
+    def test_restart_slot_keepalive_override_and_start_validation_error(self):
+        override = machine(1, "default", {"repo": "DemoOrg/Stale", "file": "old.gguf"}, keepalive=True)
+        body = {"action": "restart_slot", "slot_id": 1, "slot_config": override}
+        with mock.patch.object(server, "_get_drive_scan", return_value=DRIVE_DOWN), \
+             mock.patch.object(server.model_catalog, "list_hf_model_files") as lookup, \
+             mock.patch.object(server, "get_slot_worker_pid", return_value=None), \
+             mock.patch.object(server, "start_independent_slot", side_effect=ValueError("startup validation")):
+            st, data = self.post_action(body)
+            self.assertEqual(st, 400, data)
+            self.assertIn("startup validation", data["msg"])
+            lookup.assert_not_called()
+
     def test_http_start_with_config_patch_incompatible_model_skips_only_bad_machine(self):
         """P2-3：带 config 补丁开抢，机器 #2 就绪、机器 #3 选了不兼容显卡的模型 → 返回 200，只启动 #2，#3 记入 skipped。"""
         a2, a3 = self.add_accounts("副2", "副3")

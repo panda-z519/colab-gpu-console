@@ -951,6 +951,7 @@ class UnifiedModelGateway:
         self._concurrency_sem = threading.BoundedSemaphore(max(4, int(max_workers or MAX_CONCURRENT_REQUESTS)))
         self._lock = threading.Lock()
         self._rr_counters = {}
+        self._llama_contexts = {}
         self._video_task_routes = OrderedDict()
         self._video_task_ttl_sec = max(0.01, float(VIDEO_TASK_TTL_SEC if video_task_ttl_sec is None else video_task_ttl_sec))
         self._max_video_task_routes = max(1, int(MAX_VIDEO_TASK_ROUTES if max_video_task_routes is None else max_video_task_routes))
@@ -1280,6 +1281,54 @@ class UnifiedModelGateway:
                 }]
         return []
 
+    @staticmethod
+    def _llama_deployment_id(route):
+        return tuple(route.get(k) for k in ("account_id", "run_id", "session", "host", "port", "model_id"))
+
+    def _llama_context_snapshot(self, route):
+        # 不可变缓存条目的对象标识即本次探测的版本，必须在发出 HTTP 请求之前读取。
+        slot = route["slot_id"]
+        with self._lock:
+            return slot, self._llama_deployment_id(route), self._llama_contexts.get(slot)
+
+    def _llama_route_context(self, route, items=None, *, snapshot=None):
+        """同一槽位只缓存当前部署的实测上限。显式列模型时刷新，直接推理时按需探测。"""
+        slot, identity, cached = snapshot or self._llama_context_snapshot(route)
+        configured = int(route.get("max_context") or 0)
+        live = cached[2] if cached and cached[0] == identity else 0
+        if items is None and (not cached or cached[0] != identity or time.monotonic() >= cached[1]):
+            items = self._fetch_backend_models(route, timeout=1.5, auth_header=self._build_upstream_auth())
+        if items is not None:
+            limits = []
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                meta = item.get("meta")
+                native_ctx = meta.get("n_ctx") if isinstance(meta, dict) else None
+                for value in (item.get("context_length"), item.get("max_context"), item.get("max_model_len"), native_ctx):
+                    if type(value) is int and value > 0:
+                        limits.append(value)
+            measured = min(limits, default=0)
+            # 路由提供方可能读取槽位状态文件，不能在网关锁内调用。
+            if route.get("port") and not any(
+                r["slot_id"] == slot and r["engine"] == "llama.cpp" and self._llama_deployment_id(r) == identity
+                for r in self._ready_routes()
+            ):
+                return min((v for v in (configured, measured or live) if v > 0), default=0)
+            with self._lock:
+                # 探测期间可能已有其他请求完成测量或切换了部署。失败不能覆盖实测值或续期 60 秒。
+                current = self._llama_contexts.get(slot)
+                same_deployment = current and current[0] == identity
+                if same_deployment:
+                    live = current[2]
+                if measured:
+                    live = measured
+                    if current is cached or same_deployment:
+                        self._llama_contexts[slot] = (identity, time.monotonic() + 60, live)
+                elif current is cached and (not same_deployment or time.monotonic() >= current[1]):
+                    self._llama_contexts[slot] = (identity, time.monotonic() + 2, live)
+        return min((v for v in (configured, live) if v > 0), default=0)
+
     def select_route_with_meta(self, requested_model, session_key="", estimated_tokens=0):
         """按 model 字段匹配在线就绪槽位，返回 (chosen, available, affinity_state)。"""
         routes = self._ready_routes()
@@ -1334,6 +1383,9 @@ class UnifiedModelGateway:
             est_tok = 0
         candidates = matched
         if est_tok > 0:
+            for route in matched:
+                if route["engine"] == "llama.cpp":
+                    route["max_context"] = self._llama_route_context(route)
             required_ctx = int(est_tok * 1.05)
             fit = [
                 r for r in matched
@@ -1863,17 +1915,22 @@ class UnifiedModelGateway:
                             models = []
                             online_routes_with_ctx = []
                             for r in routes:
+                                snapshot = gateway._llama_context_snapshot(r) if r["engine"] == "llama.cpp" else None
                                 items = gateway._fetch_backend_models(r, timeout=1.5, auth_header=auth_header)
                                 if not items:
                                     continue
                                 route_ctx = int(r.get("max_context") or 0)
+                                if r["engine"] == "llama.cpp":
+                                    route_ctx = gateway._llama_route_context(r, items, snapshot=snapshot)
                                 slot_best_ctx = route_ctx
                                 for m in items:
-                                    mid = str((m or {}).get("id") or r.get("model_id") or "").strip()
+                                    if not isinstance(m, dict):
+                                        continue
+                                    mid = str(m.get("id") or r.get("model_id") or "").strip()
                                     if not mid:
                                         continue
                                     item_ctx = route_ctx
-                                    if item_ctx <= 0 and isinstance(m, dict):
+                                    if r["engine"] != "llama.cpp" and item_ctx <= 0:
                                         for ck in ("context_length", "max_context", "max_model_len"):
                                             try:
                                                 cv = int(m.get(ck) or 0)
@@ -1888,7 +1945,7 @@ class UnifiedModelGateway:
                                             slot_best_ctx = item_ctx
                                     if mid in seen:
                                         continue
-                                    entry = dict(m) if isinstance(m, dict) else {"id": mid, "object": "model"}
+                                    entry = dict(m)
                                     entry.setdefault("object", "model")
                                     entry["x_slot_id"] = r["slot_id"]
                                     entry["x_gpu"] = r["gpu"]
@@ -1899,26 +1956,14 @@ class UnifiedModelGateway:
                                     models.append(entry)
                                 online_routes_with_ctx.append((r, slot_best_ctx))
 
-                            # 为聚合主条目回填公共安全容量（min）及异构上下界
-                            for mid, ctxs in ctxs_by_mid.items():
-                                pos_ctxs = [c for c in ctxs if c > 0]
-                                if pos_ctxs and mid in seen:
-                                    min_c = min(pos_ctxs)
-                                    max_c = max(pos_ctxs)
-                                    seen[mid]["context_length"] = min_c
-                                    seen[mid]["max_context"] = min_c
-                                    seen[mid]["x_min_context"] = min_c
-                                    seen[mid]["x_max_context"] = max_c
-
                             # 为在线槽位的独立别名（如 -512k / -256k）追加明确条目及对应槽位真实容量
-                            alias_ctxs = {}
                             for r, slot_ctx in online_routes_with_ctx:
                                 for alias in (r.get("aliases") or []):
                                     a = str(alias or "").strip()
                                     if not a:
                                         continue
                                     if slot_ctx > 0:
-                                        alias_ctxs.setdefault(a, []).append(slot_ctx)
+                                        ctxs_by_mid.setdefault(a, []).append(slot_ctx)
                                     if a in seen:
                                         continue
                                     alias_entry = {
@@ -1931,23 +1976,21 @@ class UnifiedModelGateway:
                                         "x_modality": r.get("modality") or "text",
                                         "x_engine": r.get("engine") or "",
                                     }
-                                    if slot_ctx > 0:
-                                        alias_entry["context_length"] = slot_ctx
-                                        alias_entry["max_context"] = slot_ctx
-                                        alias_entry["x_min_context"] = slot_ctx
-                                        alias_entry["x_max_context"] = slot_ctx
                                     seen[a] = alias_entry
                                     models.append(alias_entry)
 
-                            for a, ctxs in alias_ctxs.items():
+                            # 为聚合主条目和别名回填公共安全容量（min）及异构上下界
+                            for mid, ctxs in ctxs_by_mid.items():
                                 pos_ctxs = [c for c in ctxs if c > 0]
-                                if pos_ctxs and a in seen:
+                                if pos_ctxs and mid in seen:
                                     min_c = min(pos_ctxs)
                                     max_c = max(pos_ctxs)
-                                    seen[a]["context_length"] = min_c
-                                    seen[a]["max_context"] = min_c
-                                    seen[a]["x_min_context"] = min_c
-                                    seen[a]["x_max_context"] = max_c
+                                    seen[mid]["context_length"] = min_c
+                                    seen[mid]["max_context"] = min_c
+                                    if seen[mid]["x_engine"] == "llama.cpp" and "max_model_len" in seen[mid]:
+                                        seen[mid]["max_model_len"] = min_c
+                                    seen[mid]["x_min_context"] = min_c
+                                    seen[mid]["x_max_context"] = max_c
 
                             self._send_json({"object": "list", "data": models}, status=200)
                             return

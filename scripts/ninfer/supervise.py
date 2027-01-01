@@ -62,6 +62,40 @@ def read_log_tail_summary(name, max_lines=3, max_chars=240, logdir=LOGDIR):
     return summary[-max_chars:] if len(summary) > max_chars else summary
 
 
+def _llama_performance_args(cfg):
+    """兼容未设置 KV 与批处理参数的旧配置；仅将白名单值作为独立 argv 传入。"""
+    args = []
+    for key, flag, default, low, high in (
+        ("ctx_size", "-c", 32768, 2048, 262144),
+        ("parallel", "--parallel", 4, 1, 32),
+        ("cache_reuse", "--cache-reuse", None, 0, 65536),
+        ("batch_size", "-b", None, 128, 16384),
+        ("ubatch_size", "-ub", None, 64, 8192),
+    ):
+        value = cfg.get(key, default)
+        if value is None and default is None:
+            continue
+        if isinstance(value, bool) or not isinstance(value, int) or not low <= value <= high:
+            raise ValueError(f"非法的 llama-server 参数 {key}")
+        args.extend([flag, str(value)])
+    if (cfg.get("ubatch_size") or 0) > (cfg.get("batch_size") or 2048):
+        raise ValueError("llama-server 的 ubatch_size 不能超过 batch_size")
+
+    quantized = False
+    for key, flag in (("cache_type_k", "-ctk"), ("cache_type_v", "-ctv")):
+        value = cfg.get(key)
+        if value is None:
+            continue
+        if value not in ("f16", "bf16", "q8_0", "q4_0"):
+            raise ValueError(f"非法的 llama-server 参数 {key}")
+        quantized |= value in ("q8_0", "q4_0")
+        args.extend([flag, value])
+    flash = cfg.get("flash_attn", "on" if quantized else "auto")
+    if flash not in ("auto", "on", "off") or (quantized and flash == "off"):
+        raise ValueError("非法的 llama-server 参数 flash_attn")
+    return [*args, "--flash-attn", flash]
+
+
 def resolve_serve_command(content_dir="/content"):
     root = Path(content_dir)
     spec_path = root / "deploy-spec.json"
@@ -187,6 +221,8 @@ def resolve_serve_command(content_dir="/content"):
         cfg = json.loads(llama_cfg_path.read_text(encoding="utf-8"))
         env = os.environ.copy()
         prev_ld = env.get("LD_LIBRARY_PATH", "")
+        if "cache_reuse" in cfg and cfg["cache_reuse"] == 0:
+            env.pop("LLAMA_ARG_CACHE_REUSE", None)
         llama_dir = str(root / "llama.cpp")
         env["LD_LIBRARY_PATH"] = f"{llama_dir}:{prev_ld}" if prev_ld else llama_dir
         if cfg.get("api_key"):
@@ -198,9 +234,7 @@ def resolve_serve_command(content_dir="/content"):
             "--host", str(cfg.get("host") or "127.0.0.1"),
             "--port", str(cfg.get("port") or 18080),
             "-ngl", str(cfg.get("ngl") or 999),
-            "-c", str(cfg.get("ctx_size") or 32768),
-            "--parallel", str(cfg.get("parallel") or 4),
-            "--flash-attn", "auto",
+            *_llama_performance_args(cfg),
             "--metrics",
         ]
         return cmd, env

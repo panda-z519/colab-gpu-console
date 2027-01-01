@@ -643,6 +643,12 @@ class DevContractsGuardTest(unittest.TestCase):
             msg="deploy-unified-remote.sh 安装 frpc 缺少 sha256sum -c - 完整性校验（见 docs/dev-contracts.md 第 2.2 节）。",
         )
 
+        # llama-server 只允许本地自检、Drive 缓存和本机源码编译，禁止动态下载未经校验的二进制。
+        installer = remote_sh.split("install_llama_server() {", 1)[1].split("install_sd_server() {", 1)[0]
+        self.assertNotRegex(remote_sh, r"github\.com/(?:repos/)?ggml-org/llama\.cpp/releases")
+        self.assertNotRegex(installer, r"\b(?:curl|wget)\s|urlopen\(")
+        self.assertIn("--target llama-server", installer)
+
     def test_web_index_has_zero_external_cdn_assets(self):
         """契约 2.1：web/index.html、web/login.html 与 web/maintenance.html 必须保持单文件零外部 CDN JS/CSS 依赖。"""
         for rel in ("web/index.html", "web/login.html", "web/maintenance.html"):

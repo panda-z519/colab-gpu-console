@@ -1072,7 +1072,7 @@ def _parse_strict_int_range(val, low, high):
 
 def _sanitize_aliases(raw_aliases, strict=False):
     """清洗模型路由别名列表（最多 8 个安全 slug）。"""
-    if not raw_aliases:
+    if raw_aliases is None:
         return []
     if not isinstance(raw_aliases, list):
         if strict:
@@ -1101,9 +1101,9 @@ def _sanitize_aliases(raw_aliases, strict=False):
     return out
 
 
-def _sanitize_engine_args(raw_args, strict=False, engine=""):
+def _sanitize_engine_args(raw_args, strict=False, engine="", *, migrate_legacy_llama_strings=False):
     """清洗媒体与 LLM 引擎启动参数（白名单字段，严禁控制字符与未知注入键；按 engine 精确隔离跨引擎字段）。"""
-    if not raw_args:
+    if raw_args is None:
         return {}
     if not isinstance(raw_args, dict):
         if strict:
@@ -1127,7 +1127,10 @@ def _sanitize_engine_args(raw_args, strict=False, engine=""):
             "vision_memory_budget",
         }),
         "ninfer-all": frozenset({"max_concurrency", "kv_dtype", "vision"}),
-        "llama.cpp": frozenset({"ctx_size", "parallel"}),
+        "llama.cpp": frozenset({
+            "ctx_size", "parallel", "cache_type_k", "cache_type_v", "flash_attn",
+            "cache_reuse", "batch_size", "ubatch_size",
+        }),
         "sd.cpp": frozenset({
             "quantization",
             "precision_variant",
@@ -1149,7 +1152,10 @@ def _sanitize_engine_args(raw_args, strict=False, engine=""):
         "prefill_chunk": (256, 16384),
         "draft_tokens": (1, 15),
         "ctx_size": (2048, 262144),
-        "parallel": (1, 8),
+        "parallel": (1, 32),
+        "cache_reuse": (0, 65536),
+        "batch_size": (128, 16384),
+        "ubatch_size": (64, 8192),
     }
     for k, v in raw_args.items():
         if engine_allowed is not None and k not in engine_allowed:
@@ -1168,10 +1174,18 @@ def _sanitize_engine_args(raw_args, strict=False, engine=""):
         elif k in allowed_media_bool_keys:
             clean[k] = bool(v)
         elif k in llm_int_ranges:
-            if v is None or v == "":
+            if v is None or (v == "" and eng != "llama.cpp"):
                 continue
             low, high = llm_int_ranges[k]
-            parsed = _parse_strict_int_range(v, low, high)
+            # 旧版仅 ctx_size / parallel 支持十进制字符串，迁移时保留，严格写入仍要求 JSON 整数。
+            if (migrate_legacy_llama_strings and not strict and eng == "llama.cpp"
+                    and k in ("ctx_size", "parallel") and isinstance(v, str)):
+                digits = v.strip(" ")
+                if digits.isascii() and digits.isdecimal():
+                    digits = digits.lstrip("0") or "0"
+                    if len(digits) <= len(str(high)):
+                        v = int(digits)
+            parsed = _parse_strict_int_range(v, low, high) if eng != "llama.cpp" or isinstance(v, int) else None
             if parsed is None:
                 if strict:
                     raise ValueError(f"非法的 engine_args.{k}（需为 {low}..{high} 整数）：{v!r}")
@@ -1181,6 +1195,16 @@ def _sanitize_engine_args(raw_args, strict=False, engine=""):
                     raise ValueError(f"非法的 engine_args.prefill_chunk（须为 128 的整数倍）：{v!r}")
                 continue
             clean[k] = parsed
+        elif k in ("cache_type_k", "cache_type_v", "flash_attn"):
+            if v is None:
+                continue
+            allowed = ("auto", "on", "off") if k == "flash_attn" else ("f16", "bf16", "q8_0", "q4_0")
+            sv = v.strip(" ").lower() if isinstance(v, str) else ""
+            if sv not in allowed:
+                if strict:
+                    raise ValueError(f"非法的 engine_args.{k}：{v!r}")
+                continue
+            clean[k] = sv
         elif k == "kv_dtype":
             if v is None or v == "":
                 continue
@@ -1284,6 +1308,16 @@ def _sanitize_engine_args(raw_args, strict=False, engine=""):
             clean[k] = sv
         elif strict:
             raise ValueError(f"不支持的 engine_args 字段：{k!r}")
+    if eng == "llama.cpp":
+        quantized = any(clean.get(k) in ("q8_0", "q4_0") for k in ("cache_type_k", "cache_type_v"))
+        if quantized and clean.get("flash_attn") == "off":
+            if strict:
+                raise ValueError("llama.cpp 量化 KV 缓存不支持 flash_attn=off")
+            del clean["flash_attn"]
+        if clean.get("ubatch_size", 0) > clean.get("batch_size", 2048):
+            if strict:
+                raise ValueError("llama.cpp 的 ubatch_size 不能超过 batch_size")
+            del clean["ubatch_size"]
     return clean
 
 
@@ -1458,37 +1492,8 @@ def _put_cached_hf_asset_meta(repo, remote_path, size, sha256, requires_hf_token
         }
 
 
-def normalize_selected_model(raw, drive_files_by_name=None, strict=False, verify_remote_hf=False, hf_token=""):
-    """规范化已选模型结构。
-
-    strict=True 时对空模型、非法文件名、分片权重、空资产、缺失有效体积直接抛出 ValueError，
-    防止通过伪造客户端字段绕过显存门槛或触发路径/参数注入；
-    strict=False 且未选模型时返回 None（保持干净初始态，不再强制预选内置模型）。
-    """
-    drive_map = drive_files_by_name or {}
-    if not isinstance(raw, dict) or not raw:
-        if strict:
-            raise ValueError("请先在左侧选择目标模型（selectedModel）")
-        return None
-
-    mid = str(raw.get("id") or "").strip()
-    if mid in BUILTIN_BY_ID and not raw.get("custom"):
-        base = _clone_model_dict(BUILTIN_BY_ID[mid])
-        if raw.get("model_id"):
-            base["model_id"] = slugify_model_id(str(raw.get("model_id")))
-        if raw.get("max_context") is not None and raw.get("max_context") != "":
-            raw_ctx_val = raw.get("max_context")
-            parsed_ctx = _parse_strict_int_range(raw_ctx_val, 2048, 524288)
-            if parsed_ctx is None:
-                if strict:
-                    raise ValueError(f"非法的 max_context（需为 2048..524288 整数）：{raw_ctx_val!r}")
-            else:
-                base["max_context"] = parsed_ctx
-        clean_ea = _sanitize_engine_args(raw.get("engine_args"), strict=strict, engine=base.get("engine", ""))
-        if clean_ea:
-            base["engine_args"] = clean_ea
-        return enrich_model_with_drive(base, drive_map)
-
+def _parse_custom_model_structure(raw, strict):
+    """解析本地字段和引擎，不查询 HF / Drive，也不要求已知资产体积。"""
     raw_file = str(raw.get("file") or "").strip()
     raw_repo = str(raw.get("repo") or "").strip()
     if raw_repo and not HF_REPO_RE.match(raw_repo):
@@ -1584,6 +1589,90 @@ def normalize_selected_model(raw, drive_files_by_name=None, strict=False, verify
             raise ValueError("缺少有效的 .gguf / .ninfer / .safetensors / .diffusers 模型资产文件")
         return None
 
+    primary_asset = clean_assets[0]
+    fmt = detect_model_format(primary_asset["name"])
+    if primary_asset.get("role") == "diffusers_repo":
+        fmt = "diffusers"
+    if fmt not in ("ninfer", "gguf", "safetensors", "diffusers"):
+        if strict:
+            raise ValueError(f"不支持的模型格式：{primary_asset['name']}（支持 .ninfer/.gguf/.safetensors/.diffusers）")
+        fmt = "gguf"
+
+    raw_modality = str(raw.get("modality") or "").strip().lower()
+    if raw_modality in MODALITY_META:
+        modality = raw_modality
+    else:
+        modality = classify_hf_modality(
+            {"id": raw_repo or primary_asset["name"]},
+            siblings=[a["name"] for a in clean_assets],
+        )
+        if modality == "unknown":
+            modality = classify_filename_modality(primary_asset["name"])
+            if modality == "unknown" and fmt in ("diffusers", "safetensors"):
+                modality = "image"
+
+    engine = infer_engine(fmt, primary_asset["name"], str(raw.get("engine") or ""), modality=modality)
+    return raw_repo, clean_assets, fmt, modality, engine
+
+
+def validate_raw_model_structure(raw):
+    """请求入站时先验证原始字段，资产可用性、精确大小和显存匹配留给逐台校验。"""
+    if not isinstance(raw, dict) or not raw:
+        raise ValueError("请先在左侧选择目标模型（selectedModel）")
+    mid = str(raw.get("id") or "").strip()
+    if mid in BUILTIN_BY_ID and not raw.get("custom"):
+        engine = BUILTIN_BY_ID[mid].get("engine", "")
+    else:
+        _, _, _, _, engine = _parse_custom_model_structure(raw, strict=True)
+    _sanitize_engine_args(raw.get("engine_args"), strict=True, engine=engine)
+    _sanitize_aliases(raw.get("aliases"), strict=True)
+    ctx = raw.get("max_context")
+    if ctx is not None and ctx != "" and _parse_strict_int_range(ctx, 2048, 524288) is None:
+        raise ValueError(f"非法的 max_context（需为 2048..524288 整数）：{ctx!r}")
+
+
+def normalize_selected_model(
+    raw, drive_files_by_name=None, strict=False, verify_remote_hf=False, hf_token="", *, migrate_legacy_llama_strings=False
+):
+    """规范化已选模型结构。
+
+    strict=True 时对空模型、非法文件名、分片权重、空资产、缺失有效体积直接抛出 ValueError，
+    防止通过伪造客户端字段绕过显存门槛或触发路径/参数注入；
+    strict=False 且未选模型时返回 None（保持干净初始态，不再强制预选内置模型）。
+    """
+    drive_map = drive_files_by_name or {}
+    if not isinstance(raw, dict) or not raw:
+        if strict:
+            raise ValueError("请先在左侧选择目标模型（selectedModel）")
+        return None
+
+    mid = str(raw.get("id") or "").strip()
+    if mid in BUILTIN_BY_ID and not raw.get("custom"):
+        base = _clone_model_dict(BUILTIN_BY_ID[mid])
+        if raw.get("model_id"):
+            base["model_id"] = slugify_model_id(str(raw.get("model_id")))
+        if raw.get("max_context") is not None and raw.get("max_context") != "":
+            raw_ctx_val = raw.get("max_context")
+            parsed_ctx = _parse_strict_int_range(raw_ctx_val, 2048, 524288)
+            if parsed_ctx is None:
+                if strict:
+                    raise ValueError(f"非法的 max_context（需为 2048..524288 整数）：{raw_ctx_val!r}")
+            else:
+                base["max_context"] = parsed_ctx
+        clean_ea = _sanitize_engine_args(
+            raw.get("engine_args"), strict=strict, engine=base.get("engine", ""),
+            migrate_legacy_llama_strings=migrate_legacy_llama_strings,
+        )
+        if clean_ea:
+            base["engine_args"] = clean_ea
+        return enrich_model_with_drive(base, drive_map)
+
+    parsed = _parse_custom_model_structure(raw, strict)
+    if parsed is None:
+        return None
+    raw_repo, clean_assets, fmt, modality, engine = parsed
+    primary_asset = clean_assets[0]
+
     # 权威体积校正：优先使用 HF 短期缓存（或按需查 HF）与 Drive 真实大小，防止客户端伪造 size 绕过显存校验
     authoritative_auth_required = False
     for asset in clean_assets:
@@ -1622,29 +1711,6 @@ def normalize_selected_model(raw, drive_files_by_name=None, strict=False, verify
         if strict and int(asset.get("size") or 0) <= 0:
             raise ValueError(f"模型资产 {asset['name']} 缺少精确字节大小，无法执行严格显存匹配")
 
-    primary_asset = clean_assets[0]
-    fmt = detect_model_format(primary_asset["name"])
-    if primary_asset.get("role") == "diffusers_repo":
-        fmt = "diffusers"
-    if fmt not in ("ninfer", "gguf", "safetensors", "diffusers"):
-        if strict:
-            raise ValueError(f"不支持的模型格式：{primary_asset['name']}（支持 .ninfer/.gguf/.safetensors/.diffusers）")
-        fmt = "gguf"
-
-    raw_modality = str(raw.get("modality") or "").strip().lower()
-    if raw_modality in MODALITY_META:
-        modality = raw_modality
-    else:
-        modality = classify_hf_modality(
-            {"id": raw_repo or primary_asset["name"]},
-            siblings=[a["name"] for a in clean_assets],
-        )
-        if modality == "unknown":
-            modality = classify_filename_modality(primary_asset["name"])
-            if modality == "unknown" and fmt in ("diffusers", "safetensors"):
-                modality = "image"
-
-    engine = infer_engine(fmt, primary_asset["name"], str(raw.get("engine") or ""), modality=modality)
     total_size = sum(int(a["size"] or 0) for a in clean_assets)
     if strict and total_size <= 0:
         raise ValueError("模型体积必须大于 0 字节")
@@ -1662,7 +1728,10 @@ def normalize_selected_model(raw, drive_files_by_name=None, strict=False, verify
             max_context = default_ctx
         else:
             max_context = parsed_ctx
-    clean_engine_args = _sanitize_engine_args(raw.get("engine_args"), strict=strict, engine=engine)
+    clean_engine_args = _sanitize_engine_args(
+        raw.get("engine_args"), strict=strict, engine=engine,
+        migrate_legacy_llama_strings=migrate_legacy_llama_strings,
+    )
     hf_auth_required = bool(raw.get("hf_auth_required") or raw.get("gated") or authoritative_auth_required)
     mod_meta = get_modality_meta(modality)
 
@@ -3612,6 +3681,17 @@ def recommend_models_for_gpus(gpu_pool, available_models):
             matched.append(m)
     matched.sort(key=lambda x: (0 if x.get("drive_status") == "hit" else 1, -int(x.get("size_bytes") or 0)))
     return matched
+
+
+def request_context_limit(model):
+    """模型或部署规格中的单请求上限。llama.cpp 的 -c 是所有并发槽共享的总量。"""
+    if not isinstance(model, dict):
+        return 0
+    if model.get("engine") != "llama.cpp":
+        return int(model.get("max_context") or 0)
+    args = model.get("engine_args") or {}
+    total = int(args.get("ctx_size") or min(int(model.get("max_context") or 32768), 65536))
+    return max(1, total // max(1, int(args.get("parallel") or 4)))
 
 
 def build_deploy_spec(gpu_id, cfg, drive_files_by_name=None):

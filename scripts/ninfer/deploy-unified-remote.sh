@@ -23,9 +23,14 @@ DEPLOY_ID="${NINFER_DEPLOY_ID:-deploy-manual}"
 HANDOFF_SUPERVISE=0
 FAILED_WRITTEN=0
 CURRENT_STAGE_KEY=""
+LLAMA_SERVER_FRESH_INSTALL=0
+LLAMA_DRIVE_CACHE_INVALID=0
 SD_SERVER_FRESH_INSTALL=0
 VLLM_OMNI_FRESH_INSTALL=0
 NINFER_ALL_FRESH_BUILD=0
+ACTIVE_LLAMA_STAGE=""
+ACTIVE_LLAMA_TARGET=""
+ACTIVE_LLAMA_BACKUP=""
 ACTIVE_DRV_HDR=""
 ACTIVE_DRV_DEST=""
 ACTIVE_GET_PIP_TMP=""
@@ -59,8 +64,21 @@ fail() {
   log "DEPLOY_FAILED(${DEPLOY_ID}): $*"
   exit 1
 }
+cleanup_llama_stage() {
+  # 两次重命名之间可能收到 TERM / INT。只恢复空缺的目标，绝不覆盖已就位的新目录。
+  if [ -n "$ACTIVE_LLAMA_BACKUP" ] && [ -n "$ACTIVE_LLAMA_TARGET" ] && \
+     [ ! -e "$ACTIVE_LLAMA_TARGET" ] && [ ! -L "$ACTIVE_LLAMA_TARGET" ] && \
+     { [ -e "$ACTIVE_LLAMA_BACKUP" ] || [ -L "$ACTIVE_LLAMA_BACKUP" ]; }; then
+    mv -T "$ACTIVE_LLAMA_BACKUP" "$ACTIVE_LLAMA_TARGET" || log "旧 llama.cpp 恢复失败，已保留在 $ACTIVE_LLAMA_BACKUP"
+  fi
+  if [ -n "$ACTIVE_LLAMA_STAGE" ]; then
+    rm -rf "$ACTIVE_LLAMA_STAGE"
+    ACTIVE_LLAMA_STAGE=""
+  fi
+}
 on_exit() {
   local rc=$?
+  cleanup_llama_stage || true
   rm -f "${CONTENT_ROOT}/.drive-api.json" "${CONTENT_ROOT}/.hf-token" "${CONTENT_ROOT}/.rclone.conf" \
     "$DRIVE_API_FILE" "$HF_TOKEN_FILE" /root/.config/rclone/rclone.conf \
     "${ACTIVE_DRV_HDR:-}" "${ACTIVE_DRV_DEST:-}" "${ACTIVE_GET_PIP_TMP:-}" 2>/dev/null || true
@@ -113,6 +131,30 @@ case "$GPU_ID" in
   l4) NINFER_ALL_ARCH="sm89"; NINFER_ALL_CUDA_ARCH="89" ;;
   t4) NINFER_ALL_ARCH="sm75"; NINFER_ALL_CUDA_ARCH="75" ;;
 esac
+LLAMA_CUDA_ARCH="$NINFER_ALL_CUDA_ARCH"
+LLAMA_GPU_ARCH="$NINFER_ALL_ARCH"
+if [ "$ENGINE" = "llama.cpp" ] && [ -z "$LLAMA_CUDA_ARCH" ]; then
+  cap="$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2>/dev/null | sed -n '1{ s/\.//; p; }')" || cap=""
+  if [[ "$cap" =~ ^[0-9]{2,3}$ ]]; then
+    LLAMA_CUDA_ARCH="$cap"
+    LLAMA_GPU_ARCH="sm${LLAMA_CUDA_ARCH}"
+  fi
+fi
+# 仅在已知 CUDA 工具链主版本与 GPU 架构时写入缓存。旧键只读，不能跨版本覆盖。
+LLAMA_CUDA_MAJOR=""
+LLAMA_CUDA_TAG=""
+REMOTE_LLAMA_ARC=""
+if [ "$ENGINE" = "llama.cpp" ]; then
+  LLAMA_CUDA_MAJOR="$(nvcc --version 2>/dev/null | sed -nE 's/.*release ([0-9]{1,2})\..*/\1/p')" || LLAMA_CUDA_MAJOR=""
+  if [[ "$LLAMA_CUDA_MAJOR" =~ ^[1-9][0-9]?$ ]]; then
+    LLAMA_CUDA_TAG="cu${LLAMA_CUDA_MAJOR}"
+    if [ -n "$LLAMA_GPU_ARCH" ]; then
+      REMOTE_LLAMA_ARC="llama-server-ubuntu-x64-${LLAMA_CUDA_TAG}-${LLAMA_GPU_ARCH}.tar.gz"
+    fi
+  else
+    LLAMA_CUDA_MAJOR=""
+  fi
+fi
 log "开始远端统一部署流程（批次：${DEPLOY_ID}，机型：${GPU_ID:-unknown}，引擎：${ENGINE}，自动回传 Drive：${AUTO_CACHE}，云盘目录：${DRIVE_MODELS_DIR}）"
 
 # 0. 磁盘水位前置 Fail-Fast 检查（S10）：拉取权重前核验可用空间 >= 缺失资产总大小 + 安全余量（默认 8 GiB）
@@ -214,80 +256,92 @@ PY
   return 1
 }
 
+verify_llama_server_cuda() {
+  local dir="$1" dev_out
+  local bin="${dir}/llama-server"
+  local -x LD_LIBRARY_PATH="${dir}:${LD_LIBRARY_PATH:-}"
+  [ -x "$bin" ] && "$bin" --version >/dev/null 2>&1 || return 1
+  dev_out="$("$bin" --list-devices 2>&1)" || return 1
+  grep -Eq '^[[:space:]]*CUDA[0-9]+:' <<<"$dev_out"
+}
+
+# 同文件系统内重命名。新目录就位前保留旧目录，未标记的用户目录永远只备份。
+replace_llama_dir() {
+  local verified_dir="$1" target="${CONTENT_ROOT}/llama.cpp"
+  local backup="" managed=0
+  rm -f "$verified_dir/.colab-console-managed" || return 1
+  : > "$verified_dir/.colab-console-managed" || return 1
+  if [ -e "$target" ] || [ -L "$target" ]; then
+    backup="${target}.bak.$(date +%Y%m%d%H%M%S)-$$"
+    [ ! -e "$backup" ] && [ ! -L "$backup" ] || return 1
+    if [ ! -L "$target" ] && [ -f "$target/.colab-console-managed" ] && [ ! -L "$target/.colab-console-managed" ]; then
+      managed=1
+    fi
+    ACTIVE_LLAMA_TARGET="$target"
+    ACTIVE_LLAMA_BACKUP="$backup"
+    mv -T "$target" "$backup" || return 1
+  fi
+  mv -T "$verified_dir" "$target" || return 1
+  ACTIVE_LLAMA_BACKUP=""
+  ACTIVE_LLAMA_TARGET=""
+  if [ "$managed" -eq 1 ]; then
+    rm -rf "$backup" || log "旧 llama.cpp 缓存未能清理：$backup"
+  elif [ -n "$backup" ]; then
+    log "已备份原有 llama.cpp 目录到 $backup"
+  fi
+}
+
+# 每次解包使用空目录，防止失败缓存的动态库污染后续 CPU 包的自检。
+install_llama_archive() {
+  local archive="$1" extract="${ACTIVE_LLAMA_STAGE}/extract" bin dir
+  rm -rf "$extract" && mkdir "$extract" || return 1
+  tar -xzf "$archive" -C "$extract" || return 1
+  bin="$(find "$extract" -type f -name llama-server -print -quit)" || return 1
+  [ -n "$bin" ] && chmod +x "$bin" || return 1
+  dir="${bin%/*}"
+  verify_llama_server_cuda "$dir" || return 1
+  replace_llama_dir "$dir" || fail "替换 llama-server 运行时失败"
+}
+
 install_llama_server() {
-  if [ -x "${CONTENT_ROOT}/llama.cpp/llama-server" ]; then
-    log "检测到本地已有 llama-server"
+  if verify_llama_server_cuda "${CONTENT_ROOT}/llama.cpp"; then
+    log "检测到本地已有可用的 llama-server CUDA 版本"
     return 0
   fi
-  mkdir -p "${CONTENT_ROOT}/llama.cpp"
-  log "准备下载 llama-server 预编译 CUDA 版本"
-  if fetch_drive_named_archive "llama-server-ubuntu-x64-cuda.tar.gz" /tmp/llama-cuda.tar.gz; then
-    tar -xzf /tmp/llama-cuda.tar.gz -C "${CONTENT_ROOT}/llama.cpp" && rm -f /tmp/llama-cuda.tar.gz && chmod +x "${CONTENT_ROOT}/llama.cpp/llama-server" 2>/dev/null &&
-      LD_LIBRARY_PATH="${CONTENT_ROOT}/llama.cpp:${LD_LIBRARY_PATH:-}" "${CONTENT_ROOT}/llama.cpp/llama-server" --version >/dev/null 2>&1 && return 0
-    rm -f /tmp/llama-cuda.tar.gz
-  fi
-
-  local dl_url=""
-  dl_url="$(python3 - <<'PY'
-import json, urllib.request
-try:
-    req = urllib.request.Request(
-        "https://api.github.com/repos/ggml-org/llama.cpp/releases/latest",
-        headers={"User-Agent": "colab-console/5.0"},
-    )
-    with urllib.request.urlopen(req, timeout=15) as r:
-        data = json.loads(r.read().decode("utf-8", errors="ignore"))
-    assets = data.get("assets") or []
-    prefix = "https://github.com/ggml-org/llama.cpp/releases/download/"
-    for kw_list in (["ubuntu", "x64", "cuda"], ["linux", "x64", "cuda"], ["ubuntu", "x64"]):
-        for a in assets:
-            name = (a.get("name") or "").lower()
-            url = a.get("browser_download_url") or ""
-            if url.startswith(prefix) and name.endswith((".tar.gz", ".zip")) and all(k in name for k in kw_list):
-                print(url)
-                raise SystemExit(0)
-except Exception:
-    pass
-PY
-)"
-  if [[ "$dl_url" == https://github.com/ggml-org/llama.cpp/releases/download/* ]]; then
-    log "下载预编译包：$dl_url"
-    rm -rf /tmp/llama-extract /tmp/llama-bin.zip /tmp/llama-bin.tgz
-    mkdir -p /tmp/llama-extract
-    if [[ "$dl_url" == *.zip ]]; then
-      curl -fL --retry 3 -o /tmp/llama-bin.zip "$dl_url" && unzip -qo /tmp/llama-bin.zip -d /tmp/llama-extract || true
-    else
-      curl -fL --retry 3 -o /tmp/llama-bin.tgz "$dl_url" && tar -xzf /tmp/llama-bin.tgz -C /tmp/llama-extract || true
+  ACTIVE_LLAMA_STAGE="$(mktemp -d "${CONTENT_ROOT}/.llama-install.XXXXXX")"
+  local archive="${ACTIVE_LLAMA_STAGE}/llama.tar.gz" name
+  local archives=()
+  [ -n "$REMOTE_LLAMA_ARC" ] && archives+=("$REMOTE_LLAMA_ARC")
+  [ -n "$LLAMA_GPU_ARCH" ] && archives+=("llama-server-ubuntu-x64-cuda-${LLAMA_GPU_ARCH}.tar.gz")
+  archives+=("llama-server-ubuntu-x64-cuda.tar.gz")
+  for name in "${archives[@]}"; do
+    # 未命中或传输失败不证明远端对象损坏，不能据此覆盖其他机器的回传。
+    if ! fetch_drive_named_archive "$name" "$archive"; then
+      continue
     fi
-    local found_bin
-    found_bin="$(find /tmp/llama-extract -type f -name 'llama-server' 2>/dev/null | head -n 1 || true)"
-    if [ -n "$found_bin" ]; then
-      local found_dir
-      found_dir="$(dirname "$found_bin")"
-      cp -a "$found_dir"/. "${CONTENT_ROOT}/llama.cpp/"
-      chmod +x "${CONTENT_ROOT}/llama.cpp/llama-server"
-      rm -rf /tmp/llama-extract /tmp/llama-bin.zip /tmp/llama-bin.tgz
-      if LD_LIBRARY_PATH="${CONTENT_ROOT}/llama.cpp:${LD_LIBRARY_PATH:-}" "${CONTENT_ROOT}/llama.cpp/llama-server" --version >/dev/null 2>&1; then
-        log "预编译 llama-server 就绪"
-        return 0
-      fi
+    if install_llama_archive "$archive"; then
+      log "已从 Drive 缓存恢复 $name"
+      return 0
     fi
-    rm -rf /tmp/llama-extract /tmp/llama-bin.zip /tmp/llama-bin.tgz
-  fi
+    if [ "$name" = "$REMOTE_LLAMA_ARC" ]; then
+      LLAMA_DRIVE_CACHE_INVALID=1
+    fi
+  done
 
-  # 回退：本地 CUDA 快速编译 llama-server
-  log "预编译包不可用，回退源码编译 llama-server (GGML_CUDA=ON)"
+  # 只回传本机工具链构建并验证过的运行时，避免跨 CUDA 主版本复用。
+  log "未命中可用的 Drive 缓存，源码编译 llama-server (GGML_CUDA=ON)"
   apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
     build-essential cmake ninja-build libcurl4-openssl-dev >/dev/null 2>&1 || fail "安装 llama.cpp 编译依赖"
-  if [ ! -d /tmp/llama-src/.git ]; then
-    git clone --depth 1 https://github.com/ggml-org/llama.cpp.git /tmp/llama-src || fail "克隆 llama.cpp 仓库"
-  fi
-  cmake -S /tmp/llama-src -B /tmp/llama-src/build -G Ninja \
+  local src="${ACTIVE_LLAMA_STAGE}/src" build="${ACTIVE_LLAMA_STAGE}/build"
+  git clone --depth 1 https://github.com/ggml-org/llama.cpp.git "$src" || fail "克隆 llama.cpp 仓库"
+  local cmake_arch_args=()
+  [ -n "$LLAMA_CUDA_ARCH" ] && cmake_arch_args+=("-DCMAKE_CUDA_ARCHITECTURES=${LLAMA_CUDA_ARCH}")
+  cmake -S "$src" -B "$build" -G Ninja "${cmake_arch_args[@]}" \
     -DGGML_CUDA=ON -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_SERVER=ON || fail "llama.cpp CMake 配置"
-  cmake --build /tmp/llama-src/build --target llama-server -j"$(nproc)" || fail "编译 llama-server"
-  cp -a /tmp/llama-src/build/bin/. "${CONTENT_ROOT}/llama.cpp/"
-  chmod +x "${CONTENT_ROOT}/llama.cpp/llama-server"
-  [ -x "${CONTENT_ROOT}/llama.cpp/llama-server" ] || fail "缺少 llama-server 可执行文件"
+  cmake --build "$build" --target llama-server -j"$(nproc)" || fail "编译 llama-server"
+  verify_llama_server_cuda "$build/bin" || fail "llama-server CUDA 自检失败"
+  replace_llama_dir "$build/bin" || fail "替换 llama-server 运行时失败"
+  LLAMA_SERVER_FRESH_INSTALL=1
 }
 
 install_sd_server() {
@@ -585,6 +639,7 @@ stage_mark engine_setup start "detail=准备推理引擎 ${ENGINE}"
 if [ "$ENGINE" = "llama.cpp" ]; then
   [ "$rc" -eq 0 ] || fail "GGUF 权重恢复失败 rc=$rc"
   install_llama_server
+  cleanup_llama_stage
 elif [ "$ENGINE" = "sd.cpp" ]; then
   [ "$rc" -eq 0 ] || fail "sd.cpp 模型权重恢复失败 rc=$rc"
   install_sd_server
@@ -655,7 +710,7 @@ if [ "$AUTO_CACHE" = "true" ]; then
     trap 'exit 130' INT
     trap cleanup_backfill EXIT
     for _ in $(seq 1 60); do
-      if curl -sf -m 5 http://127.0.0.1:18080/health >/dev/null 2>&1; then
+      if health_code="$(curl -sf -m 5 -o /dev/null -w '%{http_code}' http://127.0.0.1:18080/health 2>/dev/null)" && [ "$health_code" = 200 ]; then
         log "服务健康 200，启动低优先级后台回传 Drive 任务（原生 Drive API v3，零 rclone）"
         nice -n 15 python3 "$RESTORE_PY" --root "$CONTENT_ROOT" --upload-missing "$SNAP_SPEC" --report "$SNAP_REPORT" --drive-api "$SNAP_API" >>"$LOG" 2>&1 || true
         if [ "$VLLM_OMNI_FRESH_INSTALL" -eq 1 ] && [ -x "${CONTENT_ROOT}/vllm-omni-venv/bin/vllm" ]; then
@@ -663,6 +718,17 @@ if [ "$AUTO_CACHE" = "true" ]; then
           log "后台低优先级打包并回传 vllm-omni-runtime-cu12.tar.zst 至 Drive"
           if nice -n 15 tar -cf - -C "$CONTENT_ROOT" vllm-omni-venv | nice -n 15 zstd -f -T0 -3 -q -o "$BACKFILL_ARC"; then
             nice -n 15 python3 "$RESTORE_PY" --root "$CONTENT_ROOT" --upload-archive "$BACKFILL_ARC" --remote-name "vllm-omni-runtime-cu12.tar.zst" --drive-api "$SNAP_API" >>"$LOG" 2>&1 || true
+          fi
+          rm -f "$BACKFILL_ARC"
+          BACKFILL_ARC=""
+        fi
+        if [ "$LLAMA_SERVER_FRESH_INSTALL" -eq 1 ] && [ -n "$REMOTE_LLAMA_ARC" ] && [ -x "${CONTENT_ROOT}/llama.cpp/llama-server" ]; then
+          replace_args=()
+          [ "$LLAMA_DRIVE_CACHE_INVALID" -eq 1 ] && replace_args+=(--replace-existing)
+          BACKFILL_ARC="$(mktemp /tmp/llama-server-backfill.XXXXXX)"
+          log "后台低优先级打包并回传 ${REMOTE_LLAMA_ARC} 至 Drive"
+          if nice -n 15 tar -czf "$BACKFILL_ARC" -C "${CONTENT_ROOT}/llama.cpp" .; then
+            nice -n 15 python3 "$RESTORE_PY" --root "$CONTENT_ROOT" --upload-archive "$BACKFILL_ARC" --remote-name "$REMOTE_LLAMA_ARC" --drive-api "$SNAP_API" "${replace_args[@]}" >>"$LOG" 2>&1 || true
           fi
           rm -f "$BACKFILL_ARC"
           BACKFILL_ARC=""

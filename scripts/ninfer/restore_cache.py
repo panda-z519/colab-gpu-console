@@ -381,7 +381,39 @@ def drive_api_remote_free_bytes(api_cfg=None):
     return int(cached) if isinstance(cached, (int, float)) and cached >= 0 else None
 
 
-def _drive_api_resumable_upload(api_cfg: dict, local_file: Path, final_name: str):
+def _drive_runtime_entries(api_cfg, name):
+    """按目录和文件名实时查询，不使用会合并同名对象的部署清单。查询不完整时放弃修复。"""
+    folder_id = api_cfg['folder_id']
+    if not DRIVE_ID_RE.fullmatch(folder_id):
+        raise ValueError('invalid Drive folder ID')
+    params = {
+        'q': f"name = '{_escape_drive_q(name)}' and '{folder_id}' in parents and trashed = false",
+        'fields': 'nextPageToken,incompleteSearch,files(id,name,parents,trashed,mimeType,version,modifiedTime)',
+        'pageSize': 100,
+    }
+    entries = {}
+    while True:
+        url = f"{DRIVE_API_BASE}/files?{urllib.parse.urlencode(params)}"
+        page = _drive_api_request_json(api_cfg['access_token'], url)
+        if page.get('incompleteSearch') or not isinstance(page.get('files'), list):
+            raise RuntimeError('incomplete Drive runtime listing')
+        for item in page['files']:
+            if item.get('name') != name or folder_id not in (item.get('parents') or []) or item.get('trashed'):
+                continue
+            if str(item.get('mimeType') or '').startswith('application/vnd.google-apps.'):
+                continue
+            if not DRIVE_ID_RE.fullmatch(item.get('id') or ''):
+                raise ValueError('invalid Drive runtime ID')
+            revision = (item.get('version'), item.get('modifiedTime'))
+            if item['id'] in entries and entries[item['id']] != revision:
+                raise RuntimeError('Drive runtime changed during listing')
+            entries[item['id']] = revision
+        if not page.get('nextPageToken'):
+            return entries
+        params['pageToken'] = page['nextPageToken']
+
+
+def _drive_api_resumable_upload(api_cfg: dict, local_file: Path, final_name: str, replace_id=None):
     """零 rclone：使用 Google Drive API v3 Resumable Upload 原子上传并重命名。"""
     token = str(api_cfg.get('access_token') or '').strip()
     folder_id = str(api_cfg.get('folder_id') or '').strip()
@@ -391,9 +423,13 @@ def _drive_api_resumable_upload(api_cfg: dict, local_file: Path, final_name: str
         raise RuntimeError('缺少 curl')
 
     tmp_remote_name = f'.{final_name}.uploading.{os.getpid()}'
-    meta_bytes = json.dumps({'name': tmp_remote_name, 'parents': [folder_id]}).encode('utf-8')
+    if replace_id and not DRIVE_ID_RE.fullmatch(replace_id):
+        raise ValueError('invalid Drive replacement ID')
+    endpoint = f'{DRIVE_UPLOAD_BASE}/files' + (f'/{replace_id}' if replace_id else '')
+    meta = {} if replace_id else {'name': tmp_remote_name, 'parents': [folder_id]}
+    meta_bytes = json.dumps(meta).encode('utf-8')
     init_req = urllib.request.Request(
-        f'{DRIVE_UPLOAD_BASE}/files?uploadType=resumable',
+        f'{endpoint}?uploadType=resumable',
         data=meta_bytes,
         headers={
             'Authorization': f'Bearer {token}',
@@ -401,7 +437,7 @@ def _drive_api_resumable_upload(api_cfg: dict, local_file: Path, final_name: str
             'X-Upload-Content-Type': 'application/octet-stream',
             'X-Upload-Content-Length': str(local_file.stat().st_size),
         },
-        method='POST',
+        method='PATCH' if replace_id else 'POST',
     )
     with urllib.request.urlopen(init_req, timeout=30) as resp:
         upload_url = resp.headers.get('Location') or ''
@@ -430,6 +466,10 @@ def _drive_api_resumable_upload(api_cfg: dict, local_file: Path, final_name: str
                 raise RuntimeError(f'curl upload rc={proc.returncode}')
             res = json.loads(proc.stdout or '{}')
             uploaded_id = str(res.get('id') or '').strip()
+            if replace_id:
+                if uploaded_id != replace_id:
+                    raise RuntimeError('Drive 文件更新响应 ID 不匹配')
+                return
             if not uploaded_id or not DRIVE_ID_RE.fullmatch(uploaded_id):
                 raise RuntimeError('Drive 上传响应缺少文件 ID')
 
@@ -441,7 +481,7 @@ def _drive_api_resumable_upload(api_cfg: dict, local_file: Path, final_name: str
             timeout=60,
         )
     except Exception:
-        if uploaded_id and DRIVE_ID_RE.fullmatch(uploaded_id):
+        if not replace_id and uploaded_id and DRIVE_ID_RE.fullmatch(uploaded_id):
             try:
                 req = urllib.request.Request(
                     f'{DRIVE_API_BASE}/files/{uploaded_id}',
@@ -726,10 +766,12 @@ def fetch(asset, folder, drive, api_cfg=None, hf_token_path=None):
     return target
 
 
-def publish(source, folder, asset):
+def publish(source, folder, asset, *, replace_existing=False):
     assert_safe_asset(asset)
     target = safe_child(folder, asset.name)
-    if target.exists():
+    if replace_existing and (folder / asset.name).is_symlink():
+        raise ValueError('refusing to replace a Drive symlink')
+    if target.exists() and not replace_existing:
         if valid(target, asset):
             return
         raise FileExistsError(f'conflicting Drive file: {target.name}')
@@ -740,12 +782,15 @@ def publish(source, folder, asset):
         shutil.copyfile(source, staged)
         if not valid(staged, asset):
             raise ValueError(f'incomplete Drive write: {asset.name}')
-        if target.exists():
-            raise FileExistsError(target.name)
-        staged.rename(target)
+        if replace_existing:
+            os.replace(staged, target)
+        else:
+            if target.exists():
+                raise FileExistsError(target.name)
+            staged.rename(target)
 
 
-def upload_runtime_archive_to_drive(local_archive, remote_name, drive, drive_api_path=None):
+def upload_runtime_archive_to_drive(local_archive, remote_name, drive, drive_api_path=None, *, replace_existing=False):
     """低优先级后台原子回传单个已打包运行时归档（如 vllm-omni-runtime-cu12.tar.zst）至 Drive。"""
     local_file = Path(local_archive)
     if not local_file.is_file() or local_file.stat().st_size <= 0:
@@ -767,21 +812,52 @@ def upload_runtime_archive_to_drive(local_archive, remote_name, drive, drive_api
             return 0
         try:
             expected_size = local_file.stat().st_size
+            # 不同机器的编译结果和 tar 时间戳可能不同，长度差异不能作为损坏依据。
+            keep_existing = remote_name.startswith('llama-server-') and not replace_existing
             start = time.monotonic()
             if drive_api_ready:
-                remote_sz = drive_api_remote_size(remote_name, api_cfg=api_cfg)
-                if remote_sz == -1:
-                    log('upload-runtime', remote_name, start, 'skipped-probe-error')
-                    return 0
-                if remote_sz is not None and remote_sz == expected_size:
-                    log('upload-runtime', remote_name, start, 'skipped-exists')
-                    return 0
-                free_bytes = drive_api_remote_free_bytes(api_cfg=api_cfg)
-                if free_bytes is not None and free_bytes < expected_size + 256 * 1024 * 1024:
-                    log('upload-runtime', remote_name, start, 'skipped-quota-full')
-                    return 0
                 try:
-                    _drive_api_resumable_upload(api_cfg, local_file, remote_name)
+                    entries = {}
+                    damaged_id = None
+                    if replace_existing:
+                        entries = _drive_runtime_entries(api_cfg, remote_name)
+                        # 部署快照记录了下载时的对象 ID。若该对象已被另一台机器替换，不再修复。
+                        snapshot = (api_cfg.get('files') or {}).get(remote_name) or {}
+                        damaged_id = snapshot.get('id')
+                        if entries and not damaged_id:
+                            log('upload-runtime', remote_name, start, 'skipped-exists')
+                            return 0
+                        if damaged_id and damaged_id not in entries:
+                            log('upload-runtime', remote_name, start, 'skipped-changed')
+                            return 0
+                    else:
+                        remote_sz = drive_api_remote_size(remote_name, api_cfg=api_cfg)
+                        if remote_sz == -1:
+                            log('upload-runtime', remote_name, start, 'skipped-probe-error')
+                            return 0
+                        if remote_sz == expected_size or (keep_existing and remote_sz is not None):
+                            log('upload-runtime', remote_name, start, 'skipped-exists')
+                            return 0
+                    free_bytes = drive_api_remote_free_bytes(api_cfg=api_cfg)
+                    if free_bytes is not None and free_bytes < expected_size + 256 * 1024 * 1024:
+                        log('upload-runtime', remote_name, start, 'skipped-quota-full')
+                        return 0
+                    if damaged_id:
+                        _drive_api_resumable_upload(api_cfg, local_file, remote_name, replace_id=damaged_id)
+                        # 上传期间其他机器可能移动、改名或更新同名文件。复查失败时保留所有副本。
+                        current = _drive_runtime_entries(api_cfg, remote_name)
+                        if damaged_id not in current:
+                            log('upload-runtime', remote_name, start, 'skipped-cleanup')
+                            return 0
+                        for duplicate_id, revision in entries.items():
+                            if duplicate_id == damaged_id or not all(revision) or current.get(duplicate_id) != revision:
+                                continue
+                            _drive_api_request_json(
+                                api_cfg['access_token'], f'{DRIVE_API_BASE}/files/{duplicate_id}',
+                                method='PATCH', payload={'trashed': True},
+                            )
+                    else:
+                        _drive_api_resumable_upload(api_cfg, local_file, remote_name)
                     log('upload-runtime', remote_name, start, 'ok')
                 except Exception as exc:
                     log('upload-runtime', remote_name, start, f'warn-{type(exc).__name__}')
@@ -789,12 +865,11 @@ def upload_runtime_archive_to_drive(local_archive, remote_name, drive, drive_api
                 try:
                     drive.mkdir(parents=True, exist_ok=True)
                     target = safe_child(drive, remote_name)
-                    if target.exists() and target.stat().st_size == expected_size:
+                    exists = target.exists()
+                    if exists and not replace_existing and (keep_existing or target.stat().st_size == expected_size):
                         log('upload-runtime', remote_name, start, 'skipped-exists')
                         return 0
-                    if target.exists():
-                        target.unlink()
-                    publish(local_file, drive, arc_asset)
+                    publish(local_file, drive, arc_asset, replace_existing=exists)
                     log('upload-runtime', remote_name, start, 'ok')
                 except Exception as exc:
                     log('upload-runtime', remote_name, start, f'warn-{type(exc).__name__}')
@@ -1084,12 +1159,15 @@ if __name__ == '__main__':
     parser.add_argument('--upload-missing', dest='upload_missing', default='')
     parser.add_argument('--upload-archive', dest='upload_archive', default='')
     parser.add_argument('--remote-name', dest='remote_name', default='')
+    parser.add_argument('--replace-existing', action='store_true', help='修复同名运行时归档（仅 --upload-archive）')
     parser.add_argument('--report', default='')
     parser.add_argument('--drive-api', dest='drive_api', default='')
     args = parser.parse_args()
     content_root = Path(args.root)
     drive = DRIVE if MOUNT.is_mount() and DRIVE.parent.is_dir() else None
 
+    if args.replace_existing and not args.upload_archive:
+        parser.error('--replace-existing 仅适用于 --upload-archive')
     if args.check_disk:
         spec_data = json.loads(Path(args.check_disk).read_text(encoding='utf-8'))
         tdir = Path(args.target_dir) if args.target_dir else (content_root / 'models')
@@ -1114,6 +1192,7 @@ if __name__ == '__main__':
             args.remote_name,
             drive,
             drive_api_path=args.drive_api or None,
+            replace_existing=args.replace_existing,
         ))
     if args.upload_missing:
         raise SystemExit(upload_missing_to_drive(

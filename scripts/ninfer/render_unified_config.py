@@ -56,10 +56,20 @@ NINFER_ALL_ALLOWED_ENGINE_ARGS = frozenset({
     "kv_dtype",
     "vision",
 })
-LLAMA_ALLOWED_ENGINE_ARGS = frozenset({
-    "ctx_size",
-    "parallel",
-})
+LLAMA_INT_RANGES = {
+    "ctx_size": (2048, 262144),
+    "parallel": (1, 32),
+    "cache_reuse": (0, 65536),
+    "batch_size": (128, 16384),
+    "ubatch_size": (64, 8192),
+}
+LLAMA_CACHE_TYPES = ("f16", "bf16", "q8_0", "q4_0")
+LLAMA_ENUMS = {
+    "cache_type_k": LLAMA_CACHE_TYPES,
+    "cache_type_v": LLAMA_CACHE_TYPES,
+    "flash_attn": ("auto", "on", "off"),
+}
+LLAMA_ALLOWED_ENGINE_ARGS = frozenset(LLAMA_INT_RANGES) | frozenset(LLAMA_ENUMS)
 VALID_MODALITIES = frozenset({"text", "vision", "image", "video", "unknown"})
 SD_ASSET_ROLES = frozenset({
     "model",
@@ -366,10 +376,20 @@ def _validate_llama_engine_args(raw_args) -> dict:
             sys.exit(f"未知的 llama.cpp engine_args 参数：{k!r}")
         if val is None:
             continue
-        if k == "ctx_size":
-            cleaned[k] = _validate_int(val, "engine_args.ctx_size", 2048, 262144)
-        elif k == "parallel":
-            cleaned[k] = _validate_int(val, "engine_args.parallel", 1, 8)
+        if k in LLAMA_INT_RANGES:
+            cleaned[k] = _validate_int(val, f"engine_args.{k}", *LLAMA_INT_RANGES[k])
+        else:
+            sval = no_control_chars(val, f"engine_args.{k}").strip(" ").lower() if isinstance(val, str) else ""
+            if sval not in LLAMA_ENUMS[k]:
+                sys.exit(f"非法的 llama.cpp engine_args.{k}：{val!r}")
+            cleaned[k] = sval
+    quantized = any(cleaned.get(k) in ("q8_0", "q4_0") for k in ("cache_type_k", "cache_type_v"))
+    if quantized and cleaned.get("flash_attn") == "off":
+        sys.exit("llama.cpp 量化 KV 缓存不支持 flash_attn=off")
+    if cleaned.get("ubatch_size", 0) > cleaned.get("batch_size", 2048):
+        sys.exit("llama.cpp 的 ubatch_size 不能超过 batch_size")
+    if quantized:
+        cleaned.setdefault("flash_attn", "on")
     return cleaned
 
 
@@ -780,9 +800,12 @@ def render_config(spec: dict, out_dir: Path, env=None):
             "host": "127.0.0.1",
             "port": engine_port,
             "api_key": api_token,
-            "ctx_size": ea["ctx_size"] if "ctx_size" in ea else min(max_context, 65536),
+            "ctx_size": min(max_context, 65536),
             "ngl": 999,
-            "parallel": ea.get("parallel", 4),
+            "parallel": 4,
+            "flash_attn": "auto",
+            "cache_reuse": 256,
+            **ea,
         }
         write_secret_file(out_dir / "llama-server.json", json.dumps(llama_cfg, ensure_ascii=False, indent=2))
     else:

@@ -702,7 +702,24 @@ def _derive_mode_from_pool(pool):
     return "custom"
 
 
-def normalize_config(raw):
+def _validate_submitted_slot_model(row):
+    if isinstance(row, dict) and not row.get("keepaliveOnly") and row.get("selectedModel") is not None:
+        model_catalog.validate_raw_model_structure(row["selectedModel"])
+
+
+def _validate_submitted_models(patch):
+    """在首台覆盖顶层模型、宽松清洗参数前，检查请求中实际用于部署的模型。"""
+    if not isinstance(patch, dict):
+        return
+    if patch.get("selectedModel") is not None:
+        model_catalog.validate_raw_model_structure(patch["selectedModel"])
+    rows = patch.get("machines")
+    if isinstance(rows, list):
+        for row in rows:
+            _validate_submitted_slot_model(row)
+
+
+def normalize_config(raw, *, migrate_legacy_llama_strings=False):
     """规范化策略配置：兼容历史 mode 字段与 v5.0 多机型池/模型/Drive 回传配置。"""
     src = raw if isinstance(raw, dict) else {}
 
@@ -745,7 +762,9 @@ def normalize_config(raw):
     # 全新部署保持干净初始态：未显式选择模型时为 None，不再强制预选私有内置模型
     raw_model = src.get("selectedModel")
     if isinstance(raw_model, dict) and raw_model:
-        selected_model = model_catalog.normalize_selected_model(raw_model)
+        selected_model = model_catalog.normalize_selected_model(
+            raw_model, migrate_legacy_llama_strings=migrate_legacy_llama_strings
+        )
     else:
         selected_model = None
     drive_models_dir = model_catalog.sanitize_drive_models_dir(src.get("driveModelsDir"))
@@ -802,10 +821,12 @@ def normalize_config(raw):
                         m_pool.append(gid)
             if not m_pool:
                 m_pool = list(gpu_pool) or ["g4"]
-            r_mod = item.get("selectedModel")
-            m_model = model_catalog.normalize_selected_model(r_mod) if (isinstance(r_mod, dict) and r_mod) else None
-            m_label = str(item.get("label") or f"机器 #{idx}").strip()[:32] or f"机器 #{idx}"
             m_ka_only = bool(item.get("keepaliveOnly", False))
+            r_mod = None if m_ka_only else item.get("selectedModel")
+            m_model = model_catalog.normalize_selected_model(
+                r_mod, migrate_legacy_llama_strings=migrate_legacy_llama_strings
+            ) if isinstance(r_mod, dict) and r_mod else None
+            m_label = str(item.get("label") or f"机器 #{idx}").strip()[:32] or f"机器 #{idx}"
             m_auto_cache = bool(item.get("autoCacheDrive", src.get("autoCacheDrive", True)))
             m_account_id = account_pool.normalize_account_id(item.get("accountId"))
             machines.append({
@@ -813,7 +834,7 @@ def normalize_config(raw):
                 "label": m_label,
                 "accountId": m_account_id,
                 "gpuPool": m_pool,
-                "selectedModel": None if m_ka_only else m_model,
+                "selectedModel": m_model,
                 "keepaliveOnly": m_ka_only,
                 "autoCacheDrive": m_auto_cache,
             })
@@ -947,7 +968,7 @@ def load_config():
                 return _clone_config_dict(_CONFIG_FILE_CACHE["value"])
         try:
             data = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
-            normalized = normalize_config(data)
+            normalized = normalize_config(data, migrate_legacy_llama_strings=True)
             with _FILE_CACHE_LOCK:
                 _CONFIG_FILE_CACHE["key"] = cache_key
                 _CONFIG_FILE_CACHE["value"] = normalized
@@ -1500,7 +1521,7 @@ def build_gateway_routes():
                     "model_name": mname or mid,
                     "modality": str(mod.get("modality") or "").strip().lower() or model_catalog.classify_filename_modality(mname or mid),
                     "engine": str(mod.get("engine") or ""),
-                    "max_context": int(mod.get("max_context") or 0),
+                    "max_context": model_catalog.request_context_limit(mod),
                     "aliases": [str(a).strip() for a in (mod.get("aliases") or []) if str(a).strip()],
                     "host": "127.0.0.1",
                     "internal_port": int(m.get("internalPort") or (18100 + idx)),
@@ -3679,6 +3700,45 @@ def is_slot_config_dirty(slot_id, cfg):
         if k in plan and (cfg or {}).get(k) is not None and plan.get(k) != (cfg or {}).get(k):
             return True
     return False
+
+
+def _resolve_restart_models(sid, cfg, slot_override, *, validate_config):
+    """重启前统一校验待保存配置和实际启动行。允许其他槽位保留未选模型的草稿。"""
+    files = _get_drive_scan(force=False, nonblocking=True).get("files") or []
+    drive_map = {f["name"]: f for f in files}
+    if validate_config or not slot_override:
+        machines = cfg.get("machines") or []
+        if machines:
+            rows = machines if validate_config else [row for row in machines if row["slot_id"] == sid]
+        else:
+            rows = [_resolve_slot_config_from_cfg(sid, cfg)]
+        missing_hf_size = any(
+            asset.get("repo") and not asset.get("size")
+            for row in rows
+            for asset in (row.get("selectedModel") or {}).get("assets", [])
+        )
+        ok, errors, resolved = evaluate_machines_config(
+            rows, drive_map, strict=True, verify_remote_hf=missing_hf_size, allow_incomplete_draft=True,
+        )
+        if not ok:
+            raise ValueError("；".join(errors))
+        target = next((row for row in resolved if row["slot_id"] == sid), None)
+        if not slot_override and (not target or not target["valid"]):
+            raise ValueError(f"机器 #{sid} 配置不完整，请选择模型与显卡或开启仅保活")
+        for row, result in zip(rows, resolved):
+            row["selectedModel"] = result["selectedModel"]
+            if not machines or row["slot_id"] == 1:
+                cfg["selectedModel"] = result["selectedModel"]
+
+    if slot_override:
+        # 临时覆盖只用于本次启动，不写入持久化配置。与 start_independent_slot 的远端校验保持一致。
+        row = _resolve_slot_config_from_cfg(sid, cfg, slot_override)
+        ok, errors, resolved = evaluate_machines_config([row], drive_map, strict=True, verify_remote_hf=True)
+        if not ok:
+            raise ValueError("；".join(errors))
+        row["selectedModel"] = resolved[0]["selectedModel"]
+        return row
+    return None
 
 
 def restart_independent_slot(slot_id, cfg, slot_override=None, request_host=""):
@@ -12996,23 +13056,14 @@ class ConsoleHandler(http.server.BaseHTTPRequestHandler):
             )
             cfg.update(patch)
             try:
+                _validate_submitted_models(patch)
                 candidate = normalize_config(cfg)
                 drive_files = _get_drive_scan(force=False, nonblocking=True).get("files") or []
                 drive_map = {f["name"]: f for f in drive_files}
                 cfg_machines = candidate.get("machines") if isinstance(candidate.get("machines"), list) else []
-                # 保留 patch 中原始 machines 的 selectedModel 做严格校验，防止 normalize_config(strict=False) 先静默吞掉非法 engine_args/max_context
-                raw_patch_machines = patch.get("machines") if isinstance(patch.get("machines"), list) else None
-                eval_machines = cfg_machines
-                if raw_patch_machines is not None and len(raw_patch_machines) == len(cfg_machines):
-                    eval_machines = []
-                    for nm_item, raw_item in zip(cfg_machines, raw_patch_machines):
-                        merged_item = dict(nm_item)
-                        if isinstance(raw_item, dict) and not merged_item.get("keepaliveOnly") and "selectedModel" in raw_item:
-                            merged_item["selectedModel"] = raw_item.get("selectedModel")
-                        eval_machines.append(merged_item)
-                if _uses_multi_account_or_hetero(eval_machines):
+                if _uses_multi_account_or_hetero(cfg_machines):
                     all_ok, m_errs, norm_machines = evaluate_machines_config(
-                        eval_machines,
+                        cfg_machines,
                         drive_map,
                         strict=True,
                         verify_remote_hf=bool("machines" in patch),
@@ -13310,6 +13361,14 @@ class ConsoleHandler(http.server.BaseHTTPRequestHandler):
 
     def handle_api_action(self, data):
         action = data.get("action")
+        if action in ("start", "save_and_restart", "start_slot", "start_slots", "restart_slot"):
+            try:
+                _validate_submitted_models(data.get("config"))
+                if action in ("start_slot", "restart_slot"):
+                    _validate_submitted_slot_model(data.get("slot_config"))
+            except ValueError as exc:
+                self.send_json({"ok": False, "msg": str(exc)}, status=400)
+                return
         pid, _ = get_running_process()
 
         if action == "start":
@@ -13426,7 +13485,7 @@ class ConsoleHandler(http.server.BaseHTTPRequestHandler):
                                 candidate.get("gpuPool"),
                                 drive_files_by_name=drive_map,
                                 strict=True,
-                                verify_remote_hf=has_custom_model,
+                                verify_remote_hf=has_custom_model or bool(patch.get("machines")),
                                 hf_token=_resolve_hf_token(),
                             )
                             if not match["valid"]:
@@ -13622,7 +13681,7 @@ class ConsoleHandler(http.server.BaseHTTPRequestHandler):
                             candidate.get("gpuPool"),
                             drive_files_by_name=drive_map,
                             strict=True,
-                            verify_remote_hf=has_custom_model,
+                            verify_remote_hf=has_custom_model or bool(patch.get("machines")),
                             hf_token=_resolve_hf_token(),
                         )
                         if not match["valid"]:
@@ -14141,50 +14200,31 @@ class ConsoleHandler(http.server.BaseHTTPRequestHandler):
 
         if action == "restart_slot":
             sid = clamp_int(data.get("slot_id"), 1, MAX_MACHINES, 0)
-            if isinstance(data.get("config"), dict):
-                with _CONFIG_LOCK:
-                    cfg_cur = load_config()
-                    merged = dict(cfg_cur)
-                    merged.update(data["config"])
-                    try:
-                        candidate_cfg = normalize_config(merged)
-                    except ValueError as exc:
-                        self.send_json({"ok": False, "slot_id": sid, "msg": str(exc)}, status=400)
-                        return
-                    cand_ms = candidate_cfg.get("machines") if isinstance(candidate_cfg.get("machines"), list) else []
-                    if _uses_multi_account_or_hetero(cand_ms):
-                        drive_files_r = _get_drive_scan(force=False, nonblocking=True).get("files") or []
-                        m_ok_r, m_errs_r, norm_ms_r = evaluate_machines_config(
-                            cand_ms,
-                            {f["name"]: f for f in drive_files_r},
-                            strict=True,
-                            verify_remote_hf=False,
-                            allow_incomplete_draft=True,
-                        )
-                        if not m_ok_r:
-                            self.send_json({"ok": False, "slot_id": sid, "msg": "；".join(m_errs_r)}, status=400)
-                            return
-                        candidate_cfg["machines"] = [
-                            {
-                                "slot_id": nm["slot_id"],
-                                "label": nm["label"],
-                                "accountId": nm.get("accountId") or account_pool.DEFAULT_ACCOUNT_ID,
-                                "gpuPool": nm["gpuPool"],
-                                "selectedModel": nm["selectedModel"],
-                                "keepaliveOnly": nm["keepaliveOnly"],
-                                "autoCacheDrive": nm["autoCacheDrive"],
-                            }
-                            for nm in norm_ms_r
-                        ]
-                        candidate_cfg["targetMachines"] = len(candidate_cfg["machines"])
-                    candidate_cfg = save_config(candidate_cfg)
-                # 在释放 _CONFIG_LOCK 之后清理过期槽位文件，严守 SLOT_OP_LOCK -> _CONFIG_LOCK 锁序防死锁
-                _cleanup_orphan_slot_files(candidate_cfg)
-                _clear_slot_blocked_status_files(only_stale_for_cfg=candidate_cfg)
-            else:
-                candidate_cfg = load_config()
+            patch = data.get("config") if isinstance(data.get("config"), dict) else None
             slot_override = data.get("slot_config") if isinstance(data.get("slot_config"), dict) else None
-            ok_rs, msg_rs, st_rs = restart_independent_slot(sid, candidate_cfg, slot_override=slot_override, request_host=self._get_request_host())
+            try:
+                if sid <= 0:
+                    raise ValueError(f"无效的机器槽位编号（仅支持 1~{MAX_MACHINES}）")
+                previous = load_config()
+                candidate_cfg = normalize_config({**previous, **patch}) if patch is not None else previous
+                slot_override = _resolve_restart_models(
+                    sid, candidate_cfg, slot_override, validate_config=patch is not None,
+                )
+                if patch is not None:
+                    # HF 查询不占用配置锁。保存前确认未发生并发修改，避免覆盖其他请求。
+                    with _CONFIG_LOCK:
+                        if load_config() != previous:
+                            self.send_json({"ok": False, "slot_id": sid, "msg": "配置已变更，请刷新后重试"}, status=409)
+                            return
+                        candidate_cfg = save_config(candidate_cfg)
+                    # 严守 SLOT_OP_LOCK -> _CONFIG_LOCK 锁序，释放配置锁后清理。
+                    _cleanup_orphan_slot_files(candidate_cfg)
+                    _clear_slot_blocked_status_files(only_stale_for_cfg=candidate_cfg)
+                ok_rs, msg_rs, st_rs = restart_independent_slot(
+                    sid, candidate_cfg, slot_override=slot_override, request_host=self._get_request_host(),
+                )
+            except ValueError as exc:
+                ok_rs, msg_rs, st_rs = False, str(exc), 400
             self.send_json({"ok": ok_rs, "slot_id": sid, "msg": msg_rs}, status=st_rs)
             return
 

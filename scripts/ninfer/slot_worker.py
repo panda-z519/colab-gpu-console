@@ -27,6 +27,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent.parent
 if str(ROOT / "app") not in sys.path:
     sys.path.insert(0, str(ROOT / "app"))
+import model_catalog  # noqa: E402
 import timing_history  # noqa: E402
 
 PRIVATE_DIR = Path(os.environ.get("COLAB_PRIVATE_DIR") or (ROOT / "private")).expanduser().resolve()
@@ -303,7 +304,7 @@ class IndependentSlotWorker:
             "model_name": "仅保活（不部署模型）" if self.keepalive_only else str((self.selected_model or {}).get("name") or ""),
             "modality": "" if self.keepalive_only else str((self.selected_model or {}).get("modality") or ""),
             "engine": "" if self.keepalive_only else str((self.selected_model or {}).get("engine") or ""),
-            "max_context": 0 if self.keepalive_only else int((self.selected_model or {}).get("max_context") or 0),
+            "max_context": 0 if self.keepalive_only else model_catalog.request_context_limit(self.selected_model),
             "aliases": [] if self.keepalive_only else [
                 str(a).strip() for a in ((self.selected_model or {}).get("aliases") or []) if str(a).strip()
             ],
@@ -767,7 +768,7 @@ class IndependentSlotWorker:
             "state": "acquiring",
             "session": "",
             "gpu": "",
-            "max_context": 0 if self.keepalive_only else int((self.selected_model or {}).get("max_context") or 0),
+            "max_context": 0 if self.keepalive_only else model_catalog.request_context_limit(self.selected_model),
             "aliases": [] if self.keepalive_only else [
                 str(a).strip() for a in ((self.selected_model or {}).get("aliases") or []) if str(a).strip()
             ],
@@ -1082,13 +1083,7 @@ class IndependentSlotWorker:
                 else:
                     slot_spec = self.specs_by_gpu.get(acquired_slug)
                     if isinstance(slot_spec, dict) and slot_spec:
-                        spec_ctx = int(slot_spec.get("max_context") or 0)
-                        if str(slot_spec.get("engine") or "").strip() == "llama.cpp":
-                            ea = slot_spec.get("engine_args") if isinstance(slot_spec.get("engine_args"), dict) else {}
-                            if ea.get("ctx_size"):
-                                spec_ctx = int(ea["ctx_size"])
-                            elif spec_ctx > 0:
-                                spec_ctx = min(spec_ctx, 65536)
+                        spec_ctx = model_catalog.request_context_limit(slot_spec)
                         if spec_ctx > 0:
                             self.state["max_context"] = spec_ctx
                         spec_aliases = slot_spec.get("aliases")

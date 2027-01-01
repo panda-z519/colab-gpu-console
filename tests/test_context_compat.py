@@ -12,7 +12,9 @@ import sys
 import tempfile
 import threading
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "app"))
@@ -452,7 +454,7 @@ class TestCompatProxyEndToEnd(unittest.TestCase):
 class TestGatewayAffinityAndCapacity(unittest.TestCase):
     """覆盖 S6、S7、S8、S9、S10、S14：统一网关亲和、容量避坑、别名聚合与 chunked。"""
 
-    def _make_node(self, node_name, model_id, max_ctx):
+    def _make_node(self, node_name, model_id, max_ctx, context_key="context_length"):
         hits = []
 
         class NodeHandler(http.server.BaseHTTPRequestHandler):
@@ -466,7 +468,7 @@ class TestGatewayAffinityAndCapacity(unittest.TestCase):
                     raw = b'{"ok":true}'
                 elif self.path == "/v1/models":
                     raw = json.dumps(
-                        {"object": "list", "data": [{"id": model_id, "object": "model", "context_length": max_ctx}]}
+                        {"object": "list", "data": [{"id": model_id, "object": "model", context_key: max_ctx}]}
                     ).encode("utf-8")
                 else:
                     raw = b'{"error":"not found"}'
@@ -491,6 +493,147 @@ class TestGatewayAffinityAndCapacity(unittest.TestCase):
 
         srv, port = _start_mock_upstream(NodeHandler)
         return srv, port, hits
+
+    def test_llama_live_context_through_proxy_gateway_and_capacity(self):
+        self._check_llama_capacity(("max_model_len", 4096), ("context_length", 32768))
+
+    def test_llama_native_context_through_proxy_gateway_and_capacity(self):
+        self._check_llama_capacity(("meta", {"n_ctx": 4096, "n_ctx_train": 131072}),
+                                   ("meta", {"n_ctx": 16384, "n_ctx_train": 131072}))
+
+    def _check_llama_capacity(self, small, large):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        spec = {"engine": "llama.cpp", "model_id": "test-gguf", "max_context": 131072,
+                "engine_args": {"ctx_size": 65536, "parallel": 4}}
+        spec_path = Path(tmp.name) / "deploy-spec.json"
+        spec_path.write_text(json.dumps(spec), encoding="utf-8")
+        routes = []
+        for slot, (key, limit) in enumerate((small, large), 1):
+            node, port, _ = self._make_node(str(slot), spec["model_id"], limit, key)
+            self.addCleanup(_stop_server, node)
+            proxy = cp_mod.CompatProxyServer(
+                ("127.0.0.1", _free_port()), upstream_host="127.0.0.1", upstream_port=port,
+                spec_path=str(spec_path),
+            )
+            threading.Thread(target=proxy.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
+            self.addCleanup(_stop_server, proxy)
+            routes.append({"slot_id": slot, "engine": "llama.cpp", "model_id": spec["model_id"],
+                           "internal_port": proxy.server_address[1], "max_context": 16384,
+                           "aliases": [f"slot-{slot}", "shared"]})
+
+        gw = gw_mod.UnifiedModelGateway(lambda: routes, port=_free_port(), api_token="gw-tok")
+        ok, err = gw.start()
+        self.assertTrue(ok, err)
+        self.addCleanup(gw.stop)
+        # 首次请求可以直接推理，不能依赖客户端预先列模型。
+        for i in range(4):
+            st, _, reply = _http_json(
+                gw.port, "POST", "/v1/chat/completions",
+                body={"model": "test-gguf", "messages": [{"role": "user", "content": "x" * 24000}]},
+                headers={"Authorization": "Bearer gw-tok", "X-Session-Id": f"request-{i}"},
+            )
+            self.assertEqual(st, 200, reply)
+            self.assertEqual(reply["node"], "2")
+        st, _, payload = _http_json(gw.port, "GET", "/v1/models", headers={"x-api-key": "gw-tok"})
+        self.assertEqual(st, 200)
+        models = {m["id"]: m for m in payload["data"]}
+        for mid, low, high in (("test-gguf", 4096, 16384), ("shared", 4096, 16384),
+                               ("slot-1", 4096, 4096), ("slot-2", 16384, 16384)):
+            for field in ("context_length", "max_context", "x_min_context"):
+                self.assertEqual(models[mid][field], low)
+            self.assertEqual(models[mid]["x_max_context"], high)
+        self.assertEqual(models["test-gguf"]["max_model_len"], 4096)
+        if small[0] == "meta":
+            self.assertEqual(models["test-gguf"]["meta"], small[1])
+        with patch.object(gw, "_fetch_backend_models", return_value=[{"max_model_len": 8192}]) as fetch:
+            for estimate in (8000, 20000):
+                chosen, _, _ = gw.select_route_with_meta("shared", estimated_tokens=estimate)
+                self.assertEqual(chosen["slot_id"], 2)
+            fetch.assert_not_called()
+            routes[0]["run_id"] = "new-run"
+            chosen, _, _ = gw.select_route_with_meta("slot-1", estimated_tokens=2000)
+            self.assertEqual(chosen["max_context"], 8192)
+            fetch.assert_called_once()
+
+    def test_llama_failed_probe_cannot_erase_newer_limit(self):
+        routes = [{"slot_id": i, "model_id": "test-gguf", "engine": "llama.cpp",
+                   "internal_port": 18100 + i, "max_context": 16384} for i in (1, 2)]
+        gw = gw_mod.UnifiedModelGateway(lambda: routes)
+        started, release = threading.Event(), threading.Event()
+
+        def slow_failure(*args, **kwargs):
+            started.set()
+            self.assertTrue(release.wait(timeout=5))
+            return []
+
+        first, second = gw.get_routes()
+        with patch.object(gw, "_fetch_backend_models", side_effect=slow_failure) as fetch, ThreadPoolExecutor(1) as pool:
+            pending = pool.submit(gw._llama_route_context, first)
+            try:
+                self.assertTrue(started.wait(timeout=5))
+                self.assertEqual(gw._llama_route_context(first, [{"meta": {"n_ctx": 4096}}]), 4096)
+                self.assertEqual(gw._llama_route_context(second, [{"meta": {"n_ctx": 16384}}]), 16384)
+            finally:
+                release.set()
+            self.assertEqual(pending.result(timeout=5), 4096)
+            for _ in range(6):
+                chosen, _, _ = gw.select_route_with_meta("test-gguf", estimated_tokens=8000)
+                self.assertEqual(chosen["slot_id"], 2)
+            fetch.assert_called_once()
+
+    def test_llama_stale_models_listing_cannot_replace_new_deployment(self):
+        routes = [{"slot_id": i, "run_id": "old", "model_id": "test-gguf", "engine": "llama.cpp",
+                   "internal_port": 18100 + i, "max_context": 16384} for i in (1, 2)]
+        gw = gw_mod.UnifiedModelGateway(lambda: routes, port=_free_port(), api_token="gw-tok")
+        ok, err = gw.start()
+        self.assertTrue(ok, err)
+        self.addCleanup(gw.stop)
+        started, release = threading.Event(), threading.Event()
+
+        def fetch(route, **kwargs):
+            if route["slot_id"] == 1:
+                started.set()
+                self.assertTrue(release.wait(timeout=5))
+                return [{"id": "test-gguf"}]  # 旧部署仅返回健康探测合成条目
+            return [{"id": "test-gguf", "meta": {"n_ctx": 16384}}]
+
+        with patch.object(gw, "_fetch_backend_models", side_effect=fetch) as probe, ThreadPoolExecutor(1) as pool:
+            pending = pool.submit(_http_json, gw.port, "GET", "/v1/models", headers={"x-api-key": "gw-tok"})
+            try:
+                self.assertTrue(started.wait(timeout=5))
+                routes[0]["run_id"] = "new"
+                new_route = gw.get_routes()[0]
+                self.assertEqual(gw._llama_route_context(new_route, [{"meta": {"n_ctx": 4096}}]), 4096)
+            finally:
+                release.set()
+            self.assertEqual(pending.result(timeout=5)[0], 200)
+            self.assertEqual(gw._llama_route_context(new_route), 4096)
+            for _ in range(4):
+                chosen, _, _ = gw.select_route_with_meta("test-gguf", estimated_tokens=8000)
+                self.assertEqual(chosen["slot_id"], 2)
+            self.assertEqual(probe.call_count, 2)
+
+    def test_llama_native_context_validation_and_cold_probe_retry(self):
+        route = {"slot_id": 1, "engine": "llama.cpp", "max_context": 16384}
+        spec = {"engine": "llama.cpp", "engine_args": {"ctx_size": 65536, "parallel": 4}}
+        gw = gw_mod.UnifiedModelGateway(lambda: [])
+        for invalid in (None, "1024", 0, -1, True, 1024.0):
+            item = {"meta": {"n_ctx_train": 1024, "n_ctx": invalid}}
+            enriched = cp_mod.enrich_models_payload({"data": [item]}, spec)["data"][0]
+            self.assertEqual(enriched["context_length"], 16384)
+            self.assertEqual(gw._llama_route_context(route, [item]), 16384)
+        raw = {"meta": {"n_ctx": 8192, "n_ctx_train": 1024}, "max_model_len": 4096}
+        self.assertEqual(cp_mod.enrich_models_payload({"data": [raw]}, spec)["data"][0]["context_length"], 4096)
+        self.assertEqual(gw._llama_route_context(route, [raw]), 4096)
+
+        route["run_id"] = "cold"
+        with patch.object(gw, "_fetch_backend_models", side_effect=[[], [{"meta": {"n_ctx": 4096}}]]) as fetch:
+            with patch.object(gw_mod.time, "monotonic", return_value=100):
+                self.assertEqual(gw._llama_route_context(route), 16384)
+            with patch.object(gw_mod.time, "monotonic", return_value=105):
+                self.assertEqual(gw._llama_route_context(route), 4096)
+            self.assertEqual(fetch.call_count, 2)
 
     def test_s6_s7_s8_s9_s10_s14_gateway_routing(self):
         srv_g4, port_g4, _ = self._make_node("g4-512k", "qwen4-35b-a3b-uncensored", 524288)
@@ -608,6 +751,207 @@ class TestGatewayAffinityAndCapacity(unittest.TestCase):
 
 class TestCatalogRenderAndSupervise(unittest.TestCase):
     """覆盖 S5、S11、S13：模型目录白名单、引擎配置渲染与双进程守护。"""
+
+    def test_llama_drive_archives_classified_as_runtime(self):
+        names = ["llama-server-ubuntu-x64-cuda.tar.gz", "llama-server-ubuntu-x64-cuda-sm120.tar.gz",
+                 "llama-server-ubuntu-x64-cu13-sm120.tar.gz"]
+        listing = json.dumps([{"Name": name, "Size": 4096} for name in names + ["test.gguf"]])
+        with tempfile.TemporaryDirectory() as td:
+            conf = Path(td) / "credentials" / "rclone.conf"
+            conf.parent.mkdir()
+            conf.write_text("[gdrive]\n", encoding="utf-8")
+            with patch.object(mc_mod, "DRIVE_INDEX_CACHE", dict(mc_mod.DRIVE_INDEX_CACHE)), \
+                 patch.object(mc_mod.shutil, "which", return_value="fake"), \
+                 patch.object(mc_mod, "probe_drive_quota", return_value={"known": False}), \
+                 patch.object(mc_mod.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, listing)):
+                scan = mc_mod._execute_drive_scan_sync(Path(td), force=True)
+            kinds = {entry["name"]: entry["kind"] for entry in scan["files"]}
+            self.assertEqual(kinds, {**dict.fromkeys(names, "runtime"), "test.gguf": "weight"})
+
+    def test_llama_throughput_round_trip(self):
+        args = {
+            "ctx_size": 131072, "parallel": 8, "cache_type_k": "Q8_0", "cache_type_v": "q8_0",
+            "batch_size": 4096, "ubatch_size": 1024,
+        }
+        model = mc_mod.normalize_selected_model({
+            "file": "test.gguf", "size_bytes": 1024, "engine": "llama.cpp", "engine_args": args,
+        }, strict=True)
+        spec = mc_mod.build_deploy_spec("a100", {"selectedModel": model})
+        self.assertEqual(spec["schema_version"], 1)
+        self.assertEqual(spec["engine_args"], dict(args, cache_type_k="q8_0"))
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            env = {"API_TOKEN": "test-llama-key", "CONCURRENCY": "17"}
+            ruc_mod.render_config(spec, root, env=env)
+            path = root / "llama-server.json"
+            cfg = json.loads(path.read_text(encoding="utf-8"))
+            self.assertEqual(cfg["flash_attn"], "on")
+            self.assertEqual(cfg["cache_reuse"], 256)
+            cmd, child_env = sup_mod.resolve_serve_command(td)
+            for flag, value in (
+                ("--parallel", "8"), ("-c", "131072"), ("-ngl", "999"), ("--flash-attn", "on"),
+                ("-ctk", "q8_0"), ("-ctv", "q8_0"), ("--cache-reuse", "256"), ("-b", "4096"), ("-ub", "1024"),
+            ):
+                self.assertEqual(cmd.count(flag), 1)
+                self.assertEqual(cmd[cmd.index(flag) + 1], value)
+            self.assertIn("--metrics", cmd)
+            self.assertNotIn(env["API_TOKEN"], " ".join(cmd))
+            self.assertEqual(child_env["LLAMA_API_KEY"], env["API_TOKEN"])
+
+            ruc_mod.render_config(dict(spec, engine_args={"cache_reuse": 0}), root, env=env)
+            cfg = json.loads(path.read_text(encoding="utf-8"))
+            self.assertEqual((cfg["parallel"], cfg["flash_attn"], cfg["cache_reuse"]), (4, "auto", 0))
+            with patch.dict(os.environ, {"LLAMA_ARG_CACHE_REUSE": "512"}):
+                cmd, child_env = sup_mod.resolve_serve_command(td)
+                self.assertNotIn("LLAMA_ARG_CACHE_REUSE", child_env)
+                self.assertEqual(cmd[cmd.index("--cache-reuse") + 1], "0")
+                self.assertEqual(os.environ["LLAMA_ARG_CACHE_REUSE"], "512")
+
+            ruc_mod.render_config(dict(spec, engine_args=None), root, env=env)
+            cfg = json.loads(path.read_text(encoding="utf-8"))
+            self.assertEqual((cfg["parallel"], cfg["cache_reuse"], cfg["flash_attn"]), (4, 256, "auto"))
+            for key in ("cache_type_k", "cache_type_v", "batch_size", "ubatch_size"):
+                self.assertNotIn(key, cfg)
+
+    def test_llama_legacy_and_handwritten_server_json(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "llama-server.json"
+
+            def resolve(**args):
+                path.write_text(json.dumps(dict(args, model_path="test.gguf")), encoding="utf-8")
+                return sup_mod.resolve_serve_command(td)[0]
+
+            legacy = resolve()
+            self.assertEqual(legacy[legacy.index("--parallel") + 1], "4")
+            self.assertEqual(legacy[legacy.index("--flash-attn") + 1], "auto")
+            for flag in ("--cache-reuse", "-ctk", "-ctv", "-b", "-ub"):
+                self.assertNotIn(flag, legacy)
+            cmd = resolve(cache_type_v="q4_0")
+            self.assertEqual(cmd[cmd.index("--flash-attn") + 1], "on")
+            self.assertNotIn("-ctk", cmd)
+            self.assertEqual(cmd[cmd.index("-ctv") + 1], "q4_0")
+            for args in (
+                {"cache_type_k": "--help"}, {"cache_reuse": True}, {"batch_size": "512\n"},
+                {"flash_attn": "off", "cache_type_k": "q8_0"}, {"batch_size": 128, "ubatch_size": 256},
+                {"parallel": 33}, {"ctx_size": "--help"}, {"ubatch_size": 4096},
+            ):
+                with self.subTest(args=args), self.assertRaises(ValueError):
+                    resolve(**args)
+
+    def test_llama_legacy_decimal_migration(self):
+        model = {"file": "test.gguf", "size_bytes": 1024, "engine": "llama.cpp",
+                 "engine_args": {"ctx_size": " 65536 ", "parallel": "08"}}
+        import server as srv_mod
+
+        self.assertFalse(mc_mod.normalize_selected_model(model, strict=False).get("engine_args"))
+        self.assertFalse(srv_mod.normalize_config({"selectedModel": model})["selectedModel"].get("engine_args"))
+        with tempfile.TemporaryDirectory() as td, patch.object(srv_mod, "PRIVATE_DIR", Path(td)):
+            for key, config in (("top", {"selectedModel": model}), ("nested", {"machines": [{"selectedModel": model}]})):
+                path = Path(td) / (key + ".json")
+                path.write_text(json.dumps(config), encoding="utf-8")
+                with patch.object(srv_mod, "CONFIG_FILE", path):
+                    migrated = srv_mod.load_config()
+                expected = {"ctx_size": 65536, "parallel": 8}
+                self.assertEqual(migrated["selectedModel"]["engine_args"], expected)
+                if key == "nested":
+                    self.assertEqual(migrated["machines"][0]["selectedModel"]["engine_args"], expected)
+        with self.assertRaises(ValueError):
+            mc_mod.normalize_selected_model(model, strict=True)
+        for val in (True, 4.0, "-4", "+4", "0x4", "４", "4\n", "4\t", "4\x00", "33", "9" * 5000):
+            args = {"parallel": val, "ctx_size": "1024", "batch_size": "4096", "cache_reuse": "0"}
+            with self.subTest(value=val):
+                self.assertEqual(mc_mod._sanitize_engine_args(
+                    args, strict=False, engine="llama.cpp", migrate_legacy_llama_strings=True,
+                ), {})
+
+    def test_llama_per_slot_limits(self):
+        for args, expected in (
+            ({"ctx_size": 32768, "parallel": 16}, 2048),
+            ({"parallel": 4}, 16384),
+            ({"ctx_size": 32768, "parallel": 6}, 5461),
+            ({"ctx_size": 131072}, 32768),
+        ):
+            spec = {"engine": "llama.cpp", "max_context": 131072, "engine_args": args}
+            with self.subTest(args=args):
+                self.assertEqual(mc_mod.request_context_limit(spec), expected)
+                self.assertEqual(cp_mod.get_effective_max_context(spec), expected)
+                data = [{"context_length": 1024}, {"max_context": 512}, {}, {"context_length": True},
+                        {"context_length": 131072}, {"max_model_len": 256, "max_context": 512}]
+                enriched = cp_mod.enrich_models_payload({"data": data}, spec)
+                for entry, limit in zip(enriched["data"], [1024, 512, expected, expected, expected, 256]):
+                    for key in ("max_model_len", "context_length", "max_context"):
+                        self.assertEqual(entry[key], limit)
+                self.assertEqual(data[2], {})
+        spec["engine"] = "ninfer"
+        self.assertEqual(cp_mod.get_effective_max_context(spec), 131072)
+        self.assertEqual(mc_mod.request_context_limit(spec), 131072)
+
+    def test_llama_worker_reports_per_slot_after_reacquire(self):
+        import importlib.util
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            path = root / "plan.json"
+            model = {"engine": "llama.cpp", "max_context": 131072, "engine_args": {"parallel": 4}}
+            path.write_text(json.dumps({"selectedModel": model}), encoding="utf-8")
+            spec = importlib.util.spec_from_file_location("worker_test", ROOT / "scripts/ninfer/slot_worker.py")
+            worker = importlib.util.module_from_spec(spec)
+            modules = {"fcntl": unittest.mock.MagicMock()} if os.name != "posix" else {}
+            with patch.dict(os.environ, COLAB_PRIVATE_DIR=td), patch.dict(sys.modules, modules):
+                spec.loader.exec_module(worker)
+                slot = worker.IndependentSlotWorker(1, path)
+                self.assertEqual(slot.state["max_context"], 16384)
+                slot.selected_model["engine_args"] = {"ctx_size": 32768, "parallel": 16}
+                with patch.object(slot, "_sync_history"), patch.object(slot, "write_status"):
+                    slot.reset_for_reacquire()
+                self.assertEqual(slot.state["max_context"], 2048)
+
+    def test_llama_argument_boundaries(self):
+        def catalog(args, strict=True):
+            return mc_mod._sanitize_engine_args(args, strict=strict, engine="llama.cpp")
+
+        validate = ruc_mod._validate_llama_engine_args
+        invalid = [
+            [], {"kv_dtype": "bf16"}, {"cache_type_k": "int8"}, {"cache_type_v": "q8_0\n"},
+            {"cache_type_k": "\tf16"}, {"cache_type_v": False}, {"flash_attn": "yes"},
+            {"flash_attn": "auto\x7f"}, {"flash_attn": 1}, {"parallel\n": 4},
+            {"cache_type_v": "q4_0", "flash_attn": "OFF"}, {"flash_attn": "off", "cache_type_k": "Q8_0"},
+            {"batch_size": 512, "ubatch_size": 513}, {"cache_type_k": "f16;echo bad"}, {"ubatch_size": 2049},
+        ]
+        for key, lo, hi in (
+            ("ctx_size", 2048, 262144), ("parallel", 1, 32), ("cache_reuse", 0, 65536),
+            ("batch_size", 128, 16384), ("ubatch_size", 64, 8192),
+        ):
+            for value in (lo, hi):
+                args = {key: value}
+                if key == "ubatch_size" and value > 2048:
+                    args["batch_size"] = value
+                self.assertEqual(catalog(args), args)
+                self.assertEqual(validate(args), args)
+            invalid.extend({key: value} for value in (lo - 1, hi + 1, True, float(lo), str(lo), "4\n"))
+        for args in invalid:
+            with self.subTest(args=args):
+                with self.assertRaises(ValueError):
+                    catalog(args)
+                with self.assertRaises(SystemExit):
+                    validate(args)
+        for key in ("cache_type_k", "cache_type_v"):
+            for dtype in ("f16", "bf16", "q8_0", "q4_0"):
+                raw = {key: dtype.upper()}
+                self.assertEqual(catalog(raw), {key: dtype})
+                self.assertEqual(validate(raw)[key], dtype)
+                if dtype.startswith("q"):
+                    self.assertEqual(validate(raw)["flash_attn"], "on")
+                self.assertEqual(validate(dict(raw, flash_attn="AUTO"))["flash_attn"], "auto")
+        for mode in ("on", "off", "auto"):
+            raw = {"cache_type_k": "F16", "cache_type_v": "BF16", "flash_attn": mode.upper()}
+            self.assertEqual(validate(raw), catalog(raw))
+            self.assertEqual(catalog(raw)["flash_attn"], mode)
+        self.assertEqual(catalog({"batch_size": 512, "ubatch_size": 512}), {"batch_size": 512, "ubatch_size": 512})
+        self.assertEqual(catalog({"batch_size": 128, "ubatch_size": 256, "cache_type_v": "q4_0",
+                                  "flash_attn": "off"}, strict=False), {"batch_size": 128, "cache_type_v": "q4_0"})
+        with self.assertRaises(ValueError):
+            mc_mod._sanitize_engine_args({"cache_reuse": 1}, strict=True, engine="ninfer")
 
     def test_s11_s13_builtin_overrides_and_render_compat(self):
         # 内置模型包含别名，且支持安全覆写 max_context 与 engine_args
@@ -893,6 +1237,47 @@ class TestSecurityTimeoutAndEdgeBoundaries(unittest.TestCase):
         ui_txt = (ROOT / "web" / "index.html").read_text(encoding="utf-8")
         self.assertIn('if (eng === "llama.cpp") return 32768;', ui_txt)
 
+    def test_llama_raw_models_rejected_before_save_start_or_restart(self):
+        import server as srv_mod
+
+        with tempfile.TemporaryDirectory() as td, \
+             patch.object(srv_mod, "PRIVATE_DIR", Path(td)), \
+             patch.object(srv_mod, "CONFIG_FILE", Path(td) / "cfg.json"), \
+             patch.object(srv_mod, "CONSOLE_AUTH_TOKEN", ""), \
+             patch.object(srv_mod, "_get_drive_scan", return_value={"files": []}), \
+             patch.object(srv_mod, "restart_independent_slot") as restart, \
+             patch.object(srv_mod.ConsoleHandler, "log_message"):
+            srv, port = _start_mock_upstream(srv_mod.ConsoleHandler)
+            self.addCleanup(_stop_server, srv)
+            headers = {"Origin": f"http://127.0.0.1:{port}"}
+            valid = {"file": "test.gguf", "size_bytes": 1024, "engine": "llama.cpp"}
+            for args in ({"parallel": "16"}, {"cache_reuse": False}, {"ubatch_size": 8192},
+                         {"flash_attn": "off", "cache_type_v": "q4_0"}):
+                invalid = dict(valid, engine_args=args)
+                default = {"accountId": "default", "selectedModel": invalid}
+                second = {"accountId": "secondary", "selectedModel": invalid}
+                for config in ({"selectedModel": invalid}, {"machines": [default]}, {"machines": [second]},
+                               {"machines": [{"selectedModel": valid}, second]},
+                               {"selectedModel": invalid, "machines": [{"selectedModel": valid}]}):
+                    for action in ("", "start", "save_and_restart", "restart_slot", "start_slot", "start_slots"):
+                        with self.subTest(action=action, config=config):
+                            path = "/api/action" if action else "/api/config"
+                            body = {"config": config, "action": action, "slot_id": 1}
+                            st, _, result = _http_json(port, "POST", path, body=body, headers=headers)
+                            self.assertEqual(st, 400, result)
+                            self.assertIn(next(iter(args)), result["msg"])
+                body = {"action": "restart_slot", "slot_id": 1, "slot_config": default}
+                st, _, result = _http_json(port, "POST", "/api/action", body=body, headers=headers)
+                self.assertEqual(st, 400, result)
+            for fields in ({"aliases": False}, {"aliases": ["bad\nname"]}, {"max_context": True},
+                           {"max_context": 1}, {"engine_args": {"parallel": "16"}}):
+                model = {"file": "uncached.gguf", "repo": "DemoOrg/Uncached", **fields}
+                st, _, result = _http_json(port, "POST", "/api/config", body={"selectedModel": model}, headers=headers)
+                self.assertEqual(st, 400, result)
+                self.assertNotIn("字节大小", result["msg"])
+            restart.assert_not_called()
+            self.assertFalse(srv_mod.CONFIG_FILE.exists())
+
     def test_ocr_fixes_server_multi_machine_strict_validation_and_truncated_body_400(self):
         """OCR #5 & #7 回归：多机 POST /api/config 严格拒收跨引擎 engine_args(400)，同端口 /v1/* 截断 Content-Length 返 400。"""
         import server as srv_mod
@@ -1058,6 +1443,23 @@ if (fp8Opt.hidden !== true || fp8Opt.disabled !== true || els.advKvDtype.value !
 // 3) llama.cpp: 正常渲染且不抛错
 ctx.App.draftModel = { id: "custom-gguf", engine: "llama.cpp", format: "gguf", max_context: 32768, engine_args: {} };
 ctx.syncAdvContextPanel();
+const assert = require("node:assert/strict");
+for (const [args, expected] of [
+  [{ ctx_size: 32768, parallel: 16 }, 2048],
+  [{ parallel: 4 }, 16384],
+  [{ ctx_size: 32768, parallel: 6 }, 5461],
+]) {
+  ctx.App.draftModel.max_context = 131072;
+  ctx.App.draftModel.engine_args = args;
+  ctx.syncAdvContextPanel();
+  assert.equal(ctx.getEffectiveModelMaxContext(ctx.App.draftModel), expected);
+  const hint = els.advClientCtxHint.textContent;
+  assert.ok(hint.includes("单槽可用") && hint.includes("总上下文"));
+  assert.equal(hint.includes("默认上限 64K"), !args.ctx_size);
+  assert.ok(hint.includes("≤ " + ctx.computeRecommendedClientCtxK(expected) + "K"));
+  assert.ok(ctx.computeRecommendedClientCtxK(expected) * 1024 < expected);
+  if (expected === 2048) assert.ok(hint.includes("单槽可用 2K"));
+}
 console.log("VM_ADV_CONTEXT_OK");
 """
         res = subprocess.run(
@@ -3544,6 +3946,14 @@ class TestMaxConcurrencyAndLowLatencyOptimizations(unittest.TestCase):
         start = html.index("const BUILTIN_DEFAULT_MAX_CONTEXT = {")
         end = html.index("function renderFleetContextWarning(", start)
         snippet = html[start:end]
+        parallel = html.split('id="advLlamaParallel"', 1)[1].split("</select>", 1)[0]
+        for value in (1, 2, 4, 8, 12, 16):
+            self.assertIn(f'<option value="{value}">', parallel)
+        listener = 'document.getElementById(id)?.addEventListener("change", () => applyAdvContextFromControls())'
+        listeners = html[:html.index(listener)].rsplit("[", 1)[-1]
+        for suffix in ("KvCache", "CacheReuse", "BatchSize", "UbatchSize"):
+            self.assertIn(f'id="advLlama{suffix}"', html)
+            self.assertIn(f'"advLlama{suffix}"', listeners)
 
         node_driver = r"""
 const vm = require("vm");
@@ -3593,6 +4003,10 @@ const els = {
   advVisionBudget: makeSelect([makeOption(""), makeOption("2GiB")]),
   advLlamaParallel: makeSelect([makeOption(""), makeOption("4")]),
   advLlamaCtxSize: makeSelect([makeOption(""), makeOption("32768")]),
+  advLlamaKvCache: makeSelect(["", "f16", "bf16", "q8_0", "q4_0"].map(v => makeOption(v))),
+  advLlamaCacheReuse: makeSelect(["", "0", "256"].map(v => makeOption(v))),
+  advLlamaBatchSize: makeSelect(["", "512", "4096"].map(v => makeOption(v))),
+  advLlamaUbatchSize: makeSelect(["", "1024", "8192"].map(v => makeOption(v))),
   advCtxSummaryBadge: { textContent: "" },
   advClientCtxHint: { textContent: "" },
 };
@@ -3665,6 +4079,59 @@ ctx.applyAdvContextFromControls();
 if (ctx.App.draftModel.engine_args && ctx.App.draftModel.engine_args.kv_dtype) {
   throw new Error("ninfer-all saved illegal kv_dtype: " + JSON.stringify(ctx.App.draftModel.engine_args));
 }
+const assert = require("node:assert/strict");
+const llamaFields = ["llama_kv_cache", "llama_cache_reuse", "llama_batch_size", "llama_ubatch_size"];
+for (const field of llamaFields) assert.equal(fields[field].hidden, true);
+const original = {
+  parallel: 23, ctx_size: 98304, cache_reuse: 0, batch_size: 4096, ubatch_size: 1024,
+  cache_type_k: "q8_0", cache_type_v: "f16", flash_attn: "auto", future_option: 123,
+};
+ctx.App.draftModel = { engine: "llama.cpp", format: "gguf", engine_args: original };
+ctx.syncAdvContextPanel();
+for (const field of llamaFields) assert.equal(fields[field].hidden, false);
+assert.equal(els.advLlamaParallel.value, "23");
+assert.ok(els.advLlamaParallel.options.some(o => o.value === "23" && o.dataset.advCustom === "1"));
+assert.equal(els.advLlamaCacheReuse.value, "0");
+assert.equal(els.advLlamaKvCache.value, "custom");
+assert.equal(els.advLlamaBatchSize.querySelector('option[value="512"]').disabled, true);
+assert.equal(els.advLlamaUbatchSize.querySelector('option[value="8192"]').disabled, true);
+ctx.applyAdvContextFromControls();
+const saved = () => JSON.parse(JSON.stringify(ctx.App.draftModel.engine_args));
+assert.deepEqual(saved(), original);
+els.advLlamaParallel.value = "4";
+els.advLlamaCacheReuse.value = "256";
+els.advLlamaUbatchSize.value = "";
+ctx.applyAdvContextFromControls();
+const updated = { ...original, parallel: 4, cache_reuse: 256 };
+delete updated.ubatch_size;
+assert.deepEqual(saved(), updated);
+assert.ok(!els.advLlamaParallel.options.some(o => o.value === "23"));
+for (const kv of ["q8_0", "q4_0"]) {
+  els.advLlamaKvCache.value = kv;
+  ctx.applyAdvContextFromControls();
+  assert.equal(saved().cache_type_k, kv);
+  assert.equal(saved().cache_type_v, kv);
+  assert.equal(saved().flash_attn, "auto");
+}
+els.advLlamaKvCache.value = "";
+els.advLlamaCacheReuse.value = "";
+els.advLlamaBatchSize.value = "";
+ctx.applyAdvContextFromControls();
+assert.deepEqual(saved(), { parallel: 4, ctx_size: 98304, flash_attn: "auto", future_option: 123 });
+assert.equal(els.advLlamaUbatchSize.querySelector('option[value="8192"]').disabled, true);
+els.advLlamaUbatchSize.value = "8192";
+ctx.applyAdvContextFromControls();
+assert.equal(saved().ubatch_size, undefined);
+ctx.App.draftModel.engine_args = { batch_size: 8192, ubatch_size: 8192 };
+ctx.syncAdvContextPanel();
+assert.equal(els.advLlamaBatchSize.querySelector('option[value=""]').disabled, true);
+ctx.App.draftModel.engine_args = { cache_type_k: "bf16", flash_attn: "off" };
+ctx.syncAdvContextPanel();
+ctx.applyAdvContextFromControls();
+assert.deepEqual(saved(), { cache_type_k: "bf16", flash_attn: "off" });
+els.advLlamaKvCache.value = "q4_0";
+ctx.applyAdvContextFromControls();
+assert.deepEqual(saved(), { cache_type_k: "q4_0", cache_type_v: "q4_0" });
 console.log("VM_ADV_APPLY_OK");
 """
         res = subprocess.run(

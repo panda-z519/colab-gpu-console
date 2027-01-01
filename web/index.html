@@ -12651,6 +12651,9 @@ main.container {
                   <option value="1">1</option>
                   <option value="2">2</option>
                   <option value="4">4</option>
+                  <option value="8">8</option>
+                  <option value="12">12</option>
+                  <option value="16">16</option>
                 </select>
               </div>
               <div class="adv-ctx-field" data-adv-field="llama_ctx_size" hidden>
@@ -12660,6 +12663,52 @@ main.container {
                   <option value="32768">32768 (32K)</option>
                   <option value="65536">65536 (64K)</option>
                   <option value="131072">131072 (128K)</option>
+                </select>
+              </div>
+              <div class="adv-ctx-field" data-adv-field="llama_kv_cache" hidden>
+                <label class="adv-ctx-label" for="advLlamaKvCache">KV 缓存精度</label>
+                <select class="form-select" id="advLlamaKvCache">
+                  <option value="">引擎默认</option>
+                  <option value="f16">F16</option>
+                  <option value="bf16">BF16</option>
+                  <option value="q8_0">Q8_0（8 位量化）</option>
+                  <option value="q4_0">Q4_0（4 位量化）</option>
+                </select>
+              </div>
+              <div class="adv-ctx-field" data-adv-field="llama_cache_reuse" hidden>
+                <label class="adv-ctx-label" for="advLlamaCacheReuse">缓存复用阈值 (tokens)</label>
+                <select class="form-select" id="advLlamaCacheReuse">
+                  <option value="">默认 256</option>
+                  <option value="0">关闭</option>
+                  <option value="128">128</option>
+                  <option value="256">256</option>
+                  <option value="512">512</option>
+                  <option value="1024">1024</option>
+                </select>
+              </div>
+              <div class="adv-ctx-field" data-adv-field="llama_batch_size" hidden>
+                <label class="adv-ctx-label" for="advLlamaBatchSize">批大小 (batch_size)</label>
+                <select class="form-select" id="advLlamaBatchSize">
+                  <option value="">默认 2048</option>
+                  <option value="512">512</option>
+                  <option value="1024">1024</option>
+                  <option value="2048">2048</option>
+                  <option value="4096">4096</option>
+                  <option value="8192">8192</option>
+                  <option value="16384">16384</option>
+                </select>
+              </div>
+              <div class="adv-ctx-field" data-adv-field="llama_ubatch_size" hidden>
+                <label class="adv-ctx-label" for="advLlamaUbatchSize">微批大小 (ubatch_size)</label>
+                <select class="form-select" id="advLlamaUbatchSize">
+                  <option value="">引擎默认</option>
+                  <option value="128">128</option>
+                  <option value="256">256</option>
+                  <option value="512">512</option>
+                  <option value="1024">1024</option>
+                  <option value="2048">2048</option>
+                  <option value="4096">4096</option>
+                  <option value="8192">8192</option>
                 </select>
               </div>
             </div>
@@ -18511,7 +18560,14 @@ const BUILTIN_DEFAULT_MAX_CONTEXT = {
   "qwen4-35b-a3b-allowa4": 524288,
   "qwen4-35b-a3b-iq3-xxs-v3": 262144,
 };
-const ADV_LLM_ENGINE_ARG_KEYS = ["max_concurrency", "kv_dtype", "vision", "vision_memory_budget", "parallel", "ctx_size"];
+const ADV_LLM_ENGINE_ARG_KEYS = ["max_concurrency", "kv_dtype", "vision", "vision_memory_budget"];
+const ADV_LLAMA_NUMBERS = [
+  ["advLlamaParallel", "parallel", 1, 32],
+  ["advLlamaCtxSize", "ctx_size", 2048, 262144],
+  ["advLlamaCacheReuse", "cache_reuse", 0, 65536],
+  ["advLlamaBatchSize", "batch_size", 128, 16384],
+  ["advLlamaUbatchSize", "ubatch_size", 64, 8192],
+];
 
 function cloneModelDraft(m) {
   if (!m || typeof m !== "object") return null;
@@ -18562,7 +18618,7 @@ function formatContextKLabel(tokens) {
   const n = Number(tokens || 0);
   if (!Number.isFinite(n) || n <= 0) return "默认";
   if (n % 1024 === 0) return `${n / 1024}K`;
-  return `${Math.round(n / 1024)}K`;
+  return String(n);
 }
 
 function computeRecommendedClientCtxK(tokens) {
@@ -18574,7 +18630,9 @@ function computeRecommendedClientCtxK(tokens) {
   if (n >= 131072) return 110;
   if (n >= 65536) return 55;
   if (n >= 32768) return 28;
-  return Math.max(4, Math.floor((n * 0.85) / 1024));
+  // 高并发下单槽可能小于 1K，阈值向下取整，避免建议值超过实际单槽容量。
+  const safeK = n * 0.85 / 1024;
+  return safeK < 1 ? Math.floor(safeK * 100) / 100 : Math.floor(safeK);
 }
 
 function rememberModelDefaultMaxContext(m) {
@@ -18611,20 +18669,42 @@ function getModelDefaultMaxContext(m) {
   return Number(m.max_context) > 0 ? Number(m.max_context) : 32768;
 }
 
+function llamaContextLimits(m) {
+  const args = m.engine_args || {};
+  const raw = Number(m.max_context) || getModelDefaultMaxContext(m) || 32768;
+  const total = Number(args.ctx_size) || Math.min(raw, 65536);
+  const parallel = Number(args.parallel) || 4;
+  return {
+    total, parallel, perSlot: Math.max(1, Math.floor(total / parallel)),
+    capped: !Number(args.ctx_size) && raw > 65536,
+  };
+}
+
 function getEffectiveModelMaxContext(m, liveSlot = null) {
   if (!m || typeof m !== "object") {
     return Number(liveSlot?.max_context) > 0 ? Number(liveSlot.max_context) : 0;
   }
   const eng = resolveAdvEngine(m);
-  const args = (m.engine_args && typeof m.engine_args === "object") ? m.engine_args : {};
-  if (eng === "llama.cpp" && Number(args.ctx_size) > 0) {
-    return Number(args.ctx_size);
-  }
+  if (eng === "llama.cpp") return llamaContextLimits(m).perSlot;
   const explicitMc = Number(m.max_context || 0);
   if (explicitMc > 0) return explicitMc;
   const defMc = getModelDefaultMaxContext(m);
   if (defMc > 0) return defMc;
   return Number(liveSlot?.max_context) > 0 ? Number(liveSlot.max_context) : 0;
+}
+
+function syncAdvSelect(sel, raw, label) {
+  if (!sel) return;
+  sel.querySelectorAll('option[data-adv-custom="1"]').forEach(opt => opt.remove());
+  const value = String(raw ?? "");
+  if (value && !Array.from(sel.options).some(o => o.value === value)) {
+    const opt = document.createElement("option");
+    opt.value = value;
+    opt.dataset.advCustom = "1";
+    opt.textContent = label || value;
+    sel.appendChild(opt);
+  }
+  sel.value = value;
 }
 
 function syncAdvContextPanel() {
@@ -18656,6 +18736,10 @@ function syncAdvContextPanel() {
   showField("vision_memory_budget", isNinfer);
   showField("llama_parallel", isLlama);
   showField("llama_ctx_size", isLlama);
+  showField("llama_kv_cache", isLlama);
+  showField("llama_cache_reuse", isLlama);
+  showField("llama_batch_size", isLlama);
+  showField("llama_ubatch_size", isLlama);
 
   const defaultCtx = getModelDefaultMaxContext(m);
   const ctxSel = document.getElementById("advMaxContext");
@@ -18685,23 +18769,11 @@ function syncAdvContextPanel() {
 
   const concSel = document.getElementById("advMaxConcurrency");
   if (concSel) {
-    concSel.querySelectorAll('option[data-adv-custom="1"]').forEach(opt => opt.remove());
     const defConcOpt = concSel.querySelector('option[value=""]');
     if (defConcOpt) {
       defConcOpt.textContent = isNinfer ? "模型默认 (16)" : "模型默认 (8)";
     }
-    const rawConc = args.max_concurrency != null && args.max_concurrency !== "" ? String(args.max_concurrency) : "";
-    if (rawConc) {
-      const exists = Array.from(concSel.options).some(o => o.value === rawConc);
-      if (!exists) {
-        const opt = document.createElement("option");
-        opt.value = rawConc;
-        opt.dataset.advCustom = "1";
-        opt.textContent = rawConc;
-        concSel.appendChild(opt);
-      }
-    }
-    concSel.value = rawConc;
+    syncAdvSelect(concSel, args.max_concurrency);
   }
 
   const kvSel = document.getElementById("advKvDtype");
@@ -18734,23 +18806,30 @@ function syncAdvContextPanel() {
     visBudgetSel.disabled = !visOn;
   }
 
-  const llamaParSel = document.getElementById("advLlamaParallel");
-  if (llamaParSel) {
-    llamaParSel.value = args.parallel != null && args.parallel !== "" ? String(args.parallel) : "";
+  for (const [id, key] of ADV_LLAMA_NUMBERS) {
+    const sel = document.getElementById(id);
+    if (!sel) continue;
+    syncAdvSelect(sel, args[key]);
+    if (key === "batch_size" || key === "ubatch_size") {
+      for (const opt of sel.options) {
+        opt.disabled = key === "batch_size"
+          ? Number(opt.value || 2048) < Number(args.ubatch_size || 0)
+          : Number(opt.value) > Number(args.batch_size ?? 2048);
+      }
+    }
   }
-
-  const llamaCtxSel = document.getElementById("advLlamaCtxSize");
-  if (llamaCtxSel) {
-    llamaCtxSel.value = args.ctx_size != null && args.ctx_size !== "" ? String(args.ctx_size) : "";
-  }
+  const typeK = String(args.cache_type_k || "").toLowerCase();
+  const typeV = String(args.cache_type_v || "").toLowerCase();
+  syncAdvSelect(document.getElementById("advLlamaKvCache"), typeK === typeV ? typeK : "custom",
+    `K: ${typeK || "默认"} / V: ${typeV || "默认"}`);
 
   // 计算生效上下文、摘要徽章与实时客户端校准提示
-  const rawEffCtx = getEffectiveModelMaxContext(m);
-  const backendEffCtx = (isLlama && !(Number(args.ctx_size) > 0) && rawEffCtx > 65536)
-    ? 65536
-    : (rawEffCtx || defaultCtx || 65536);
-  const effLabel = formatContextKLabel(backendEffCtx);
-  const badgeParts = [effLabel];
+  const limits = isLlama ? llamaContextLimits(m) : null;
+  const slotEffCtx = limits?.perSlot || getEffectiveModelMaxContext(m) || defaultCtx || 65536;
+  const effLabel = formatContextKLabel(slotEffCtx);
+  const badgeParts = isLlama
+    ? [`总上下文 ${formatContextKLabel(limits.total)}`, `并发槽位 ${limits.parallel}`, `单槽可用 ${effLabel}`]
+    : [effLabel];
   if (isNinferFamily) {
     const rawKv = args.kv_dtype ? String(args.kv_dtype).toLowerCase() : "";
     const allowedBadgeKv = isNinferAll ? ["bf16", "int8"] : ["fp8", "bf16", "int8", "nvfp4", "k8v4"];
@@ -18768,9 +18847,6 @@ function syncAdvContextPanel() {
     if (args.max_concurrency != null && Number(args.max_concurrency) > 0 && Number(args.max_concurrency) !== defaultConc) {
       badgeParts.push(`并发 ${Number(args.max_concurrency)}`);
     }
-  } else if (isLlama) {
-    const par = Number(args.parallel) > 0 ? Number(args.parallel) : 4;
-    badgeParts.push(`并发槽位 ${par}`);
   }
   const badgeEl = document.getElementById("advCtxSummaryBadge");
   if (badgeEl) {
@@ -18779,13 +18855,14 @@ function syncAdvContextPanel() {
 
   const hintEl = document.getElementById("advClientCtxHint");
   if (hintEl) {
-    const recK = computeRecommendedClientCtxK(backendEffCtx);
-    const llamaCapNote = (isLlama && !(Number(args.ctx_size) > 0) && rawEffCtx > 65536)
+    const recK = computeRecommendedClientCtxK(slotEffCtx);
+    const contextHint = isLlama ? badgeParts.join(" / ") : `当前后端上限 ${effLabel}`;
+    const llamaCapNote = limits?.capped
       ? "（llama.cpp 默认上限 64K，如需更大请调整 ctx_size）"
       : "";
     setTextIfChanged(
       hintEl,
-      `当前后端上限 ${effLabel}${llamaCapNote}，建议客户端（Claude Code / Magpie）上下文阈值设为 ≤ ${recK}K 并关闭 [1m] 后缀以防压缩死锁`
+      `${contextHint}${llamaCapNote}，建议客户端（Claude Code / Magpie）上下文阈值设为 ≤ ${recK}K 并关闭 [1m] 后缀以防压缩死锁`
     );
   }
 }
@@ -18812,16 +18889,14 @@ function applyAdvContextFromControls() {
     delete next.max_context;
   }
 
-  const nextArgs = {};
-  if (next.engine_args && typeof next.engine_args === "object") {
-    Object.keys(next.engine_args).forEach(k => {
-      if (!ADV_LLM_ENGINE_ARG_KEYS.includes(k)) {
-        nextArgs[k] = next.engine_args[k];
-      }
-    });
-  }
+  const nextArgs = { ...next.engine_args };
+  ADV_LLM_ENGINE_ARG_KEYS.forEach(key => delete nextArgs[key]);
 
   if (isNinferFamily) {
+    ADV_LLAMA_NUMBERS.forEach(([, key]) => delete nextArgs[key]);
+    delete nextArgs.cache_type_k;
+    delete nextArgs.cache_type_v;
+    delete nextArgs.flash_attn;
     const concVal = String(document.getElementById("advMaxConcurrency")?.value || "").trim();
     if (concVal) {
       const parsedConc = parseInt(concVal, 10);
@@ -18845,18 +18920,30 @@ function applyAdvContextFromControls() {
       }
     }
   } else if (isLlama) {
-    const parVal = String(document.getElementById("advLlamaParallel")?.value || "").trim();
-    if (parVal) {
-      const parsedPar = parseInt(parVal, 10);
-      if (Number.isFinite(parsedPar) && parsedPar >= 1 && parsedPar <= 8) {
-        nextArgs.parallel = parsedPar;
+    for (const [id, key, min, max] of ADV_LLAMA_NUMBERS) {
+      const sel = document.getElementById(id);
+      if (!sel) continue;
+      const value = Number(sel.value);
+      if (sel.value === "") {
+        delete nextArgs[key];
+      } else if (Number.isInteger(value) && value >= min && value <= max) {
+        nextArgs[key] = value;
       }
     }
-    const csVal = String(document.getElementById("advLlamaCtxSize")?.value || "").trim();
-    if (csVal) {
-      const parsedCs = parseInt(csVal, 10);
-      if (Number.isFinite(parsedCs) && parsedCs >= 2048) {
-        nextArgs.ctx_size = parsedCs;
+    if (nextArgs.ubatch_size > (nextArgs.batch_size ?? 2048)) {
+      syncAdvContextPanel();
+      return;
+    }
+    // 保留非对称或单边 KV 配置，直到用户明确选择统一精度或重置。
+    const kv = document.getElementById("advLlamaKvCache")?.value;
+    if (kv === "") {
+      delete nextArgs.cache_type_k;
+      delete nextArgs.cache_type_v;
+    } else if (["f16", "bf16", "q8_0", "q4_0"].includes(kv)) {
+      nextArgs.cache_type_k = kv;
+      nextArgs.cache_type_v = kv;
+      if ((kv === "q8_0" || kv === "q4_0") && nextArgs.flash_attn === "off") {
+        delete nextArgs.flash_attn;
       }
     }
   }
@@ -25094,6 +25181,10 @@ document.addEventListener("DOMContentLoaded", () => {
     "advVisionBudget",
     "advLlamaParallel",
     "advLlamaCtxSize",
+    "advLlamaKvCache",
+    "advLlamaCacheReuse",
+    "advLlamaBatchSize",
+    "advLlamaUbatchSize",
   ].forEach(id => {
     document.getElementById(id)?.addEventListener("change", () => applyAdvContextFromControls());
   });
