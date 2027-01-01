@@ -138,6 +138,7 @@ class MobileIosUiStaticContractsTest(unittest.TestCase):
             self.assertIn(selector, final_block, f"末尾 768px 块缺少移动端排版修复选择器：{selector}")
         self.assertIn('<div class="tuw-td-val">', self.html)
         # 强属性断言（防止被桌面 190px 钳制、Flex 压缩裁切、旧 Safari 缺 100vh 回退）
+        self.assertRegex(final_block, r"#cmdPrimaryRow\s*>\s*\.btn\s*\{[^}]*flex\s*:\s*1\s+1\s+190px", "#cmdPrimaryRow > .btn 移动端基础宽度需 ≥190px 防止双主按钮（如追加开抢）在 375~390px 窄屏同排挤压裁切")
         self.assertRegex(final_block, r"#tuwLogSort\s*\{[^}]*max-width\s*:\s*none", "#tuwLogSort 必须覆盖 .tuw-select max-width: 190px")
         self.assertRegex(final_block, r"\.tuw-filter-left\s+\.tuw-select\s*\{[^}]*max-width\s*:\s*none", ".tuw-filter-left .tuw-select 必须覆盖 max-width: 190px")
         self.assertRegex(final_block, r"#settingsModal\s+\.modal-tabs\s*\{[^}]*flex-shrink\s*:\s*0", "#settingsModal .modal-tabs 必须设置 flex-shrink: 0 防止激活边框被压缩裁切")
