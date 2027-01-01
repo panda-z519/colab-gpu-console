@@ -56,7 +56,7 @@ import updater  # noqa: E402
 
 MAX_MACHINES = account_pool.MAX_MACHINES
 
-APP_VERSION = "6.10.2"
+APP_VERSION = "6.10.3"
 HOST = os.environ.get("COLAB_CONSOLE_HOST", "127.0.0.1")
 PORT = int(os.environ.get("COLAB_CONSOLE_PORT", "18888"))
 CONSOLE_AUTH_TOKEN = os.environ.get("COLAB_CONSOLE_AUTH_TOKEN", "").strip()

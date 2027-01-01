@@ -1,5 +1,24 @@
 # 更新日志（Changelog）
 
+## [6.10.3] - 2027-01-01
+
+### 手机端悬浮圆点表盘、胶囊日志单行省略与非默认账号 SSH 身份透传修复
+
+- **手机端悬浮灵动岛收起态改为 56×56px 进度环圆点表盘（`web/index.html`）**：
+  - `<= 768px` 收起态由全宽水平长条改为右下角 `56×56px` 正圆表盘（`border-radius: 50%`，桌面端 `> 768px` 零污染保持原底部居中胶囊），回收多余底部渐隐幕与容器留白。
+  - 新增 `formatOrbDialClock`、`resolveOrbMobileDialState`、`syncOrbMobileDialDisplay` 并接入每秒实时时钟与倒计时刷新，圆内直观展示显卡型号 / 多机计数（`G4`、`2/3`、`A100`）、在线时长 / 部署阶段（`02:18`、`3/5`）、24h 或配额进度环与自动展开倒计时；部署态带旋转弧（尊重 `prefers-reduced-motion`），异常态右上角展示无裁切 `!` 徽章（`overflow: visible`）。
+  - 适配手机端收起态拖拽最小宽度下限（`56px`），支持拖拽贴靠屏幕右缘并准确边界夹紧。
+- **胶囊内实时保活日志强制单行 + `...` 省略（`web/index.html`）**：
+  - 保留最近 2~3 条记录（`<= 520px` 2 条，宽屏/桌面 3 条），为 `.orb-ka-drawer` 补齐 `min-width: 0`，将 `.orb-ka-line` / `.orb-ka-sess` / `.orb-ka-msg` / `.orb-ka-empty` 统一收敛为单行省略（`white-space: nowrap; overflow: hidden; text-overflow: ellipsis;`），渲染时压平内嵌 `\r\n` 换行符并在每行保留完整 `title` 提示。
+- **多账号沙箱 SSH 显式透传 `--identity` 修复 `rc=255`（`app/account_pool.py`、`app/server.py`、`scripts/ninfer/deploy-unified.sh`、`scripts/ninfer/keepalive.sh`、`scripts/ninfer/mount-drive.sh`，#14）**：
+  - 非默认账号沙箱环境显式透传对应独立 SSH 私钥 `--identity`，消除多账号并发场景下 SSH 连接身份串用导致的 `rc=255` 断连问题。
+- **离线契约与单测覆盖（`tests/test_mobile_ios_ui.py`、`tests/test_cu_guard_and_ui.py`、`tests/test_multi_account.py`）**：
+  - 补齐手机端圆点表盘静态守卫、Node `vm` 真执行状态映射/倒计时/`56px` 右缘拖拽夹紧/单行日志省略单测与多账号 SSH 透传回归用例。
+
+### 升级说明
+
+- **零依赖变更，支持一键页面在线热更新**：在控制台点击顶栏版本号或「设置 → 检查更新 → 一键在线热更新」即可无感升级至 `v6.10.3`（全程保留在线 GPU 与独立保活）。
+
 ## [6.10.2] - 2027-01-01
 
 ### 远端用量同步闭环修复与手机端页面排版全面精修
