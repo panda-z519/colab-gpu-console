@@ -792,10 +792,13 @@ class CuGuardAndStandaloneSlotTest(unittest.TestCase):
     def test_frontend_capsule_toggle_drift_isolation_and_primary_clock_display(self):
         """Node 沙盒真执行回归：胶囊开关同步、待命关即隐藏、展开缩回防漂移、独立槽位时钟隔离与移动端拖拽样式守卫。"""
         html = (ROOT / "web" / "index.html").read_text(encoding="utf-8")
-        # 移动端拖拽 CSS 守卫：禁止未排除 :not(.is-dragged) 的规则覆盖拖拽外层，禁止拖拽收起态锁死全宽
+        # 移动端拖拽 CSS 守卫：禁止未排除 :not(.is-dragged) 的规则覆盖拖拽外层，收起态保持 56px 圆形小圆点
         self.assertIn(".orb-backdrop:not(.open):not(.is-dragged) {", html)
         self.assertIn(".orb-backdrop.open:not(.is-dragged) {", html)
-        self.assertIn("min-width: min(210px, calc(100vw - 24px));", html)
+        self.assertRegex(
+            html,
+            r"\.orb-backdrop\.is-dragged:not\(\.open\)\s+\.status-orb\s*\{[^}]*width:\s*56px;[^}]*min-width:\s*56px;[^}]*max-width:\s*56px;",
+        )
         self.assertIn("lostpointercapture", html)
 
         # 冗余按钮清理与死 CSS 反向守卫：确保已删 DOM ID 与废弃样式零残留

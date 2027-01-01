@@ -316,6 +316,62 @@ class MobileIosUiStaticContractsTest(unittest.TestCase):
             f"仅允许 closeTopMoreMenu() 内部直接移除 topMoreMenu.open，实际命中 {len(raw_removes)} 处",
         )
 
+    def test_l1_mobile_circular_dial_orb_and_single_line_ellipsis_logs(self):
+        """手机端收起态正圆表盘（方案 B · 56px）与胶囊内部每条日志单行省略（...）静态契约守卫。"""
+        no_comments = re.sub(r"/\*[\s\S]*?\*/", "", self.css)
+        # 1) 桌面端默认隐藏移动端圆点表盘 DOM
+        self.assertRegex(no_comments, r"\.island-mob-dial\s*\{\s*display\s*:\s*none\s*;\s*\}")
+        self.assertIn('id="islandMobDial"', self.html)
+        self.assertIn('id="islandDialArc"', self.html)
+        self.assertIn('id="islandDialMain"', self.html)
+        self.assertIn('id="islandDialSub"', self.html)
+        self.assertIn(".island-dial-ring { animation: none !important; }", no_comments)
+
+        # 2) 末尾 <=768px 块将收起态锁定为右下角 56×56px 正圆，且不再是长条形
+        marker = "@media (max-width: 768px) {"
+        idx = no_comments.rfind(marker)
+        self.assertGreater(idx, 0)
+        final_block = no_comments[idx:]
+        self.assertRegex(
+            final_block,
+            r"\.orb-backdrop:not\(\.open\):not\(\.is-dragged\)\s*\{[^}]*left\s*:\s*auto\s*!important[^}]*right\s*:\s*16px\s*!important",
+        )
+        self.assertRegex(
+            final_block,
+            r"\.orb-backdrop:not\(\.open\)\s+\.status-orb\s*\{[^}]*width\s*:\s*56px[^}]*height\s*:\s*56px[^}]*border-radius\s*:\s*50%[^}]*overflow\s*:\s*visible",
+        )
+        self.assertRegex(
+            final_block,
+            r"\.orb-backdrop:not\(\.open\)\s+\.island-bar-left\s*,\s*\.orb-backdrop:not\(\.open\)\s+\.island-bar-right\s*\{[^}]*display\s*:\s*none\s*!important",
+        )
+        self.assertRegex(
+            final_block,
+            r"\.orb-backdrop:not\(\.open\)\s+\.island-mob-dial\s*\{[^}]*display\s*:\s*flex",
+        )
+        self.assertRegex(
+            final_block,
+            r"\.orb-backdrop\.open\s+\.status-orb\s*\{[^}]*overflow\s*:\s*hidden",
+        )
+
+        # 3) 胶囊内保活日志每条严格单行显示，超出使用 ... 省略（零折行）
+        self.assertRegex(no_comments, r"\.orb-ka-drawer\s*\{[^}]*min-width\s*:\s*0")
+        self.assertRegex(
+            no_comments,
+            r"\.orb-ka-line\s*\{[^}]*white-space\s*:\s*nowrap[^}]*overflow\s*:\s*hidden",
+        )
+        self.assertRegex(
+            no_comments,
+            r"\.orb-ka-msg\s*\{[^}]*min-width\s*:\s*0[^}]*overflow\s*:\s*hidden[^}]*text-overflow\s*:\s*ellipsis[^}]*white-space\s*:\s*nowrap",
+        )
+        self.assertRegex(
+            no_comments,
+            r"\.orb-ka-empty\s*\{[^}]*overflow\s*:\s*hidden[^}]*text-overflow\s*:\s*ellipsis[^}]*white-space\s*:\s*nowrap",
+        )
+        # 反例校验：禁止在 .orb-ka-line 上回退为 word-break: break-word 折行
+        m_line = re.search(r"\.orb-ka-line\s*\{([^}]*)\}", no_comments)
+        self.assertIsNotNone(m_line)
+        self.assertNotIn("word-break", m_line.group(1))
+
 
 class MobileIosUiSandboxExecutionTest(unittest.TestCase):
     def test_l2_mobile_tab_state_machine_scroll_resize_orb_and_escape_stack(self):
@@ -386,6 +442,44 @@ class MobileIosUiSandboxExecutionTest(unittest.TestCase):
                 "logExpanded_closed",
             ],
         )
+
+    def test_l2_mobile_circular_dial_states_drag_clamp_and_single_line_logs(self):
+        """Node vm 真执行：方案 B 表盘状态映射、倒计时覆盖、56px 圆点右缘拖拽夹紧与保活日志单行省略渲染。"""
+        proc = subprocess.run(
+            ["node", "-e", _MOBILE_DIAL_AND_SINGLE_LINE_LOG_JS, str(HTML_PATH)],
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
+        res = json.loads(proc.stdout.strip().splitlines()[-1])
+
+        # 1) 方案 B 圆点各运行态映射
+        self.assertEqual(res["dialOnline"], {"main": "G4", "sub": "02:18"})
+        self.assertEqual(res["dialMulti"], {"main": "2/3", "sub": "04:12"})
+        self.assertEqual(res["dialDeploy"], {"main": "A100", "sub": "3/5"})
+        self.assertEqual(res["dialAcquiring"], {"main": "抢卡", "sub": "01:05"})
+        self.assertEqual(res["dialDanger"], {"main": "异常", "sub": "排查"})
+        self.assertEqual(res["dialCountdownSub"], "28s")
+        self.assertEqual(res["dialCountdownClearedSub"], "02:18")
+        self.assertIn(" ", res["dialArcDash"])
+        self.assertEqual(res["btnCloseMobileText"], "缩回圆点")
+        self.assertEqual(res["btnCloseDesktopText"], "缩回胶囊")
+
+        # 2) 56×56px 小圆点在 390×844 手机端可拖到最右侧 x = 390 - 56 - 10 = 324（不再被旧 180px 锁死在 200）
+        self.assertEqual(res["dotClampedRight"]["x"], 324)
+        self.assertEqual(res["dotClampedRight"]["y"], 844 - 56 - 82)
+        self.assertGreater(res["dotClampedRight"]["x"], 200)
+
+        # 3) 保活日志保留最近 3 条、每条均为单行 .orb-ka-msg（换行符已压平，含完整 title 提示）
+        self.assertEqual(res["kaLineCount"], 3)
+        self.assertNotIn("\n", res["kaRenderedHtml"])
+        self.assertIn('class="orb-ka-msg orb-ka-txt-ok"', res["kaRenderedHtml"])
+        self.assertIn('class="orb-ka-sess"', res["kaRenderedHtml"])
+        self.assertIn("line1 line2 line3", res["kaRenderedHtml"])
+        self.assertIn('title="[09:41:02] [g4-ninfer] line1 line2 line3', res["kaRenderedHtml"])
+        self.assertIn('class="orb-ka-empty', res["kaEmptyHtml"])
+        self.assertIn('class="orb-ka-empty orb-ka-txt-err"', res["kaErrorHtml"])
 
 
 _MOBILE_IOS_SANDBOX_JS = r"""
@@ -706,6 +800,187 @@ console.log(JSON.stringify({
   dockRaisedAfterOrbOpen,
   menuOpenAfterOrbOpen,
   escTrace,
+}));
+"""
+
+_MOBILE_DIAL_AND_SINGLE_LINE_LOG_JS = r"""
+const fs = require("fs");
+const vm = require("vm");
+const html = fs.readFileSync(process.argv[1], "utf8");
+const scripts = [...html.matchAll(/<script[^>]*>([\s\S]*?)<\/script>/g)].map(m => m[1]);
+
+const elems = new Map();
+function makeEl(id) {
+  if (id && elems.has(id)) return elems.get(id);
+  const classes = new Set();
+  const attrs = {};
+  const el = {
+    id: id || "",
+    textContent: "",
+    innerHTML: "",
+    value: "",
+    title: "",
+    style: {},
+    dataset: {},
+    options: [],
+    classList: {
+      add: (...c) => c.forEach(x => classes.add(x)),
+      remove: (...c) => c.forEach(x => classes.delete(x)),
+      toggle: (c, f) => (f === undefined ? (classes.has(c) ? classes.delete(c) : classes.add(c)) : (f ? classes.add(c) : classes.delete(c))),
+      contains: c => classes.has(c),
+    },
+    setAttribute: (k, v) => { attrs[k] = String(v); },
+    getAttribute: k => (k in attrs ? attrs[k] : ""),
+    addEventListener: () => {},
+    querySelectorAll: () => [],
+    querySelector: () => null,
+    appendChild: () => {},
+    getBoundingClientRect: () => ({ width: 56, height: 56, left: 0, top: 0, right: 56, bottom: 56 }),
+  };
+  if (id) elems.set(id, el);
+  return el;
+}
+
+const winObj = {
+  innerWidth: 390,
+  innerHeight: 844,
+  scrollY: 0,
+  pageYOffset: 0,
+  location: { hostname: "127.0.0.1", port: "18889", protocol: "http:", origin: "http://127.0.0.1:18889" },
+  matchMedia: () => ({ matches: false, addEventListener: () => {} }),
+  addEventListener: () => {},
+};
+const docObj = {
+  body: makeEl("__body"),
+  documentElement: makeEl("__root"),
+  getElementById: id => makeEl(id),
+  querySelector: () => null,
+  querySelectorAll: () => [],
+  addEventListener: () => {},
+  createElement: () => makeEl(""),
+};
+
+const sandbox = {
+  console, Math, Number, String, Boolean, Array, Object, Date, JSON, Set, Map, RegExp, Promise, Error, URL,
+  setTimeout: () => 1, clearTimeout: () => {}, setInterval: () => 1, clearInterval: () => {},
+  requestAnimationFrame: fn => { fn(); return 1; }, cancelAnimationFrame: () => {},
+  localStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
+  navigator: { clipboard: { writeText: async () => {} } },
+  fetch: async () => ({ ok: true, status: 200, headers: { get: () => "" }, json: async () => ({ ok: true }), text: async () => "{}" }),
+  getComputedStyle: () => ({ zIndex: "0", display: "block" }),
+  window: winObj,
+  document: docObj,
+};
+sandbox.globalThis = sandbox;
+vm.createContext(sandbox);
+vm.runInContext(scripts[1], sandbox);
+const App = vm.runInContext("App", sandbox);
+
+// 1) resolveOrbMobileDialState 各核心状态
+App.running = true;
+App.acquiring = false;
+App.hasOrphan = false;
+const sOnline = sandbox.resolveOrbMobileDialState({
+  hasAnyMach: true, deployingMode: false, modelOk: true, kaOk: true, gpuTag: "G4",
+  targetN: 1, onlineN: 1, acquiringN: 0, pausedCount: 0, stalledCount: 0, plannedCount: 1,
+  activeCount: 1, orphanCount: 0, hasManaged: true, kaRecovering: false, maintActive: false,
+  pos: 5, clockStr: "02:18:45", liveUsed: 8325, maxUsageSeconds: 0, maxConsCu: 0, consumedCu: 0, ruHasVal: false,
+});
+const sMulti = sandbox.resolveOrbMobileDialState({
+  hasAnyMach: true, deployingMode: false, modelOk: true, kaOk: true, gpuTag: "G4",
+  targetN: 3, onlineN: 2, acquiringN: 0, pausedCount: 0, stalledCount: 0, plannedCount: 3,
+  activeCount: 2, orphanCount: 0, hasManaged: true, kaRecovering: false, maintActive: false,
+  pos: 5, clockStr: "00:04:12", liveUsed: 252, maxUsageSeconds: 0, maxConsCu: 0, consumedCu: 0, ruHasVal: false,
+});
+const sDeploy = sandbox.resolveOrbMobileDialState({
+  hasAnyMach: true, deployingMode: true, modelOk: false, kaOk: false, gpuTag: "A100",
+  targetN: 1, onlineN: 0, acquiringN: 0, pausedCount: 0, stalledCount: 0, plannedCount: 1,
+  activeCount: 1, orphanCount: 0, hasManaged: true, kaRecovering: false, maintActive: false,
+  pos: 3, clockStr: "00:02:10", liveUsed: 0, maxUsageSeconds: 0, maxConsCu: 0, consumedCu: 0, ruHasVal: false,
+});
+const sAcq = sandbox.resolveOrbMobileDialState({
+  hasAnyMach: false, deployingMode: false, modelOk: false, kaOk: false, gpuTag: "GPU",
+  targetN: 1, onlineN: 0, acquiringN: 1, pausedCount: 0, stalledCount: 0, plannedCount: 1,
+  activeCount: 0, orphanCount: 0, hasManaged: false, kaRecovering: false, maintActive: false,
+  pos: 1, clockStr: "00:01:05", liveUsed: 0, maxUsageSeconds: 0, maxConsCu: 0, consumedCu: 0, ruHasVal: false,
+});
+const sDanger = sandbox.resolveOrbMobileDialState({
+  hasAnyMach: true, deployingMode: false, modelOk: false, kaOk: false, gpuTag: "G4",
+  targetN: 1, onlineN: 0, acquiringN: 0, pausedCount: 0, stalledCount: 0, plannedCount: 1,
+  activeCount: 1, orphanCount: 0, hasManaged: true, kaRecovering: false, maintActive: false,
+  pos: 5, clockStr: "01:00:00", liveUsed: 3600, maxUsageSeconds: 0, maxConsCu: 0, consumedCu: 0, ruHasVal: false,
+});
+
+// 倒计时覆盖圆点副行 + 进度环 dasharray 同步
+App.online = true;
+App.hasMachine = true;
+App.orbOpen = false;
+App.orbReopenSec = 30;
+App.orbDismissedAt = Date.now() - 2000;
+App._orbDialBase = sOnline;
+sandbox.updateOrbReopenCountdownUi();
+const dialCountdownSub = makeEl("islandDialSub").textContent;
+const dialArcDash = makeEl("islandDialArc").getAttribute("stroke-dasharray");
+App.orbReopenSec = 0;
+sandbox.updateOrbReopenCountdownUi();
+const dialCountdownClearedSub = makeEl("islandDialSub").textContent;
+
+// 手机端/桌面端关闭文案同步
+App.publicHealth = { ok: true };
+App.keepalive = { process_running: true, count: 3 };
+winObj.innerWidth = 390;
+sandbox.updateStatusOrbContent();
+const btnCloseMobileText = makeEl("btnOrbClose").textContent;
+winObj.innerWidth = 1280;
+sandbox.updateStatusOrbContent();
+const btnCloseDesktopText = makeEl("btnOrbClose").textContent;
+
+// 2) 56×56px 小圆点拖拽夹紧（390×844）
+winObj.innerWidth = 390;
+winObj.innerHeight = 844;
+App.orbOpen = false;
+const dotClampedRight = sandbox.clampOrbPositionValues(999, 999);
+
+// 3) 保活日志单行省略渲染（保留最近 3 条、压平内嵌换行）
+App.orbOpen = true;
+App.orbKaState = "ready";
+App.orbKaError = "";
+App.orbKaLogs = [
+  { time: "09:35:00", session: "g4-ninfer", tag: "OK", text: "old-entry-should-drop" },
+  { time: "09:37:00", session: "g4-ninfer", tag: "OK", text: "heartbeat ok #1" },
+  { time: "09:39:00", session: "g4-ninfer", tag: "WARN", text: "retry latency high 1420ms" },
+  { time: "09:41:02", session: "g4-ninfer", tag: "OK", text: "line1\nline2\r\nline3 very long heartbeat details exceeding narrow screen width" },
+];
+sandbox.renderOrbKaDrawer(true);
+const kaRenderedHtml = makeEl("orbKaDrawerBody").innerHTML;
+const kaLineCount = (kaRenderedHtml.match(/class="orb-ka-line"/g) || []).length;
+
+App.orbKaLogs = [];
+App.orbKaState = "ready";
+sandbox.renderOrbKaDrawer(true);
+const kaEmptyHtml = makeEl("orbKaDrawerBody").innerHTML;
+
+App.orbKaState = "error";
+App.orbKaError = "timeout\ndetails";
+sandbox.renderOrbKaDrawer(true);
+const kaErrorHtml = makeEl("orbKaDrawerBody").innerHTML;
+
+console.log(JSON.stringify({
+  dialOnline: { main: sOnline.main, sub: sOnline.sub },
+  dialMulti: { main: sMulti.main, sub: sMulti.sub },
+  dialDeploy: { main: sDeploy.main, sub: sDeploy.sub },
+  dialAcquiring: { main: sAcq.main, sub: sAcq.sub },
+  dialDanger: { main: sDanger.main, sub: sDanger.sub },
+  dialCountdownSub,
+  dialCountdownClearedSub,
+  dialArcDash,
+  btnCloseMobileText,
+  btnCloseDesktopText,
+  dotClampedRight,
+  kaLineCount,
+  kaRenderedHtml,
+  kaEmptyHtml,
+  kaErrorHtml,
 }));
 """
 

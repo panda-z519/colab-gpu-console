@@ -2088,6 +2088,11 @@ body.island-mounted .toast { bottom: 76px; }
   transition: transform 200ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 .orb-backdrop.open .island-chevron { transform: rotate(180deg); }
+.island-mob-dial { display: none; }
+@keyframes islandDialSpin {
+  from { transform: rotate(-90deg); }
+  to { transform: rotate(270deg); }
+}
 
 /* 展开态主体（收起态彻底不渲染占高） */
 .island-expand {
@@ -2271,6 +2276,8 @@ body.island-mounted .toast { bottom: 76px; }
   font-size: 11px;
   line-height: 1.55;
   color: #cbd5e1;
+  min-width: 0;
+  max-width: 100%;
 }
 .island-ep-line {
   display: flex;
@@ -2317,13 +2324,46 @@ body.island-mounted .toast { bottom: 76px; }
 .orb-ka-drawer-body {
   max-height: 168px;
   overflow-y: auto;
+  overflow-x: hidden;
   display: flex;
   flex-direction: column;
   gap: 3px;
   padding-bottom: 2px;
+  min-width: 0;
 }
-.orb-ka-line { display: flex; gap: 6px; align-items: baseline; word-break: break-word; }
-.orb-ka-ts { color: #64748b; flex-shrink: 0; }
+.orb-ka-line {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+  min-width: 0;
+  max-width: 100%;
+  white-space: nowrap;
+  overflow: hidden;
+}
+.orb-ka-ts { color: #64748b; flex-shrink: 0; white-space: nowrap; }
+.orb-ka-sess {
+  color: #93c5fd;
+  flex-shrink: 0;
+  max-width: 112px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.orb-ka-msg {
+  min-width: 0;
+  flex: 1 1 auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.orb-ka-empty {
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: #cbd5e1;
+}
 .orb-ka-txt-ok { color: #6ee7b7; }
 .orb-ka-txt-warn { color: #fde68a; }
 .orb-ka-txt-err { color: #fca5a5; }
@@ -4514,6 +4554,7 @@ body.config-drawer-open {
   *, *::before, *::after { transition-duration: 0.001s !important; animation-duration: 0.001s !important; }
   .pill-dot.is-pulsing::after, .island-live-dot.is-pulsing::after { display: none !important; }
   .rail-step.is-loading::after { width: 100%; transform: none !important; animation: none !important; }
+  .island-dial-ring { animation: none !important; }
 }
 /* ===== 在线版本提示与远程更新 ===== */
 .version-pill-btn {
@@ -9665,8 +9706,8 @@ main.container {
     z-index: 48;
   }
   body.island-mounted::after {
-    height: calc(144px + env(safe-area-inset-bottom, 0px));
-    background: linear-gradient(to top, var(--ios-bg) 78%, transparent);
+    height: calc(92px + env(safe-area-inset-bottom, 0px));
+    background: linear-gradient(to top, var(--ios-bg) 68%, transparent);
   }
 
   /* 1. 顶部 iOS 导航栏（默认通透融入背景，滚动后呈现毛玻璃与左对齐紧凑标题） */
@@ -9834,7 +9875,7 @@ main.container {
     max-width: 100%;
   }
   body.island-mounted main.container {
-    padding-bottom: calc(196px + env(safe-area-inset-bottom, 0px));
+    padding-bottom: calc(132px + env(safe-area-inset-bottom, 0px));
   }
 
   /* 3. 分舱 Large Title 头部与手机专属卡片 */
@@ -10742,57 +10783,151 @@ main.container {
     border: 1.5px solid var(--ios-cell);
   }
 
-  /* 12. Live Activity 实时活动条（紧贴悬浮 4-Tab 栏上方，展开为圆角详情卡；兼容拖拽与危险态） */
+  /* 12. 悬浮状态圆点表盘（方案 B：56×56px Watch 进度环正圆，右下角停靠；展开为圆角详情卡；兼容拖拽与危险态） */
   .orb-backdrop:not(.open):not(.is-dragged) {
-    left: 14px !important;
-    right: 14px !important;
-    bottom: calc(78px + env(safe-area-inset-bottom, 0px)) !important;
+    left: auto !important;
+    right: 16px !important;
+    bottom: calc(80px + env(safe-area-inset-bottom, 0px)) !important;
     padding: 0 !important;
-    justify-content: center;
+    justify-content: flex-end;
   }
   .orb-backdrop:not(.open) .status-orb {
-    width: 100%;
-    max-width: 100%;
-    border-radius: 18px;
-    background: var(--ios-glass-bg);
-    -webkit-backdrop-filter: blur(24px) saturate(180%);
-    backdrop-filter: blur(24px) saturate(180%);
-    border: 0.5px solid var(--ios-glass-border);
-    box-shadow: var(--ios-glass-shadow), 0 0 0 0.5px var(--ios-glass-outer);
-    color: var(--ios-label);
+    width: 56px;
+    height: 56px;
+    min-width: 56px;
+    max-width: 56px;
+    border-radius: 50%;
+    background: #111827;
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+    border: 1px solid rgba(255, 255, 255, 0.16);
+    box-shadow: 0 10px 26px -5px rgba(2, 6, 23, 0.56), 0 0 0 1px rgba(255, 255, 255, 0.08);
+    color: #f8fafc;
+    overflow: visible;
+  }
+  .orb-backdrop:not(.open) .status-orb.is-deploying {
+    border-color: rgba(59, 130, 246, 0.48);
+    box-shadow: 0 10px 26px -5px rgba(37, 99, 235, 0.46), 0 0 0 1px rgba(59, 130, 246, 0.24);
+  }
+  .orb-backdrop:not(.open) .status-orb.is-warn {
+    border-color: rgba(245, 158, 11, 0.48);
+    box-shadow: 0 10px 26px -5px rgba(217, 119, 6, 0.40), 0 0 0 1px rgba(245, 158, 11, 0.24);
+  }
+  .orb-backdrop:not(.open) .status-orb.is-danger {
+    border-color: rgba(239, 68, 68, 0.62);
+    box-shadow: 0 10px 28px -4px rgba(220, 38, 38, 0.52), 0 0 0 1px rgba(239, 68, 68, 0.30);
   }
   .orb-backdrop.is-dragged:not(.open) .status-orb {
-    width: auto;
-    min-width: min(210px, calc(100vw - 24px));
-    max-width: calc(100vw - 24px);
+    width: 56px;
+    min-width: 56px;
+    max-width: 56px;
   }
   .orb-backdrop:not(.open) .island-bar {
-    padding: 8px 10px 8px 13px;
-    min-height: 48px;
-    justify-content: space-between;
+    width: 100%;
+    height: 100%;
+    min-height: 0;
+    padding: 0;
+    gap: 0;
+    justify-content: center;
+    border-radius: 50%;
   }
-  .orb-backdrop:not(.open) .orb-main-title {
-    color: var(--ios-label);
-    font-weight: 650;
+  .orb-backdrop:not(.open) .island-bar-left,
+  .orb-backdrop:not(.open) .island-bar-right {
+    display: none !important;
   }
-  .orb-backdrop:not(.open) .island-compact-meta {
-    color: var(--ios-label-2);
+  .orb-backdrop:not(.open) .island-mob-dial {
+    position: relative;
+    width: 100%;
+    height: 100%;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    pointer-events: none;
+    user-select: none;
   }
-  .orb-backdrop:not(.open) .island-btn {
-    min-height: 34px;
-    border-radius: 10px;
-    border: none;
-    background: var(--ios-accent-tint);
-    color: var(--ios-accent-text);
-    font-weight: 600;
+  .orb-backdrop:not(.open) .island-dial-ring {
+    position: absolute;
+    inset: 2px;
+    width: calc(100% - 4px);
+    height: calc(100% - 4px);
+    transform: rotate(-90deg);
+    pointer-events: none;
   }
-  .orb-backdrop:not(.open) .island-btn.is-primary {
-    background: var(--ios-accent-fill);
+  .orb-backdrop:not(.open) .status-orb.is-deploying .island-dial-ring {
+    animation: islandDialSpin 2.4s linear infinite;
+  }
+  .orb-backdrop:not(.open) .island-dial-track {
+    fill: none;
+    stroke: rgba(255, 255, 255, 0.13);
+    stroke-width: 2.8;
+  }
+  .orb-backdrop:not(.open) .island-dial-arc {
+    fill: none;
+    stroke: var(--island-tone);
+    stroke-width: 2.8;
+    stroke-linecap: round;
+    transition: stroke-dasharray 260ms cubic-bezier(0.22, 1, 0.36, 1), stroke 180ms ease;
+  }
+  .orb-backdrop:not(.open) .island-dial-top {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 3px;
+    max-width: 44px;
+    font-size: 11px;
+    font-weight: 800;
+    line-height: 1.05;
+    color: #f8fafc;
+    font-family: var(--font-mono);
+    white-space: nowrap;
+    overflow: hidden;
+    z-index: 1;
+  }
+  .orb-backdrop:not(.open) .island-dial-dot {
+    width: 5px;
+    height: 5px;
+    border-radius: 50%;
+    background: var(--island-tone);
+    flex-shrink: 0;
+  }
+  .orb-backdrop:not(.open) .island-dial-main {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .orb-backdrop:not(.open) .island-dial-sub {
+    max-width: 44px;
+    margin-top: 2px;
+    font-size: 9px;
+    font-weight: 700;
+    line-height: 1.1;
+    color: var(--island-tone-fg);
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    z-index: 1;
+  }
+  .orb-backdrop:not(.open) .island-dial-alert {
+    display: none;
+    position: absolute;
+    top: -2px;
+    right: -2px;
+    width: 17px;
+    height: 17px;
+    border-radius: 50%;
+    background: #ef4444;
     color: #ffffff;
+    font-size: 10px;
+    font-weight: 800;
+    line-height: 17px;
+    text-align: center;
+    box-shadow: 0 0 0 2px var(--ios-bg);
+    z-index: 3;
   }
-  .orb-backdrop:not(.open) .status-orb.is-danger .island-btn.is-primary {
-    background: var(--ios-red-fill);
-    color: #ffffff;
+  .orb-backdrop:not(.open) .status-orb.is-danger .island-dial-alert {
+    display: block;
   }
   .orb-backdrop.open:not(.is-dragged) {
     bottom: calc(78px + env(safe-area-inset-bottom, 0px)) !important;
@@ -10804,6 +10939,7 @@ main.container {
     max-height: calc(100vh - 156px);
     max-height: calc(100dvh - 156px);
     border-radius: 24px;
+    overflow: hidden;
     overscroll-behavior: contain;
   }
 
@@ -11386,8 +11522,7 @@ main.container {
 
 @media (max-width: 768px) and (prefers-reduced-transparency: reduce) {
   body.ios-nav-scrolled .sticky-dock,
-  .mobile-bottom-nav,
-  .orb-backdrop:not(.open) .status-orb {
+  .mobile-bottom-nav {
     background: var(--ios-elevated);
     -webkit-backdrop-filter: none;
     backdrop-filter: none;
@@ -13398,6 +13533,18 @@ main.container {
             <svg class="icon island-chevron" style="width:14px;height:14px;" viewBox="0 0 24 24"><polyline points="18 15 12 9 6 15"/></svg>
           </button>
         </div>
+        <div class="island-mob-dial" id="islandMobDial" aria-hidden="true">
+          <svg class="island-dial-ring" viewBox="0 0 50 50" focusable="false">
+            <circle class="island-dial-track" cx="25" cy="25" r="22"></circle>
+            <circle class="island-dial-arc" id="islandDialArc" cx="25" cy="25" r="22" stroke-dasharray="108 31"></circle>
+          </svg>
+          <span class="island-dial-top">
+            <span class="island-dial-dot" id="islandDialDot"></span>
+            <span class="island-dial-main" id="islandDialMain">GPU</span>
+          </span>
+          <span class="island-dial-sub mono" id="islandDialSub">00:00</span>
+          <span class="island-dial-alert" id="islandDialAlert">!</span>
+        </div>
       </div>
 
       <div class="island-expand" id="islandExpandBody">
@@ -15218,13 +15365,16 @@ function renderOrbKaDrawer(force = false) {
   let nextHtml = "";
   let sig = `${App.orbKaState}:${App.orbKaError}:`;
   if (App.orbKaState === "loading" && !App.orbKaLogs.length) {
-    nextHtml = '<div style="color:#cbd5e1;">正在拉取最新保活心跳记录…</div>';
+    const msg = "正在拉取最新保活心跳记录…";
+    nextHtml = `<div class="orb-ka-empty" title="${escapeHtml(msg)}">${msg}</div>`;
   } else if (App.orbKaState === "error" && !App.orbKaLogs.length) {
-    nextHtml = `<div class="orb-ka-txt-err">拉取保活日志失败：${escapeHtml(App.orbKaError || "请稍后重试")}</div>`;
+    const errMsg = `拉取保活日志失败：${String(App.orbKaError || "请稍后重试").replace(/[\r\n]+/g, " ").trim()}`;
+    nextHtml = `<div class="orb-ka-empty orb-ka-txt-err" title="${escapeHtml(errMsg)}">${escapeHtml(errMsg)}</div>`;
   } else if (!App.orbKaLogs.length) {
-    nextHtml = (!hasAnyCloudMachineForOrb() && !App.running)
-      ? '<div style="color:#cbd5e1;">当前为待命预览态，启动多机申请后这里实时显示双保险保活心跳。</div>'
-      : '<div style="color:#cbd5e1;">暂无保活日志（刚抢到卡后首次心跳将在 10~30 秒内写入）。</div>';
+    const emptyMsg = (!hasAnyCloudMachineForOrb() && !App.running)
+      ? "当前为待命预览态，启动多机申请后这里实时显示双保险保活心跳。"
+      : "暂无保活日志（刚抢到卡后首次心跳将在 10~30 秒内写入）。";
+    nextHtml = `<div class="orb-ka-empty" title="${escapeHtml(emptyMsg)}">${escapeHtml(emptyMsg)}</div>`;
   } else {
     const recent = App.orbKaLogs.slice(-3).reverse();
     sig += recent.map(it => `${it.full_time || it.time}|${it.session || ""}|${it.text || ""}`).join("\n");
@@ -15232,8 +15382,12 @@ function renderOrbKaDrawer(force = false) {
       const cls = it.tag === "ERROR" || it.tag === "STOP"
         ? "orb-ka-txt-err"
         : (it.tag === "WARN" || it.tag === "RETRY" ? "orb-ka-txt-warn" : "orb-ka-txt-ok");
-      const sessTag = it.session ? `<span style="color:#93c5fd;flex-shrink:0;">[${escapeHtml(it.session)}]</span>` : "";
-      return `<div class="orb-ka-line"><span class="orb-ka-ts">[${escapeHtml(it.time || "-")}]</span>${sessTag}<span class="${cls}">${escapeHtml(it.text || it.raw || "")}</span></div>`;
+      const timeTxt = String(it.time || "-").replace(/[\r\n]+/g, " ").trim();
+      const sessTxt = String(it.session || "").replace(/[\r\n]+/g, " ").trim();
+      const rawMsg = String(it.text || it.raw || "").replace(/[\r\n]+/g, " ").trim();
+      const fullTip = `[${timeTxt}]${sessTxt ? ` [${sessTxt}]` : ""} ${rawMsg}`.trim();
+      const sessTag = sessTxt ? `<span class="orb-ka-sess">[${escapeHtml(sessTxt)}]</span>` : "";
+      return `<div class="orb-ka-line" title="${escapeHtml(fullTip)}"><span class="orb-ka-ts">[${escapeHtml(timeTxt)}]</span>${sessTag}<span class="orb-ka-msg ${cls}">${escapeHtml(rawMsg)}</span></div>`;
     }).join("");
   }
   if (!force && sig === App.orbKaRenderSig) return;
@@ -15300,6 +15454,161 @@ function setTextIfChanged(el, text) {
   const s = String(text ?? "");
   if (!el || el.textContent === s) return;
   el.textContent = s;
+}
+
+function formatOrbDialClock(clockStr, fallback = "在线") {
+  const parts = String(clockStr || "").trim().split(":");
+  if (parts.length !== 3) return fallback;
+  const hh = Number(parts[0]);
+  const mm = Number(parts[1]);
+  const ss = Number(parts[2]);
+  if (!Number.isFinite(hh) || !Number.isFinite(mm) || !Number.isFinite(ss)) return fallback;
+  if (hh === 0 && mm === 0 && ss === 0) return fallback;
+  if (hh === 0) return `${String(mm).padStart(2, "0")}:${String(ss).padStart(2, "0")}`;
+  return `${String(hh).padStart(2, "0")}:${String(mm).padStart(2, "0")}`;
+}
+
+function resolveOrbMobileDialState(ctx) {
+  const {
+    hasAnyMach,
+    deployingMode,
+    modelOk,
+    kaOk,
+    gpuTag,
+    targetN,
+    onlineN,
+    acquiringN,
+    pausedCount,
+    stalledCount,
+    plannedCount,
+    activeCount,
+    orphanCount,
+    hasManaged,
+    kaRecovering,
+    maintActive,
+    pos,
+    clockStr,
+    liveUsed,
+    maxUsageSeconds,
+    maxConsCu,
+    consumedCu,
+    ruHasVal,
+  } = ctx;
+  const clampPct = v => Math.min(1, Math.max(0.12, Number.isFinite(v) ? v : 0.75));
+  const computeLiveRingPct = () => {
+    if (App.running && maxUsageSeconds > 0 && !deployingMode) {
+      return clampPct(liveUsed / maxUsageSeconds);
+    }
+    if (maxConsCu > 0 && ruHasVal) {
+      return clampPct(Number(consumedCu || 0) / maxConsCu);
+    }
+    if (liveUsed > 0) {
+      return clampPct(1 - liveUsed / 86400);
+    }
+    return 0.88;
+  };
+
+  if (!hasAnyMach && !App.running && !App.acquiring) {
+    return { main: plannedCount > 1 ? `${plannedCount}台` : "待命", sub: "预览", pct: 0.25, clockMode: false };
+  }
+  if (App.running && !hasAnyMach) {
+    if (acquiringN > 0) {
+      return {
+        main: acquiringN > 1 ? `${acquiringN}台` : "抢卡",
+        sub: formatOrbDialClock(clockStr, "排队"),
+        pct: 0.38,
+        clockMode: true,
+        clockFallback: "排队",
+      };
+    }
+    if (pausedCount > 0) {
+      return { main: "暂停", sub: pausedCount > 1 ? `${pausedCount}台` : "排队", pct: 0.25, clockMode: false };
+    }
+    if (stalledCount > 0) {
+      return { main: "受阻", sub: "排查", pct: 0.45, clockMode: false };
+    }
+    return { main: "抢卡", sub: formatOrbDialClock(clockStr, "排队"), pct: 0.38, clockMode: true, clockFallback: "排队" };
+  }
+  if (deployingMode) {
+    const stagePct = pos >= 1 && pos <= 5 ? Math.max(0.2, pos / 5) : 0.48;
+    return {
+      main: gpuTag || "GPU",
+      sub: pos >= 1 && pos <= 5 ? `${pos}/5` : "部署",
+      pct: stagePct,
+      clockMode: false,
+    };
+  }
+  if (App.hasOrphan && !hasManaged) {
+    return { main: "孤儿", sub: `${Math.max(1, orphanCount)}台`, pct: 0.55, clockMode: false };
+  }
+  if (hasAnyMach && !App.running && !modelOk && kaOk) {
+    return {
+      main: activeCount > 1 ? `${activeCount}台` : (gpuTag || "GPU"),
+      sub: formatOrbDialClock(clockStr, "保活"),
+      pct: computeLiveRingPct(),
+      clockMode: true,
+      clockFallback: "保活",
+    };
+  }
+  if (!kaOk && kaRecovering) {
+    return { main: maintActive ? "更新" : "恢复", sub: "保活", pct: 0.5, clockMode: false };
+  }
+  if (!modelOk && !kaOk) {
+    return { main: "异常", sub: "排查", pct: 1.0, clockMode: false };
+  }
+  if (!kaOk) {
+    return { main: "断保", sub: "保活", pct: 1.0, clockMode: false };
+  }
+  if (!modelOk) {
+    return { main: gpuTag || "GPU", sub: "待绪", pct: 0.62, clockMode: false };
+  }
+  if (targetN > 1) {
+    return {
+      main: `${onlineN}/${targetN}`,
+      sub: formatOrbDialClock(clockStr, "在线"),
+      pct: clampPct(onlineN / targetN),
+      clockMode: true,
+      clockFallback: "在线",
+    };
+  }
+  return {
+    main: gpuTag || "GPU",
+    sub: formatOrbDialClock(clockStr, "在线"),
+    pct: computeLiveRingPct(),
+    clockMode: true,
+    clockFallback: "在线",
+  };
+}
+
+function syncOrbMobileDialDisplay(base = App._orbDialBase) {
+  if (!base) return;
+  const mainEl = document.getElementById("islandDialMain");
+  const subEl = document.getElementById("islandDialSub");
+  const arcEl = document.getElementById("islandDialArc");
+  const barEl = document.getElementById("islandBar");
+  let subText = base.sub || "在线";
+  if (!App.orbOpen && App.orbReopenSec > 0 && App.orbDismissedAt > 0 && hasAutoOrbActivity()) {
+    const rem = Math.max(0, Math.ceil(App.orbReopenSec - (Date.now() - App.orbDismissedAt) / 1000));
+    subText = `${rem}s`;
+  }
+  if (mainEl) setTextIfChanged(mainEl, base.main || "GPU");
+  if (subEl) setTextIfChanged(subEl, subText);
+  if (arcEl) {
+    const circum = 2 * Math.PI * 22;
+    const pct = Math.min(1, Math.max(0.08, Number(base.pct ?? 0.78)));
+    const dash = (circum * pct).toFixed(1);
+    const gap = Math.max(0, circum - circum * pct).toFixed(1);
+    const dashStr = `${dash} ${gap}`;
+    if (arcEl.getAttribute("stroke-dasharray") !== dashStr) {
+      arcEl.setAttribute("stroke-dasharray", dashStr);
+    }
+  }
+  if (barEl) {
+    const label = `${base.main || "GPU"} ${subText}${App.orbOpen ? "，轻点收起" : "，轻点展开详情"}`;
+    if (barEl.getAttribute("aria-label") !== label) {
+      barEl.setAttribute("aria-label", label);
+    }
+  }
 }
 
 function updateStatusOrbContent() {
@@ -15748,7 +16057,34 @@ function updateStatusOrbContent() {
   if (btnRestart) btnRestart.style.display = extActive ? "none" : "inline-flex";
 
   const btnClose = document.getElementById("btnOrbClose");
-  if (btnClose) btnClose.textContent = isIdlePreview ? "关闭预览" : "缩回胶囊";
+  if (btnClose) btnClose.textContent = isIdlePreview ? "关闭预览" : (window.innerWidth <= 768 ? "缩回圆点" : "缩回胶囊");
+
+  App._orbDialBase = resolveOrbMobileDialState({
+    hasAnyMach,
+    deployingMode,
+    modelOk,
+    kaOk,
+    gpuTag,
+    targetN,
+    onlineN,
+    acquiringN,
+    pausedCount: pausedOrbSlots.length,
+    stalledCount: stalledOrbSlots.length,
+    plannedCount: plannedList.length || 1,
+    activeCount: activeMachListForOrb.length || 1,
+    orphanCount: Array.isArray(App.orphanItems) ? App.orphanItems.length : 0,
+    hasManaged: hasManagedMachineForOrb(),
+    kaRecovering: isOrbKeepaliveRecovering(),
+    maintActive: Boolean(resolveEffectiveMaintenance(App, Date.now()).active),
+    pos: Number(App.pos || 0),
+    clockStr,
+    liveUsed: Number(clockDisp.liveUsed || 0),
+    maxUsageSeconds: Number(App.maxUsageSeconds || 0),
+    maxConsCu,
+    consumedCu: ruHasVal ? Number(ru.consumed_cu || 0) : 0,
+    ruHasVal,
+  });
+  syncOrbMobileDialDisplay(App._orbDialBase);
 
   const toggleBtn = document.getElementById("btnOrbToggle");
   if (toggleBtn) toggleBtn.setAttribute("aria-expanded", String(Boolean(App.orbOpen)));
@@ -15795,9 +16131,13 @@ function getOrbViewportPadding() {
 function clampOrbPositionValues(x, y) {
   const card = document.getElementById("statusOrbCard");
   const pad = getOrbViewportPadding();
-  const rect = card ? card.getBoundingClientRect() : { width: 320, height: 48 };
-  const w = Math.max(180, rect.width || 320);
-  const h = Math.max(40, rect.height || 48);
+  const isMobileCompact = window.innerWidth <= 768 && !App.orbOpen;
+  const fallbackW = isMobileCompact ? 56 : 320;
+  const fallbackH = isMobileCompact ? 56 : 48;
+  const rect = card ? card.getBoundingClientRect() : { width: fallbackW, height: fallbackH };
+  const minW = isMobileCompact ? 56 : 180;
+  const w = Math.max(minW, rect.width || fallbackW);
+  const h = Math.max(40, rect.height || fallbackH);
   const maxX = Math.max(pad.left, window.innerWidth - w - pad.right);
   const maxY = Math.max(pad.top, window.innerHeight - h - pad.bottom);
   return {
@@ -15897,6 +16237,7 @@ function updateOrbReopenCountdownUi() {
   } else {
     cdEl.classList.remove("show");
   }
+  syncOrbMobileDialDisplay();
 }
 
 function checkOrbAutoExpandTick() {
@@ -21385,6 +21726,18 @@ function updateRealtimeClocks() {
   if (qFill && App.maxUsageSeconds > 0 && !isDeployingWithMachineForOrb()) {
     const pct = Math.min(100, Math.max(2, Math.round((liveUsed / App.maxUsageSeconds) * 100)));
     qFill.style.width = `${pct}%`;
+  }
+  if (App._orbDialBase && App._orbDialBase.clockMode) {
+    const nextBase = Object.assign({}, App._orbDialBase, {
+      sub: formatOrbDialClock(clockStr, App._orbDialBase.clockFallback || "在线"),
+    });
+    if (App.running && App.maxUsageSeconds > 0 && !isDeployingWithMachineForOrb()) {
+      nextBase.pct = Math.min(1, Math.max(0.12, liveUsed / App.maxUsageSeconds));
+    } else if (liveUsed > 0 && !App.maxUsageSeconds && !(Number(effectivePolicy().maxConsumedCu || 0) > 0)) {
+      nextBase.pct = Math.min(1, Math.max(0.12, 1 - liveUsed / 86400));
+    }
+    App._orbDialBase = nextBase;
+    syncOrbMobileDialDisplay(nextBase);
   }
 
   // 每秒轻量更新多机任务编排卡片上的实时秒表与退避倒计时（零 DOM 重建）
