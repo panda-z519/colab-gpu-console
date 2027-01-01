@@ -27,6 +27,7 @@ MAX_MACHINES = 5
 ACCOUNT_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
 GCP_PROJECT_ID_RE = re.compile(r"^[a-z][a-z0-9-]{4,28}[a-z0-9]$")
 _ACCOUNTS_LOCK = threading.Lock()
+_SSH_KEYPAIR_LOCK = threading.Lock()
 
 
 def is_valid_gcp_project_id(project_id):
@@ -255,40 +256,108 @@ def get_account_home(private_dir, account_id):
 
 
 def _ensure_sandbox_ssh_keypair(ssh_dir: Path, account_id: str):
-    """确保隔离沙箱的 .ssh 目录存在 id_ed25519(.pub)，避免非默认账号 colab ssh 部署失败。"""
+    """确保隔离沙箱的 .ssh 目录存在独立无口令 id_ed25519(.pub)，绝不触碰宿主机真实 ~/.ssh。"""
     priv_key = ssh_dir / "id_ed25519"
     pub_key = ssh_dir / "id_ed25519.pub"
-    if priv_key.is_file() and pub_key.is_file():
-        try:
-            os.chmod(priv_key, 0o600)
-            os.chmod(pub_key, 0o644)
-        except OSError:
-            pass
-        return True
-    if not shutil.which("ssh-keygen"):
-        return False
-    try:
-        if priv_key.exists():
-            priv_key.unlink(missing_ok=True)
-        if pub_key.exists():
-            pub_key.unlink(missing_ok=True)
-        proc = subprocess.run(
-            ["ssh-keygen", "-t", "ed25519", "-N", "", "-C", f"colab-console-{account_id}", "-f", str(priv_key)],
-            capture_output=True,
-            text=True,
-            timeout=15,
-        )
-        if proc.returncode == 0 and priv_key.is_file():
+    with _SSH_KEYPAIR_LOCK:
+        if priv_key.is_file() and pub_key.is_file():
             try:
                 os.chmod(priv_key, 0o600)
-                if pub_key.is_file():
-                    os.chmod(pub_key, 0o644)
+                os.chmod(pub_key, 0o644)
             except OSError:
                 pass
             return True
-    except (OSError, subprocess.SubprocessError, TypeError):
-        pass
+        if not shutil.which("ssh-keygen"):
+            return False
+        tmp_priv = ssh_dir / f".id_ed25519.tmp.{os.getpid()}.{threading.get_ident()}"
+        tmp_pub = ssh_dir / f"{tmp_priv.name}.pub"
+        try:
+            ssh_dir.mkdir(parents=True, exist_ok=True)
+            try:
+                os.chmod(ssh_dir, 0o700)
+            except OSError:
+                pass
+            tmp_priv.unlink(missing_ok=True)
+            tmp_pub.unlink(missing_ok=True)
+            proc = subprocess.run(
+                ["ssh-keygen", "-t", "ed25519", "-N", "", "-C", f"colab-console-{account_id}", "-f", str(tmp_priv)],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            if proc.returncode == 0 and tmp_priv.is_file() and tmp_pub.is_file():
+                os.chmod(tmp_priv, 0o600)
+                os.chmod(tmp_pub, 0o644)
+                tmp_priv.replace(priv_key)
+                tmp_pub.replace(pub_key)
+                try:
+                    os.chmod(priv_key, 0o600)
+                    os.chmod(pub_key, 0o644)
+                except OSError:
+                    pass
+                return True
+        except (OSError, subprocess.SubprocessError, TypeError):
+            pass
+        finally:
+            try:
+                tmp_priv.unlink(missing_ok=True)
+                tmp_pub.unlink(missing_ok=True)
+            except OSError:
+                pass
     return False
+
+
+def get_account_ssh_identity_path(private_dir, account_id):
+    """返回非默认账号沙箱独立 SSH 私钥路径；default 返回 None（沿用宿主机既有行为）。"""
+    home = get_account_home(private_dir, account_id)
+    if home is None:
+        return None
+    return home / ".ssh" / "id_ed25519"
+
+
+def resolve_ssh_identity_from_env(env=None):
+    """从子进程环境变量解析有效的沙箱 SSH 私钥路径（须同时存在私钥与 .pub 公钥文件）。"""
+    if not isinstance(env, dict):
+        return ""
+    raw = str(env.get("COLAB_SSH_IDENTITY") or "").strip()
+    if not raw:
+        return ""
+    priv = Path(raw)
+    pub = Path(f"{raw}.pub")
+    try:
+        if priv.is_file() and pub.is_file():
+            return str(priv)
+    except OSError:
+        return ""
+    return ""
+
+
+def build_colab_ssh_cmd(session_name, remote_args=None, *, env=None, identity_path=None, force=False, proxy_mode=False):
+    """构造 colab ssh 命令；当存在有效沙箱私钥对时显式透传 --identity，避免 Linux OpenSSH 误用宿主机 ~/.ssh。"""
+    cmd = ["colab", "ssh"]
+    if proxy_mode:
+        cmd.append("--proxy-mode")
+    if force:
+        cmd.append("--force")
+    resolved_id = ""
+    if identity_path is not None:
+        cand = str(identity_path or "").strip()
+        if cand:
+            try:
+                if Path(cand).is_file() and Path(f"{cand}.pub").is_file():
+                    resolved_id = cand
+            except OSError:
+                resolved_id = ""
+    else:
+        resolved_id = resolve_ssh_identity_from_env(env)
+    if resolved_id:
+        cmd.extend(["--identity", resolved_id])
+    cmd.extend(["-s", str(session_name)])
+    if remote_args:
+        cmd.append("--")
+        cmd.extend(str(a) for a in remote_args)
+    return cmd
 
 
 def ensure_account_sandbox(private_dir, account_id):
@@ -331,6 +400,12 @@ def build_account_env(private_dir, account_id, base_env=None):
         env["COLAB_API_PROJECT_CACHE"] = str(home / "colab-api-project.txt")
         # 隔离账号绝不继承主账号或全局 ENV 中的 COLAB_API_PROJECT，避免跨号 403
         env.pop("COLAB_API_PROJECT", None)
+        ssh_id = home / ".ssh" / "id_ed25519"
+        ssh_pub = home / ".ssh" / "id_ed25519.pub"
+        if ssh_id.is_file() and ssh_pub.is_file():
+            env["COLAB_SSH_IDENTITY"] = str(ssh_id)
+        else:
+            env.pop("COLAB_SSH_IDENTITY", None)
     return env
 
 

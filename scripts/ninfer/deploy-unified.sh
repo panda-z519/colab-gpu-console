@@ -32,12 +32,42 @@ stage_mark() {
   printf '%s STAGE_MARK key=%s state=%s ts=%s%s\n' "$(stamp)" "$key" "$st" "$(date +%s)" "${extra:+ $extra}" >>"$LOG"
 }
 
+# 解析非默认账号沙箱独立 SSH 私钥（优先 COLAB_SSH_IDENTITY；兼容热更新前旧 worker 的非默认账号 $HOME 回退）
+resolve_colab_ssh_identity() {
+  local cand="${COLAB_SSH_IDENTITY:-}"
+  if [ -z "$cand" ] && [ -n "${COLAB_ACCOUNT_ID:-}" ] && [ "${COLAB_ACCOUNT_ID}" != "default" ] && [ -n "${HOME:-}" ]; then
+    cand="${HOME}/.ssh/id_ed25519"
+  fi
+  if [ -n "$cand" ] && [ -f "$cand" ] && [ -f "${cand}.pub" ]; then
+    printf '%s' "$cand"
+  fi
+}
+
+# 将参数安全转义为 OpenSSH ProxyCommand 可用的 POSIX 单引号字符串（同时将 % 转义为 %% 防 token 展开）
+quote_ssh_proxy_arg() {
+  local raw="$1" out="" ch="" i
+  for ((i = 0; i < ${#raw}; i++)); do
+    ch="${raw:i:1}"
+    case "$ch" in
+      "'") out="${out}'\\''" ;;
+      "%") out="${out}%%" ;;
+      *)   out="${out}${ch}" ;;
+    esac
+  done
+  printf "'%s'" "$out"
+}
+
 # 默认使用普通 colab ssh，避免 --force 粗暴杀掉页面「远端日志」或本机转发隧道；
 # 仅在确实命中旧 SSH 僵尸连接（HTTP 429 / Too Many / stale）时降级 --force 清理 1 次重试
 ssh_exec() {
-  local err_tmp rc=0
+  local err_tmp rc=0 ssh_id=""
+  local id_args=()
+  ssh_id="$(resolve_colab_ssh_identity)"
+  if [ -n "$ssh_id" ]; then
+    id_args=(--identity "$ssh_id")
+  fi
   err_tmp="$(mktemp)"
-  if colab ssh -s "$SESSION" -- "$@" 2>"$err_tmp"; then
+  if colab ssh ${id_args[@]+"${id_args[@]}"} -s "$SESSION" -- "$@" 2>"$err_tmp"; then
     rm -f "$err_tmp"
     return 0
   else
@@ -46,7 +76,7 @@ ssh_exec() {
   if grep -qiE '429|too many|stale ssh' "$err_tmp" 2>/dev/null; then
     note "SSH 命中旧连接冲突（429），降级使用 --force 清理一次后重试"
     rm -f "$err_tmp"
-    colab ssh --force -s "$SESSION" -- "$@"
+    colab ssh --force ${id_args[@]+"${id_args[@]}"} -s "$SESSION" -- "$@"
     return $?
   fi
   rm -f "$err_tmp"
@@ -586,13 +616,21 @@ PY
             [ -n "$old_fwd" ] && kill "$old_fwd" 2>/dev/null || true
             rm -f "$LOCAL_FWD_PID"
           fi
+          fwd_ssh_id="$(resolve_colab_ssh_identity)"
+          fwd_ssh_args=()
+          fwd_proxy_cmd="colab ssh --proxy-mode -s ${SESSION}"
+          if [ -n "$fwd_ssh_id" ]; then
+            fwd_ssh_args=(-i "$fwd_ssh_id" -o IdentitiesOnly=yes)
+            fwd_proxy_cmd="colab ssh --proxy-mode --identity $(quote_ssh_proxy_arg "$fwd_ssh_id") -s ${SESSION}"
+          fi
           nohup ssh -N \
+            ${fwd_ssh_args[@]+"${fwd_ssh_args[@]}"} \
             -o StrictHostKeyChecking=no \
             -o UserKnownHostsFile=/dev/null \
             -o ExitOnForwardFailure=yes \
             -o ServerAliveInterval=30 \
             -o ServerAliveCountMax=3 \
-            -o "ProxyCommand=colab ssh --proxy-mode -s ${SESSION}" \
+            -o "ProxyCommand=${fwd_proxy_cmd}" \
             -L "${LOCAL_FORWARD_BIND}:${LOCAL_FORWARD_PORT}:127.0.0.1:18080" \
             root@colab >>"$LOG" 2>&1 </dev/null &
           fwd_pid="$!"

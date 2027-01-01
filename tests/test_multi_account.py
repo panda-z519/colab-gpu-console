@@ -4,6 +4,7 @@
 import base64
 import json
 import os
+import shutil
 import stat
 import subprocess
 import sys
@@ -253,6 +254,252 @@ class TestAccountPoolIsolation(unittest.TestCase):
              mock.patch.object(account_pool, "has_account_token", return_value=False):
             _cl, err = account_pool.clear_account_oauth_token_detailed(self.priv, a2["id"])
         self.assertIn("删除 token.json 失败", err)
+
+    def test_sandbox_ssh_keypair_isolated_atomic_and_env_identity_export(self):
+        """非默认账号沙箱必须线程安全原子生成独立密钥并导出 COLAB_SSH_IDENTITY，绝不触碰宿主机真实 ~/.ssh。"""
+        import shutil as _shutil
+
+        # 1) 模块本身不应依赖 pwd / 读写宿主机真实 ~/.ssh
+        self.assertFalse(hasattr(account_pool, "_resolve_real_user_ssh_dir"))
+
+        ok2, _, a2 = account_pool.add_account(self.priv, label="SSH 隔离测试号")
+        self.assertTrue(ok2)
+        aid2 = a2["id"]
+        expected_id = account_pool.get_account_ssh_identity_path(self.priv, aid2)
+        self.assertIsNotNone(expected_id)
+        self.assertIsNone(account_pool.get_account_ssh_identity_path(self.priv, "default"))
+
+        # 2) 默认主账号绝不注入 COLAB_SSH_IDENTITY，100% 沿用既有行为
+        env_def = account_pool.build_account_env(self.priv, "default", base_env={"HOME": "/home/colab"})
+        self.assertNotIn("COLAB_SSH_IDENTITY", env_def)
+        self.assertEqual(account_pool.resolve_ssh_identity_from_env(env_def), "")
+        self.assertEqual(
+            account_pool.build_colab_ssh_cmd("g4-ninfer", ["true"], env=env_def),
+            ["colab", "ssh", "-s", "g4-ninfer", "--", "true"],
+        )
+
+        # 3) 并发首次生成沙箱密钥对：零竞态、权限 0600/0644、无残留临时文件
+        ssh_dir = expected_id.parent
+        for p in ssh_dir.glob("*"):
+            p.unlink(missing_ok=True)
+        errs = []
+
+        def _gen_worker():
+            try:
+                env_w = account_pool.build_account_env(self.priv, aid2, base_env={"HOME": "/home/colab"})
+                if _shutil.which("ssh-keygen"):
+                    if env_w.get("COLAB_SSH_IDENTITY") != str(expected_id):
+                        errs.append(f"unexpected identity: {env_w.get('COLAB_SSH_IDENTITY')}")
+            except Exception as exc:
+                errs.append(repr(exc))
+
+        threads = [threading.Thread(target=_gen_worker) for _ in range(8)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(errs, [])
+        self.assertEqual(list(ssh_dir.glob(".id_ed25519.tmp.*")), [])
+
+        if _shutil.which("ssh-keygen"):
+            self.assertTrue(expected_id.is_file())
+            self.assertTrue(Path(f"{expected_id}.pub").is_file())
+            self.assertEqual(stat.S_IMODE(expected_id.stat().st_mode), 0o600)
+            self.assertEqual(stat.S_IMODE(Path(f"{expected_id}.pub").stat().st_mode), 0o644)
+
+            # 已有密钥对必须原样保留不被覆写，仅收敛权限
+            orig_priv = expected_id.read_bytes()
+            orig_pub = Path(f"{expected_id}.pub").read_bytes()
+            os.chmod(expected_id, 0o644)
+            account_pool.ensure_account_sandbox(self.priv, aid2)
+            self.assertEqual(expected_id.read_bytes(), orig_priv)
+            self.assertEqual(Path(f"{expected_id}.pub").read_bytes(), orig_pub)
+            self.assertEqual(stat.S_IMODE(expected_id.stat().st_mode), 0o600)
+
+            env2 = account_pool.build_account_env(self.priv, aid2, base_env={"HOME": "/home/colab"})
+            self.assertEqual(env2.get("COLAB_SSH_IDENTITY"), str(expected_id))
+            self.assertEqual(account_pool.resolve_ssh_identity_from_env(env2), str(expected_id))
+            self.assertEqual(
+                account_pool.build_colab_ssh_cmd("g4-ninfer", ["bash", "-lc", "id"], env=env2),
+                ["colab", "ssh", "--identity", str(expected_id), "-s", "g4-ninfer", "--", "bash", "-lc", "id"],
+            )
+            self.assertEqual(
+                account_pool.build_colab_ssh_cmd("g4-ninfer", env=env2, proxy_mode=True, force=True),
+                ["colab", "ssh", "--proxy-mode", "--force", "--identity", str(expected_id), "-s", "g4-ninfer"],
+            )
+
+        # 4) 反例：缺少 .pub 或 ssh-keygen 不可用时，不得导出悬空 COLAB_SSH_IDENTITY 且不传入 --identity
+        broken_dir = Path(self.tmp.name) / "broken-ssh"
+        broken_dir.mkdir(parents=True, exist_ok=True)
+        (broken_dir / "id_ed25519").write_text("ONLY-PRIV", encoding="utf-8")
+        self.assertEqual(
+            account_pool.resolve_ssh_identity_from_env({"COLAB_SSH_IDENTITY": str(broken_dir / "id_ed25519")}),
+            "",
+        )
+        self.assertEqual(
+            account_pool.build_colab_ssh_cmd("g4-ninfer", ["true"], identity_path=str(broken_dir / "id_ed25519")),
+            ["colab", "ssh", "-s", "g4-ninfer", "--", "true"],
+        )
+
+        # 当 ssh-keygen 不可用且沙箱无密钥时，需清除继承的过期 COLAB_SSH_IDENTITY
+        for p in ssh_dir.glob("*"):
+            p.unlink(missing_ok=True)
+        with mock.patch.object(account_pool.shutil, "which", return_value=None):
+            env_no_keygen = account_pool.build_account_env(
+                self.priv,
+                aid2,
+                base_env={"HOME": "/home/colab", "COLAB_SSH_IDENTITY": "/stale/id_ed25519"},
+            )
+        self.assertNotIn("COLAB_SSH_IDENTITY", env_no_keygen)
+
+    def test_shell_scripts_pass_colab_ssh_identity_and_escape_proxy_command(self):
+        """实跑 bash 验证 deploy-unified.sh / keepalive.sh / mount-drive.sh 透传 --identity、set -u 空数组安全与 ProxyCommand 特殊字符转义。"""
+        base = Path(self.tmp.name) / "sh-ssh-test"
+        stub_bin = base / "bin"
+        stub_bin.mkdir(parents=True, exist_ok=True)
+        call_log = base / "colab-calls.jsonl"
+
+        stub_colab = stub_bin / "colab"
+        stub_colab.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, os, sys\n"
+            "with open(os.environ['STUB_COLAB_LOG'], 'a', encoding='utf-8') as fh:\n"
+            "    fh.write(json.dumps(sys.argv[1:], ensure_ascii=False) + '\\n')\n"
+            "if os.environ.get('STUB_FIRST_429') == '1' and '--force' not in sys.argv:\n"
+            "    sys.stderr.write('HTTP 429 too many ssh connections\\n')\n"
+            "    raise SystemExit(1)\n"
+            "raise SystemExit(0)\n",
+            encoding="utf-8",
+        )
+        stub_colab.chmod(0o755)
+
+        # 含空格、单引号与 %h 的极端路径，用于验证 shell 单引号与 OpenSSH ProxyCommand %% 转义
+        tricky_dir = base / "acct '2' %h" / ".ssh"
+        tricky_dir.mkdir(parents=True, exist_ok=True)
+        tricky_key = tricky_dir / "id_ed25519"
+        tricky_key.write_text("FAKE-PRIV", encoding="utf-8")
+        Path(f"{tricky_key}.pub").write_text("ssh-ed25519 AAAA-FAKE test\n", encoding="utf-8")
+
+        deploy_src = (ROOT / "scripts" / "ninfer" / "deploy-unified.sh").read_text(encoding="utf-8")
+        # 提取 deploy-unified.sh 中的 resolve_colab_ssh_identity / quote_ssh_proxy_arg / ssh_exec 真实定义
+        fn_start = deploy_src.index("resolve_colab_ssh_identity()")
+        fn_end = deploy_src.index("# 部署失败、进程异常退出")
+        deploy_helpers = deploy_src[fn_start:fn_end]
+
+        test_env = os.environ.copy()
+        test_env["PATH"] = f"{stub_bin}:{test_env.get('PATH', '')}"
+        test_env["STUB_COLAB_LOG"] = str(call_log)
+        test_env["COLAB_SSH_IDENTITY"] = str(tricky_key)
+        test_env["COLAB_ACCOUNT_ID"] = "acct-2"
+        test_env["SESSION"] = "g4-ninfer-2"
+
+        # 1) 验证 deploy-unified.sh 的 ssh_exec（正常 + 429 --force 降级）与 quote_ssh_proxy_arg 往返
+        driver = (
+            "set -euo pipefail\n"
+            "note() { :; }\n"
+            f"{deploy_helpers}\n"
+            "ssh_exec echo ok\n"
+            "STUB_FIRST_429=1 ssh_exec echo retry\n"
+            "q=\"$(quote_ssh_proxy_arg \"$COLAB_SSH_IDENTITY\")\"\n"
+            "printf 'QUOTED=%s\\n' \"$q\"\n"
+            # 模拟 OpenSSH ProxyCommand 先将 %% 展开回 %，再交由 /bin/sh -c 执行
+            "expanded=\"$(python3 -c 'import sys; print(sys.argv[1].replace(\"%%\", \"%\"), end=\"\")' \"$q\")\"\n"
+            "/bin/sh -c \"colab ssh --proxy-mode --identity ${expanded} -s ${SESSION}\"\n"
+            # 默认主账号且无 COLAB_SSH_IDENTITY 时，在 set -u 下不得报 unbound variable 且不传 --identity
+            "unset COLAB_SSH_IDENTITY\n"
+            "COLAB_ACCOUNT_ID=default HOME=\"$(dirname \"$tricky_dir\")\" ssh_exec echo def\n"
+            # 非默认账号旧 worker 未设置 COLAB_SSH_IDENTITY 时，自动回退 $HOME/.ssh/id_ed25519
+            "COLAB_ACCOUNT_ID=acct-2 HOME=\"$(dirname \"$tricky_dir\")\" ssh_exec echo fallback\n"
+        )
+        test_env["tricky_dir"] = str(tricky_dir)
+        res = subprocess.run(["bash", "-c", driver], env=test_env, capture_output=True, text=True, timeout=20)
+        self.assertEqual(res.returncode, 0, f"stdout={res.stdout}\nstderr={res.stderr}")
+        self.assertIn("%%h", res.stdout)
+
+        calls = [json.loads(line) for line in call_log.read_text(encoding="utf-8").splitlines() if line.strip()]
+        # 1: 正常 ssh_exec 透传 --identity
+        self.assertEqual(calls[0], ["ssh", "--identity", str(tricky_key), "-s", "g4-ninfer-2", "--", "echo", "ok"])
+        # 2 & 3: 429 后 --force 降级同样透传 --identity
+        self.assertEqual(calls[1], ["ssh", "--identity", str(tricky_key), "-s", "g4-ninfer-2", "--", "echo", "retry"])
+        self.assertEqual(calls[2], ["ssh", "--force", "--identity", str(tricky_key), "-s", "g4-ninfer-2", "--", "echo", "retry"])
+        # 4: ProxyCommand 经 %%->% 和 /bin/sh -c 后完整还原含空格/单引号/%h 的路径
+        self.assertEqual(calls[3], ["ssh", "--proxy-mode", "--identity", str(tricky_key), "-s", "g4-ninfer-2"])
+        # 5: default 账号不传 --identity
+        self.assertEqual(calls[4], ["ssh", "-s", "g4-ninfer-2", "--", "echo", "def"])
+        # 6: 非默认账号回退 $HOME/.ssh/id_ed25519
+        self.assertEqual(calls[5], ["ssh", "--identity", str(tricky_key), "-s", "g4-ninfer-2", "--", "echo", "fallback"])
+
+        # 2) 验证 deploy-unified.sh 本机端口转发包含 -i、IdentitiesOnly=yes 与 quote_ssh_proxy_arg
+        self.assertIn("-o IdentitiesOnly=yes", deploy_src)
+        self.assertIn("quote_ssh_proxy_arg", deploy_src)
+
+        # 3) 验证 mount-drive.sh 的 drive_ready 实跑透传 --identity 与 default 省略 --identity
+        mount_dir = base / "mount-repo" / "scripts" / "ninfer"
+        mount_dir.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(ROOT / "scripts" / "ninfer" / "mount-drive.sh", mount_dir / "mount-drive.sh")
+        (mount_dir / "colab_state.py").write_text("print('ONLINE')\n", encoding="utf-8")
+
+        call_log.unlink(missing_ok=True)
+        env_m1 = os.environ.copy()
+        env_m1["PATH"] = f"{stub_bin}:{env_m1.get('PATH', '')}"
+        env_m1["STUB_COLAB_LOG"] = str(call_log)
+        env_m1["COLAB_SSH_IDENTITY"] = str(tricky_key)
+        env_m1["COLAB_ACCOUNT_ID"] = "acct-2"
+        r_m1 = subprocess.run(
+            ["bash", str(mount_dir / "mount-drive.sh"), "g4-ninfer-2"],
+            env=env_m1,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        self.assertEqual(r_m1.returncode, 0, r_m1.stderr)
+
+        env_m2 = os.environ.copy()
+        env_m2["PATH"] = f"{stub_bin}:{env_m2.get('PATH', '')}"
+        env_m2["STUB_COLAB_LOG"] = str(call_log)
+        env_m2.pop("COLAB_SSH_IDENTITY", None)
+        env_m2["COLAB_ACCOUNT_ID"] = "default"
+        r_m2 = subprocess.run(
+            ["bash", str(mount_dir / "mount-drive.sh"), "g4-ninfer"],
+            env=env_m2,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        self.assertEqual(r_m2.returncode, 0, r_m2.stderr)
+
+        m_calls = [json.loads(line) for line in call_log.read_text(encoding="utf-8").splitlines() if line.strip()]
+        self.assertEqual(m_calls[0][:4], ["ssh", "--identity", str(tricky_key), "-s"])
+        self.assertEqual(m_calls[1][:2], ["ssh", "-s"])
+
+        # 4) 验证 keepalive.sh 的 run_ssh_heartbeat_fallback 实跑透传 --identity
+        ka_src = (ROOT / "scripts" / "ninfer" / "keepalive.sh").read_text(encoding="utf-8")
+        ka_start = ka_src.index("run_ssh_heartbeat_fallback()")
+        ka_end = ka_src.index("\ncount=0")
+        ka_fn = ka_src[ka_start:ka_end]
+
+        call_log.unlink(missing_ok=True)
+        ka_driver = (
+            "set -uo pipefail\n"
+            "LOG=/dev/null\n"
+            "SESSION=g4-ninfer-2\n"
+            "ACCT_ID=acct-2\n"
+            "run_with_hard_timeout() { shift; \"$@\"; }\n"
+            f"{ka_fn}\n"
+            "run_ssh_heartbeat_fallback\n"
+            "unset COLAB_SSH_IDENTITY\n"
+            "ACCT_ID=default\n"
+            "run_ssh_heartbeat_fallback\n"
+        )
+        env_ka = os.environ.copy()
+        env_ka["PATH"] = f"{stub_bin}:{env_ka.get('PATH', '')}"
+        env_ka["STUB_COLAB_LOG"] = str(call_log)
+        env_ka["COLAB_SSH_IDENTITY"] = str(tricky_key)
+        r_ka = subprocess.run(["bash", "-c", ka_driver], env=env_ka, capture_output=True, text=True, timeout=15)
+        self.assertEqual(r_ka.returncode, 0, r_ka.stderr)
+        ka_calls = [json.loads(line) for line in call_log.read_text(encoding="utf-8").splitlines() if line.strip()]
+        self.assertEqual(ka_calls[0][:5], ["ssh", "--identity", str(tricky_key), "-s", "g4-ninfer-2"])
+        self.assertEqual(ka_calls[1][:3], ["ssh", "-s", "g4-ninfer-2"])
 
 
 class TestHardOneAccountOneMachineEnforcement(unittest.TestCase):
@@ -1345,6 +1592,68 @@ class TestHardOneAccountOneMachineEnforcement(unittest.TestCase):
         with server._ONBOARDING_INFLIGHT_LOCK:
             self.assertNotIn(aid2, server._ONBOARDING_INFLIGHT)
             self.assertNotIn(aid2, server._ONBOARDING_INFLIGHT_TOKENS)
+
+    def test_server_ssh_calls_pass_sandbox_identity_for_non_default_accounts(self):
+        """fetch_remote_logs 与远端 compat_proxy 探测/热升级对非默认账号必须显式传 --identity，default 保持省略。"""
+        ok2, _, a2 = account_pool.add_account(self.priv, label="远端 SSH 透传号")
+        self.assertTrue(ok2)
+        aid2 = a2["id"]
+        id_path = account_pool.get_account_ssh_identity_path(self.priv, aid2)
+        id_path.parent.mkdir(parents=True, exist_ok=True)
+        id_path.write_text("FAKE-PRIV", encoding="utf-8")
+        Path(f"{id_path}.pub").write_text("ssh-ed25519 AAAA-FAKE acct-2\n", encoding="utf-8")
+
+        captured = []
+
+        def _fake_run(cmd, *args, **kwargs):
+            captured.append((list(cmd), kwargs.get("env")))
+            if any("USAGE_SYNC_STATUS" in str(a) or "b64decode" in str(a) for a in cmd):
+                return mock.Mock(returncode=0, stdout="USAGE_SYNC_STATUS=proxy_disabled\n", stderr="")
+            return mock.Mock(returncode=0, stdout="ok-log", stderr="")
+
+        with mock.patch.object(server.subprocess, "run", side_effect=_fake_run):
+            ok_l2, out_l2, err_l2 = server.fetch_remote_logs("g4-ninfer-2", "serve", account_id=aid2)
+            ok_l1, out_l1, err_l1 = server.fetch_remote_logs("g4-ninfer", "serve", account_id="default")
+            res_p2 = server._sync_or_upgrade_remote_compat_proxy("g4-ninfer-2", account_id=aid2, force=True, allow_upgrade=False)
+            res_p1 = server._sync_or_upgrade_remote_compat_proxy("g4-ninfer", account_id="default", force=True, allow_upgrade=False)
+
+        self.assertTrue(ok_l2, err_l2)
+        self.assertEqual(out_l2, "ok-log")
+        self.assertTrue(ok_l1, err_l1)
+        self.assertTrue(res_p2.get("ok"), res_p2)
+        self.assertTrue(res_p1.get("ok"), res_p1)
+        self.assertEqual(len(captured), 4)
+
+        # fetch_remote_logs: acct-2 带 --identity，default 不带
+        self.assertEqual(captured[0][0][:5], ["colab", "ssh", "--identity", str(id_path), "-s"])
+        self.assertEqual(captured[1][0][:3], ["colab", "ssh", "-s"])
+        self.assertNotIn("--identity", captured[1][0])
+
+        # _sync_or_upgrade_remote_compat_proxy: acct-2 带 --identity，default 不带
+        self.assertEqual(captured[2][0][:5], ["colab", "ssh", "--identity", str(id_path), "-s"])
+        self.assertEqual(captured[3][0][:3], ["colab", "ssh", "-s"])
+        self.assertNotIn("--identity", captured[3][0])
+
+        # 额外验证热升级分支（probe 返回 404 时，第二次 swap colab ssh 调用同样带 --identity）
+        swap_captured = []
+        call_idx = {"n": 0}
+
+        def _fake_run_upgrade(cmd, *args, **kwargs):
+            swap_captured.append(list(cmd))
+            if list(cmd)[:2] == ["colab", "ssh"]:
+                call_idx["n"] += 1
+                if call_idx["n"] == 1:
+                    return mock.Mock(returncode=0, stdout="USAGE_SYNC_STATUS=http404\n", stderr="")
+                return mock.Mock(returncode=0, stdout="USAGE_SYNC_STATUS=proxy_disabled\n", stderr="")
+            return mock.Mock(returncode=0, stdout="", stderr="")
+
+        with mock.patch.object(server.subprocess, "run", side_effect=_fake_run_upgrade):
+            res_upg = server._sync_or_upgrade_remote_compat_proxy("g4-ninfer-upg", account_id=aid2, force=True, allow_upgrade=True)
+        self.assertTrue(res_upg.get("ok"), res_upg)
+        ssh_upgrade_calls = [c for c in swap_captured if c[:2] == ["colab", "ssh"]]
+        self.assertEqual(len(ssh_upgrade_calls), 2)
+        self.assertEqual(ssh_upgrade_calls[0][:5], ["colab", "ssh", "--identity", str(id_path), "-s"])
+        self.assertEqual(ssh_upgrade_calls[1][:5], ["colab", "ssh", "--identity", str(id_path), "-s"])
 
 
 if __name__ == "__main__":

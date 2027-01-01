@@ -2849,10 +2849,11 @@ def _sync_or_upgrade_remote_compat_proxy(session_name, account_id="default", for
             "    print(f'USAGE_SYNC_STATUS=err:{type(e).__name__}')\n"
         )
         probe_b64 = base64.b64encode(probe_py.encode("utf-8")).decode("ascii")
-        probe_cmd = [
-            "colab", "ssh", "-s", sess, "--",
-            f"python3 -c \"import base64;exec(base64.b64decode('{probe_b64}'))\"",
-        ]
+        probe_cmd = account_pool.build_colab_ssh_cmd(
+            sess,
+            [f"python3 -c \"import base64;exec(base64.b64decode('{probe_b64}'))\""],
+            env=env,
+        )
         p1 = subprocess.run(probe_cmd, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=28, check=False)
         snap, st_code = _parse_remote_usage_probe_output(p1.stdout)
         if st_code == "proxy_disabled":
@@ -2982,11 +2983,13 @@ def _sync_or_upgrade_remote_compat_proxy(session_name, account_id="default", for
             "raise SystemExit(5)\n"
         )
         swap_b64 = base64.b64encode(swap_py.encode("utf-8")).decode("ascii")
+        swap_cmd = account_pool.build_colab_ssh_cmd(
+            sess,
+            [f"python3 -c \"import base64;exec(base64.b64decode('{swap_b64}'))\""],
+            env=env,
+        )
         sw = subprocess.run(
-            [
-                "colab", "ssh", "-s", sess, "--",
-                f"python3 -c \"import base64;exec(base64.b64decode('{swap_b64}'))\"",
-            ],
+            swap_cmd,
             env=env,
             stdin=subprocess.DEVNULL,
             capture_output=True,
@@ -7830,8 +7833,13 @@ def fetch_remote_logs(session_name, kind, account_id="default"):
         return False, "", f"不支持的远端日志类型：{kind}"
     try:
         proc_env = account_pool.build_account_env(PRIVATE_DIR, aid) if aid != account_pool.DEFAULT_ACCOUNT_ID else None
+        ssh_cmd = account_pool.build_colab_ssh_cmd(
+            session_name,
+            ["bash", "-lc", remote_cmd],
+            env=proc_env,
+        )
         proc = subprocess.run(
-            ["colab", "ssh", "-s", session_name, "--", "bash", "-lc", remote_cmd],
+            ssh_cmd,
             stdin=subprocess.DEVNULL,
             env=proc_env,
             text=True,

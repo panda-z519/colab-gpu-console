@@ -366,7 +366,15 @@ print(f"HB_SSH free={ft} health={h}{upp} rtt={int((time.monotonic()-t0)*1000)}ms
 print(base64.b64encode(src.encode("utf-8")).decode("ascii"))
 ')"
   local remote_cmd="python3 -c \"import base64;exec(base64.b64decode('${b64_code}'))\""
-  run_with_hard_timeout "$ssh_to" colab ssh -s "$SESSION" -- "$remote_cmd" </dev/null 2>>"$LOG"
+  local ssh_id="${COLAB_SSH_IDENTITY:-}"
+  if [ -z "$ssh_id" ] && [ "$ACCT_ID" != "default" ] && [ -n "${HOME:-}" ]; then
+    ssh_id="${HOME}/.ssh/id_ed25519"
+  fi
+  local id_args=()
+  if [ -n "$ssh_id" ] && [ -f "$ssh_id" ] && [ -f "${ssh_id}.pub" ]; then
+    id_args=(--identity "$ssh_id")
+  fi
+  run_with_hard_timeout "$ssh_to" colab ssh ${id_args[@]+"${id_args[@]}"} -s "$SESSION" -- "$remote_cmd" </dev/null 2>>"$LOG"
 }
 
 count=0

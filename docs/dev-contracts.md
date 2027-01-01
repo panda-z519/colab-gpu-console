@@ -72,6 +72,7 @@
 - 账号与机器上限硬锁：`MAX_ACCOUNTS = 5`、`MAX_MACHINES = 5`。
 - 默认主账号（`id = "default"`）沿用进程既有 `HOME`（如 `/home/colab`），保持老用户登录态与会话 100% 向后兼容。
 - 非默认账号（`acct-2`～`acct-5`）必须在 `<PRIVATE_DIR>/accounts/<account_id>/home/`（权限 `0700`）下拥有完全独立的 `colab-cli` 配置、keyring、`.ssh` 与 GCP 项目缓存。
+- **沙箱独立 SSH 密钥与 `--identity` 显式透传**：非默认账号在沙箱 `.ssh/` 内以互斥锁 + 临时路径原子替换生成独立无口令 `id_ed25519(.pub)`（`0600`/`0644`），**严禁读取、复制或修改宿主机真实 `~/.ssh/`**；`build_account_env()` 为非默认账号导出 `COLAB_SSH_IDENTITY=<sandbox_home>/.ssh/id_ed25519`，主链路全部 `colab ssh`（`app/server.py`、`deploy-unified.sh`、`keepalive.sh`、`mount-drive.sh`）与本机端口转发 `ssh -N`（`-i` + `-o IdentitiesOnly=yes` + 安全转义 `ProxyCommand`）显式透传 `--identity`，杜绝 Linux OpenSSH 忽略 `$HOME` 导致的 `rc=255`，同时保持默认主账号行为 100% 不变。
 - `<PRIVATE_DIR>/accounts/accounts.json` 权限强制 `0600`，且**仅保存非敏感元数据**（`id` / `label` / `email` / `is_default` / `created_at`），严禁写入明文 OAuth 令牌。
 
 ### 4.2 严格 `account_id` 解析与跨账号键隔离

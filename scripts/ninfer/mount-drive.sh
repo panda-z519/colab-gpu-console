@@ -13,7 +13,15 @@ case "$(python3 "$here/colab_state.py" session "$session")" in
     exit 3 ;;
 esac
 drive_ready() {
-  colab ssh -s "$session" -- 'mountpoint -q /content/drive && test -d /content/drive/MyDrive' >/dev/null 2>&1
+  local ssh_id="${COLAB_SSH_IDENTITY:-}"
+  if [ -z "$ssh_id" ] && [ -n "${COLAB_ACCOUNT_ID:-}" ] && [ "${COLAB_ACCOUNT_ID}" != "default" ] && [ -n "${HOME:-}" ]; then
+    ssh_id="${HOME}/.ssh/id_ed25519"
+  fi
+  local id_args=()
+  if [ -n "$ssh_id" ] && [ -f "$ssh_id" ] && [ -f "${ssh_id}.pub" ]; then
+    id_args=(--identity "$ssh_id")
+  fi
+  colab ssh ${id_args[@]+"${id_args[@]}"} -s "$session" -- 'mountpoint -q /content/drive && test -d /content/drive/MyDrive' >/dev/null 2>&1
 }
 if drive_ready; then exit 0; fi
 
